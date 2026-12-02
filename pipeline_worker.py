@@ -1,0 +1,920 @@
+"""Qt background workers for multi-drive parallel ripping, sequential post-processing, scanning, and metadata lookup."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import threading
+import time
+from typing import Optional
+
+from PySide6.QtCore import QObject, QThread, Signal
+
+from config_manager import PublisherProfile
+from makemkv_backend import (
+    DiscTitle,
+    MEGA_TITLE_MIN_SECONDS,
+    OpticalDrive,
+    build_rip_cmd,
+    build_scan_disc_cmd,
+    build_scan_drives_cmd,
+    eject_optical_drive,
+    parse_disc_info,
+    parse_drives,
+    run_makemkv_command,
+)
+from metadata_backend import (
+    fetch_season_episodes,
+    fetch_tmdb_movie_imdb_id,
+    search_imdb_movies,
+    search_tmdb_movies,
+    search_tv_shows,
+)
+from mkvmerge_backend import (
+    MkvInspection,
+    TrackInfo,
+    build_ffmpeg_pcm_to_flac_cmd,
+    build_mkvmerge_cmd,
+    cleanup_temp_parts,
+    collect_and_rename_extra_output,
+    collect_and_rename_movie_output,
+    collect_and_rename_outputs,
+    format_extra_relative_path,
+    format_movie_folder_and_filename,
+    get_audio_ordinal,
+    has_kept_pcm_audio,
+    inspect_mkv,
+    is_pcm_audio,
+    run_ffmpeg_command,
+    run_mkvmerge_command,
+    suggest_episode_splits,
+    triage_tracks,
+)
+
+
+@dataclass
+class TitleOutcome:
+    """Result record for a single title or file processed in a pipeline run."""
+
+    title_label: str
+    intended_episodes: str
+    status: str  # "succeeded" | "failed" | "skipped" | "cancelled"
+    output_files: list[str] = field(default_factory=list)
+    error_message: str = ""
+    staging_mkv_path: str = ""
+
+
+@dataclass
+class ModeAJob:
+    """One selected disc title queued for ripping."""
+
+    title: DiscTitle
+    assigned_start_episode: int
+    role: str = "Episode"  # "Episode" | "Multi-Episode" | "Feature Film" | "Extra"
+    extra_type: str = "Featurettes"
+    extra_name: str = ""
+
+
+@dataclass
+class DiscRipBatch:
+    """Snapshot of all settings for one disc queued on one optical drive."""
+
+    batch_id: str
+    disc_spec: str
+    device_path: str
+    makemkv_exe: str
+    mkvmerge_exe: str
+    ffmpeg_exe: str
+    makemkv_profile_path: str
+    staging_dir: Path
+    auto_eject: bool
+    library_mode: str  # "Anime TV" | "Movie"
+    media_server: str  # "Plex" | "Jellyfin"
+    series_title: str
+    season: int
+    movie_year: str
+    imdb_id: str
+    episode_titles: dict[int, str]
+    main_output_dir: Path
+    extras_output_dir: Path
+    profile: PublisherProfile
+    keep_signs_and_songs: bool
+    force_manual_review: bool
+    pause_chapters_on_multi: bool
+    convert_pcm_to_flac: bool
+    jobs: list[ModeAJob]
+
+
+@dataclass
+class PostProcessItem:
+    """One MKV file (from a finished disc rip or Mode B) queued for sequential processing."""
+
+    item_id: str
+    batch_id: str
+    mode: str  # "disc" | "mkv"
+    source_mkv: Path
+    staging_dir_to_clean: Optional[Path]  # None for Mode B (never delete user's source)
+    title_label: str
+    role: str  # "Episode" | "Multi-Episode" | "Feature Film" | "Extra"
+    extra_type: str
+    extra_name: str
+    library_mode: str  # "Anime TV" | "Movie"
+    media_server: str  # "Plex" | "Jellyfin"
+    series_title: str
+    season: int
+    assigned_start_episode: int
+    movie_year: str
+    imdb_id: str
+    episode_titles: dict[int, str]
+    main_output_dir: Path
+    extras_output_dir: Path
+    profile: PublisherProfile
+    keep_signs_and_songs: bool
+    force_manual_review: bool
+    pause_chapters_on_multi: bool
+    convert_pcm_to_flac: bool
+    mkvmerge_exe: str
+    ffmpeg_exe: str
+    # Pre-inspected Mode B fields
+    pre_tracks: Optional[list[TrackInfo]] = None
+    pre_all_tracks: Optional[list[TrackInfo]] = None
+    pre_duration_ns: int = 0
+    pre_splits: Optional[list[int]] = None
+
+
+# ------------------------------------------------------------------ Scan & Lookup Workers
+
+
+class DriveScanWorker(QThread):
+    """Runs makemkvcon64 -r info disc:9999 in the background."""
+
+    drives_found = Signal(list)
+    log_line = Signal(str)
+    error_occurred = Signal(str)
+
+    def __init__(self, makemkv_exe: str, parent=None) -> None:
+        super().__init__(parent)
+        self.makemkv_exe = makemkv_exe
+        self.cancel_event = threading.Event()
+        self._proc: Optional[subprocess.Popen[str]] = None
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+
+    def _set_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
+        self._proc = proc
+
+    def run(self) -> None:
+        try:
+            cmd = build_scan_drives_cmd(self.makemkv_exe)
+            self.log_line.emit(f"Running: {' '.join(cmd)}")
+            rc, out = run_makemkv_command(
+                cmd,
+                log_callback=self.log_line.emit,
+                cancel_event=self.cancel_event,
+                process_callback=self._set_proc,
+            )
+            if self.cancel_event.is_set() or rc == -1:
+                return
+            drives: list[OpticalDrive] = parse_drives(out)
+            if rc != 0 and not drives:
+                self.error_occurred.emit(f"Drive scan exited with code {rc}.")
+                return
+            self.drives_found.emit(drives)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
+class DiscInfoWorker(QThread):
+    """Runs makemkvcon64 -r info disc:<N> in the background."""
+
+    disc_scanned = Signal(str, list)  # disc_name, list[DiscTitle]
+    progress_updated = Signal(int, str)
+    log_line = Signal(str)
+    error_occurred = Signal(str)
+
+    def __init__(self, makemkv_exe: str, disc_spec: str, parent=None) -> None:
+        super().__init__(parent)
+        self.makemkv_exe = makemkv_exe
+        self.disc_spec = disc_spec
+        self.cancel_event = threading.Event()
+        self._proc: Optional[subprocess.Popen[str]] = None
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+
+    def _set_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
+        self._proc = proc
+
+    def _on_progress(self, cur: int, tot: int, max_val: int, status: str) -> None:
+        pct = int((tot / max_val) * 100) if max_val > 0 else 0
+        self.progress_updated.emit(max(0, min(100, pct)), status or "Scanning disc...")
+
+    def run(self) -> None:
+        try:
+            cmd = build_scan_disc_cmd(self.makemkv_exe, self.disc_spec)
+            self.log_line.emit(f"Running: {' '.join(cmd)}")
+            rc, out = run_makemkv_command(
+                cmd,
+                log_callback=self.log_line.emit,
+                progress_callback=self._on_progress,
+                cancel_event=self.cancel_event,
+                process_callback=self._set_proc,
+            )
+            if self.cancel_event.is_set() or rc == -1:
+                self.error_occurred.emit("Disc scan cancelled.")
+                return
+            disc_name, titles = parse_disc_info(out)
+            if rc != 0 and not titles:
+                self.error_occurred.emit(f"Disc scan failed (exit code {rc}). Check log console.")
+                return
+            self.disc_scanned.emit(disc_name, titles)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
+class MkvInspectWorker(QThread):
+    """Inspects an existing MKV file using mkvmerge -J + mkvextract chapters."""
+
+    inspected = Signal(object)  # MkvInspection
+    error_occurred = Signal(str)
+
+    def __init__(self, mkvmerge_exe: str, mkv_path: str, parent=None) -> None:
+        super().__init__(parent)
+        self.mkvmerge_exe = mkvmerge_exe
+        self.mkv_path = mkv_path
+
+    def run(self) -> None:
+        try:
+            info = inspect_mkv(self.mkvmerge_exe, self.mkv_path)
+            self.inspected.emit(info)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
+class MetadataLookupWorker(QThread):
+    """Background worker for TV show search, season episode fetch, and Movie IMDb lookup."""
+
+    shows_found = Signal(list)
+    episodes_fetched = Signal(dict)
+    movies_found = Signal(list)
+    error_occurred = Signal(str)
+
+    def __init__(
+        self,
+        action: str,  # "search_tv" | "fetch_episodes" | "search_movie"
+        provider: str,
+        query: str = "",
+        show_id: str = "",
+        season: int = 1,
+        tmdb_key: str = "",
+        tvdb_key: str = "",
+        tvdb_pin: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.action = action
+        self.provider = provider
+        self.query = query
+        self.show_id = show_id
+        self.season = season
+        self.tmdb_key = tmdb_key
+        self.tvdb_key = tvdb_key
+        self.tvdb_pin = tvdb_pin
+
+    def run(self) -> None:
+        try:
+            if self.action == "search_tv":
+                res = search_tv_shows(
+                    self.provider,
+                    self.query,
+                    tmdb_api_key=self.tmdb_key,
+                    tvdb_api_key=self.tvdb_key,
+                    tvdb_pin=self.tvdb_pin,
+                )
+                self.shows_found.emit(res)
+            elif self.action == "fetch_episodes":
+                eps = fetch_season_episodes(
+                    self.provider,
+                    self.show_id,
+                    self.season,
+                    tmdb_api_key=self.tmdb_key,
+                    tvdb_api_key=self.tvdb_key,
+                    tvdb_pin=self.tvdb_pin,
+                )
+                self.episodes_fetched.emit(eps)
+            elif self.action == "search_movie":
+                # Prefer IMDb free suggestion endpoint; enrich/fallback via TMDB if key configured
+                movies = search_imdb_movies(self.query)
+                if not movies and self.tmdb_key.strip():
+                    tmdb_movies = search_tmdb_movies(self.query, self.tmdb_key)
+                    enriched = []
+                    for mv in tmdb_movies[:5]:
+                        imdb = fetch_tmdb_movie_imdb_id(mv.tmdb_id, self.tmdb_key) if mv.tmdb_id else ""
+                        enriched.append(
+                            type(mv)(
+                                title=mv.title,
+                                year=mv.year,
+                                imdb_id=imdb,
+                                source="TMDB",
+                                tmdb_id=mv.tmdb_id,
+                            )
+                        )
+                    movies = enriched
+                self.movies_found.emit(movies)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
+# ------------------------------------------------------------------ Multi-Drive Rip Worker
+
+
+class DriveRipWorker(QThread):
+    """Rips all queued titles from a single optical drive, handing each finished MKV to the post-processing queue."""
+
+    log_line = Signal(str)
+    drive_progress = Signal(str, int, str)  # disc_spec, pct, status_text
+    item_ready = Signal(object)  # PostProcessItem
+    rip_failed = Signal(object)  # TitleOutcome
+    drive_finished = Signal(str, bool)  # disc_spec, was_cancelled
+
+    def __init__(self, batch: DiscRipBatch, parent=None) -> None:
+        super().__init__(parent)
+        self.batch = batch
+        self.cancel_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[str]] = None
+
+    def _set_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
+        with self._proc_lock:
+            self._active_proc = proc
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        b = self.batch
+        total = len(b.jobs)
+        stamp = int(time.time())
+        drive_tag = b.disc_spec.replace(":", "_")
+
+        for idx, job in enumerate(b.jobs, start=1):
+            if self.cancel_event.is_set():
+                break
+
+            t = job.title
+            title_label = f"[{b.disc_spec}] Title {t.title_id} ({t.duration_str})"
+            stage_dir = b.staging_dir / f"run_{stamp}_{drive_tag}_t{t.title_id}"
+            rip_dir = stage_dir / "rip"
+            rip_dir.mkdir(parents=True, exist_ok=True)
+
+            try:
+                self.drive_progress.emit(b.disc_spec, 0, f"Ripping {idx}/{total}: Title {t.title_id}...")
+                cmd = build_rip_cmd(
+                    b.makemkv_exe,
+                    b.disc_spec,
+                    t.title_id,
+                    rip_dir,
+                    b.makemkv_profile_path,
+                )
+                self.log_line.emit(f"[makemkv:{b.disc_spec}] {' '.join(cmd)}")
+
+                def on_prog(cur: int, tot: int, max_val: int, status: str) -> None:
+                    pct = int((tot / max_val) * 100) if max_val > 0 else 0
+                    msg = f"Ripping {idx}/{total}: {status or f'Title {t.title_id}'}"
+                    self.drive_progress.emit(b.disc_spec, max(0, min(100, pct)), msg)
+
+                rc, _out = run_makemkv_command(
+                    cmd,
+                    log_callback=self.log_line.emit,
+                    progress_callback=on_prog,
+                    cancel_event=self.cancel_event,
+                    process_callback=self._set_proc,
+                )
+                if self.cancel_event.is_set() or rc == -1:
+                    self.rip_failed.emit(
+                        TitleOutcome(
+                            title_label=title_label,
+                            intended_episodes=f"S{b.season:02d}E{job.assigned_start_episode:02d}",
+                            status="cancelled",
+                            error_message="Rip cancelled by user.",
+                        )
+                    )
+                    break
+
+                if rc != 0:
+                    raise RuntimeError(f"makemkvcon64 exited with code {rc}.")
+
+                ripped_files = sorted(rip_dir.glob("*.mkv"))
+                if not ripped_files:
+                    raise FileNotFoundError(f"No .mkv produced in {rip_dir}")
+                ripped_mkv = ripped_files[0]
+
+                self.drive_progress.emit(b.disc_spec, 100, f"Queued Title {t.title_id} for post-processing.")
+                item = PostProcessItem(
+                    item_id=f"{b.batch_id}_t{t.title_id}",
+                    batch_id=b.batch_id,
+                    mode="disc",
+                    source_mkv=ripped_mkv,
+                    staging_dir_to_clean=stage_dir,
+                    title_label=title_label,
+                    role=job.role,
+                    extra_type=job.extra_type,
+                    extra_name=job.extra_name or f"Extra Title {t.title_id}",
+                    library_mode=b.library_mode,
+                    media_server=b.media_server,
+                    series_title=b.series_title,
+                    season=b.season,
+                    assigned_start_episode=job.assigned_start_episode,
+                    movie_year=b.movie_year,
+                    imdb_id=b.imdb_id,
+                    episode_titles=dict(b.episode_titles),
+                    main_output_dir=b.main_output_dir,
+                    extras_output_dir=b.extras_output_dir,
+                    profile=b.profile,
+                    keep_signs_and_songs=b.keep_signs_and_songs,
+                    force_manual_review=b.force_manual_review,
+                    pause_chapters_on_multi=b.pause_chapters_on_multi,
+                    convert_pcm_to_flac=b.convert_pcm_to_flac,
+                    mkvmerge_exe=b.mkvmerge_exe,
+                    ffmpeg_exe=b.ffmpeg_exe,
+                )
+                self.item_ready.emit(item)
+            except Exception as exc:
+                self.log_line.emit(f"[ERROR:{b.disc_spec}] {title_label} rip failed: {exc}")
+                self.rip_failed.emit(
+                    TitleOutcome(
+                        title_label=title_label,
+                        intended_episodes=job.extra_name if job.role == "Extra" else f"S{b.season:02d}E{job.assigned_start_episode:02d}",
+                        status="failed",
+                        error_message=str(exc),
+                    )
+                )
+                continue
+
+        if not self.cancel_event.is_set() and b.auto_eject and b.device_path:
+            ejected = eject_optical_drive(b.device_path)
+            if ejected:
+                self.log_line.emit(f"[eject] Ejected optical drive {b.device_path} ({b.disc_spec}).")
+            else:
+                self.log_line.emit(f"[eject] Auto-eject attempted for {b.device_path} ({b.disc_spec}).")
+
+        self.drive_finished.emit(b.disc_spec, self.cancel_event.is_set())
+
+
+# ------------------------------------------------------------------ Sequential Post-Processing Queue Worker
+
+
+class PostProcessQueueWorker(QThread):
+    """Single sequential worker processing finished disc rips and Mode B files without stalling optical drives."""
+
+    log_line = Signal(str)
+    status_changed = Signal(str)
+    progress_changed = Signal(int)
+    queue_size_changed = Signal(int)
+    review_requested = Signal(
+        object,  # MkvInspection
+        object,  # list[TrackInfo]
+        list,    # list[int] suggested split chapters
+        list,    # list[str] review reasons
+        str,     # title label
+        int,     # target start episode
+    )
+    item_finished = Signal(object)  # TitleOutcome
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._queue: queue.Queue[Optional[PostProcessItem]] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._cancel_current_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[str]] = None
+
+        self._review_event = threading.Event()
+        self._review_action: str = "approve"
+        self._approved_tracks: list[TrackInfo] = []
+        self._approved_splits: list[int] = []
+
+        self._batch_baselines: dict[str, tuple] = {}
+        self._batch_ep_cursors: dict[str, int] = {}
+
+    def _set_active_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
+        with self._proc_lock:
+            self._active_proc = proc
+
+    def enqueue(self, item: PostProcessItem) -> None:
+        self._queue.put(item)
+        self.queue_size_changed.emit(self._queue.qsize())
+
+    def pending_count(self) -> int:
+        return self._queue.qsize()
+
+    def submit_review(self, tracks: list[TrackInfo], split_chapters: list[int]) -> None:
+        self._approved_tracks = tracks
+        self._approved_splits = split_chapters
+        self._review_action = "approve"
+        self._review_event.set()
+
+    def skip_current(self) -> None:
+        self._review_action = "skip"
+        self._review_event.set()
+
+    def cancel_all(self) -> None:
+        """Cancel currently running post-process job and drain queued items."""
+        self._cancel_current_event.set()
+        self._review_action = "cancel"
+        self._review_event.set()
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        # Drain pending queue items
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                break
+        self.queue_size_changed.emit(0)
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self.cancel_all()
+        self._queue.put(None)
+
+    def _convert_pcm_tracks(
+        self,
+        item: PostProcessItem,
+        all_tracks: list[TrackInfo],
+        final_tracks: list[TrackInfo],
+        flac_dir: Path,
+        duration_ns: int,
+    ) -> Optional[dict[int, Path]]:
+        if not item.convert_pcm_to_flac or not has_kept_pcm_audio(final_tracks):
+            return {}
+        if not item.ffmpeg_exe or not Path(item.ffmpeg_exe).is_file():
+            raise RuntimeError(
+                f"PCM->FLAC enabled, but ffmpeg.exe was not found at: {item.ffmpeg_exe or '(unset)'}"
+            )
+        flac_dir.mkdir(parents=True, exist_ok=True)
+        replacements: dict[int, Path] = {}
+        pcm_tracks = [t for t in final_tracks if t.keep and is_pcm_audio(t)]
+        for i, tr in enumerate(pcm_tracks, start=1):
+            if self._cancel_current_event.is_set():
+                return None
+            audio_ord = get_audio_ordinal(all_tracks, tr.track_id)
+            out_flac = flac_dir / f"track_{tr.track_id}.flac"
+            self.status_changed.emit(f"Converting PCM track {tr.track_id} -> FLAC ({i}/{len(pcm_tracks)})...")
+            self.progress_changed.emit(0)
+            ff_cmd = build_ffmpeg_pcm_to_flac_cmd(item.ffmpeg_exe, item.source_mkv, out_flac, audio_ord)
+            self.log_line.emit(f"[ffmpeg] {' '.join(ff_cmd)}")
+            rc, out = run_ffmpeg_command(
+                ff_cmd,
+                total_duration_ns=duration_ns,
+                log_callback=self.log_line.emit,
+                progress_callback=self.progress_changed.emit,
+                cancel_event=self._cancel_current_event,
+                process_callback=self._set_active_proc,
+            )
+            if self._cancel_current_event.is_set() or rc == -1:
+                return None
+            if rc != 0 or not out_flac.is_file():
+                raise RuntimeError(f"ffmpeg PCM->FLAC failed on track {tr.track_id} (exit {rc}).\n{out[-300:]}")
+            replacements[tr.track_id] = out_flac
+        return replacements
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            self._cancel_current_event.clear()
+            self.queue_size_changed.emit(self._queue.qsize())
+            try:
+                outcome = self._process_one(item)
+                self.item_finished.emit(outcome)
+            finally:
+                self._queue.task_done()
+                if self._queue.empty():
+                    self.status_changed.emit("Post-processing queue idle.")
+
+    def _process_one(self, item: PostProcessItem) -> TitleOutcome:
+        is_extra = item.role == "Extra"
+        is_movie = item.library_mode == "Movie" and not is_extra
+        ep_start = (
+            self._batch_ep_cursors.get(item.batch_id, item.assigned_start_episode)
+            if (not is_extra and not is_movie and item.batch_id in self._batch_ep_cursors)
+            else item.assigned_start_episode
+        )
+
+        if is_extra:
+            ep_label = str(format_extra_relative_path(item.extra_type, item.extra_name))
+            dest_dir = item.extras_output_dir / format_extra_relative_path(item.extra_type, item.extra_name).parent
+        elif is_movie:
+            _, mf = format_movie_folder_and_filename(item.series_title, item.movie_year, item.imdb_id, item.media_server)
+            ep_label = mf
+            dest_dir = item.main_output_dir
+        else:
+            ep_label = f"S{item.season:02d}E{ep_start:02d}"
+            dest_dir = item.main_output_dir
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        temp_base_stem = f"._tmp_part_{int(time.time())}"
+        flac_dir = (item.staging_dir_to_clean / "flac") if item.staging_dir_to_clean else (item.source_mkv.parent / f"._tmp_flac_{int(time.time())}")
+
+        try:
+            # 1. Inspect & Triage (Mode A) or use pre-configured (Mode B)
+            if item.mode == "mkv" and item.pre_tracks is not None:
+                all_tracks = item.pre_all_tracks or item.pre_tracks
+                final_tracks = list(item.pre_tracks)
+                final_splits = list(item.pre_splits or [])
+                duration_ns = item.pre_duration_ns
+            else:
+                self.status_changed.emit(f"Inspecting {item.title_label}...")
+                inspection = inspect_mkv(item.mkvmerge_exe, item.source_mkv)
+                duration_ns = inspection.duration_ns
+                all_tracks = inspection.tracks
+                for w in inspection.warnings:
+                    self.log_line.emit(f"[warn] {w}")
+
+                baseline = None if (is_extra or is_movie) else self._batch_baselines.get(item.batch_id)
+                triage = triage_tracks(
+                    inspection.tracks,
+                    profile=item.profile,
+                    keep_signs_and_songs=item.keep_signs_and_songs,
+                    baseline_signature=baseline,
+                    is_extra=is_extra,
+                )
+                if not is_extra and not is_movie and item.batch_id not in self._batch_baselines and not triage.drift_detected:
+                    self._batch_baselines[item.batch_id] = triage.signature
+
+                is_multi = (not is_extra) and (not is_movie) and (
+                    item.role == "Multi-Episode"
+                    or (inspection.duration_ns > MEGA_TITLE_MIN_SECONDS * 1_000_000_000)
+                )
+                suggested_splits = suggest_episode_splits(inspection.chapters) if is_multi else []
+
+                review_reasons: list[str] = []
+                if is_multi and item.pause_chapters_on_multi:
+                    review_reasons.append("Multi-Episode title (>60 min) ready for chapter split review.")
+                if item.force_manual_review or item.profile.always_manual_review:
+                    review_reasons.append(f"Manual Track Review enabled ({item.profile.name}).")
+                if triage.drift_detected:
+                    review_reasons.extend(triage.drift_reasons)
+
+                final_tracks = triage.tracks
+                final_splits = suggested_splits
+
+                if review_reasons:
+                    self.status_changed.emit(f"Waiting for review: {item.title_label}...")
+                    self._review_event.clear()
+                    self._review_action = "approve"
+                    self.review_requested.emit(
+                        inspection,
+                        triage.tracks,
+                        suggested_splits,
+                        review_reasons,
+                        item.title_label,
+                        ep_start,
+                    )
+                    self._review_event.wait()
+
+                    if self._cancel_current_event.is_set() or self._review_action == "cancel":
+                        return TitleOutcome(
+                            title_label=item.title_label,
+                            intended_episodes=ep_label,
+                            status="cancelled",
+                            error_message="Cancelled during review.",
+                            staging_mkv_path=str(item.source_mkv),
+                        )
+                    if self._review_action == "skip":
+                        self.log_line.emit(f"[skip] Skipped {item.title_label}; staging MKV preserved at {item.source_mkv}")
+                        return TitleOutcome(
+                            title_label=item.title_label,
+                            intended_episodes=ep_label,
+                            status="skipped",
+                            error_message="Skipped by user during review.",
+                            staging_mkv_path=str(item.source_mkv),
+                        )
+                    final_tracks = self._approved_tracks
+                    final_splits = self._approved_splits
+
+            # 2. Optional PCM -> FLAC conversion
+            flac_replacements = self._convert_pcm_tracks(item, all_tracks, final_tracks, flac_dir, duration_ns)
+            if flac_replacements is None:
+                shutil.rmtree(flac_dir, ignore_errors=True)
+                return TitleOutcome(
+                    title_label=item.title_label,
+                    intended_episodes=ep_label,
+                    status="cancelled",
+                    error_message="Cancelled during PCM->FLAC conversion.",
+                    staging_mkv_path=str(item.source_mkv),
+                )
+
+            # 3. Direct-to-destination mkvmerge mux/split (minimizes SSD writes & local space!)
+            self.status_changed.emit(f"Muxing directly to {dest_dir}...")
+            self.progress_changed.emit(0)
+            mux_cmd = build_mkvmerge_cmd(
+                item.mkvmerge_exe,
+                item.source_mkv,
+                dest_dir / f"{temp_base_stem}.mkv",
+                final_tracks,
+                final_splits,
+                flac_replacements=flac_replacements,
+            )
+            self.log_line.emit(f"[mkvmerge] {' '.join(mux_cmd)}")
+            mux_rc, _mux_out = run_mkvmerge_command(
+                mux_cmd,
+                log_callback=self.log_line.emit,
+                progress_callback=self.progress_changed.emit,
+                cancel_event=self._cancel_current_event,
+                process_callback=self._set_active_proc,
+            )
+            if self._cancel_current_event.is_set() or mux_rc == -1:
+                cleanup_temp_parts(dest_dir, temp_base_stem)
+                shutil.rmtree(flac_dir, ignore_errors=True)
+                return TitleOutcome(
+                    title_label=item.title_label,
+                    intended_episodes=ep_label,
+                    status="cancelled",
+                    error_message="Cancelled during mux.",
+                    staging_mkv_path=str(item.source_mkv),
+                )
+            if mux_rc not in (0, 1):
+                raise RuntimeError(f"mkvmerge exited with code {mux_rc}.")
+
+            # 4. Instant same-volume rename (with chunked progress fallback if cross-drive)
+            def on_transfer(pct: int, copied: int, total: int) -> None:
+                self.progress_changed.emit(pct)
+                if total > 0:
+                    self.status_changed.emit(
+                        f"Finalizing {ep_label} ({pct}% — {copied / (1024**3):.2f} / {total / (1024**3):.2f} GB)..."
+                    )
+
+            self.status_changed.emit(f"Finalizing {ep_label}...")
+            if is_extra:
+                produced = collect_and_rename_extra_output(
+                    temp_mux_dir=dest_dir,
+                    base_stem=temp_base_stem,
+                    output_dir=item.extras_output_dir,
+                    extra_type=item.extra_type,
+                    extra_name=item.extra_name,
+                    progress_callback=on_transfer,
+                )
+            elif is_movie:
+                produced = collect_and_rename_movie_output(
+                    temp_mux_dir=dest_dir,
+                    base_stem=temp_base_stem,
+                    output_dir=item.main_output_dir,
+                    movie_title=item.series_title,
+                    year=item.movie_year,
+                    imdb_id=item.imdb_id,
+                    media_server=item.media_server,
+                    progress_callback=on_transfer,
+                )
+            else:
+                produced = collect_and_rename_outputs(
+                    temp_mux_dir=dest_dir,
+                    base_stem=temp_base_stem,
+                    output_dir=item.main_output_dir,
+                    series_title=item.series_title,
+                    season=item.season,
+                    start_episode=ep_start,
+                    episode_titles=item.episode_titles,
+                    progress_callback=on_transfer,
+                )
+                if item.role == "Multi-Episode" or len(produced) > 1:
+                    self._batch_ep_cursors[item.batch_id] = ep_start + len(produced)
+
+            # 5. Cleanup temp staging (NEVER delete Mode B source!)
+            shutil.rmtree(flac_dir, ignore_errors=True)
+            if item.staging_dir_to_clean is not None:
+                shutil.rmtree(item.staging_dir_to_clean, ignore_errors=True)
+            self.progress_changed.emit(100)
+
+            out_range = ep_label
+            if not is_extra and not is_movie and len(produced) > 1:
+                out_range = f"S{item.season:02d}E{ep_start:02d}-E{ep_start + len(produced) - 1:02d}"
+
+            return TitleOutcome(
+                title_label=item.title_label,
+                intended_episodes=out_range,
+                status="succeeded",
+                output_files=[str(p) for p in produced],
+            )
+        except Exception as exc:
+            cleanup_temp_parts(dest_dir, temp_base_stem)
+            shutil.rmtree(flac_dir, ignore_errors=True)
+            self.log_line.emit(f"[ERROR] {item.title_label} failed: {exc}")
+            return TitleOutcome(
+                title_label=item.title_label,
+                intended_episodes=ep_label,
+                status="failed",
+                error_message=str(exc),
+                staging_mkv_path=str(item.source_mkv),
+            )
+
+
+# ------------------------------------------------------------------ Multi-Drive Queue Manager
+
+
+class QueueManager(QObject):
+    """Coordinates N concurrent optical drive rip workers + 1 sequential post-processing queue."""
+
+    log_line = Signal(str)
+    busy_drives_changed = Signal(set)  # set[str] of disc_specs currently ripping
+    drive_progress = Signal(str, int, str)  # disc_spec, pct, status_text
+    process_status = Signal(str)
+    process_progress = Signal(int)
+    queue_size_changed = Signal(int)
+    review_requested = Signal(object, object, list, list, str, int)
+    outcome_recorded = Signal(object)  # TitleOutcome
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._rip_workers: dict[str, DriveRipWorker] = {}
+        self._process_worker = PostProcessQueueWorker(self)
+        self._process_worker.log_line.connect(self.log_line)
+        self._process_worker.status_changed.connect(self.process_status)
+        self._process_worker.progress_changed.connect(self.process_progress)
+        self._process_worker.queue_size_changed.connect(self.queue_size_changed)
+        self._process_worker.review_requested.connect(self.review_requested)
+        self._process_worker.item_finished.connect(self.outcome_recorded)
+        self._process_worker.start()
+
+    def busy_drives(self) -> set[str]:
+        return set(self._rip_workers.keys())
+
+    def is_drive_busy(self, disc_spec: str) -> bool:
+        return disc_spec in self._rip_workers
+
+    def has_active_work(self) -> bool:
+        return bool(self._rip_workers) or self._process_worker.pending_count() > 0
+
+    def enqueue_disc_batch(self, batch: DiscRipBatch) -> None:
+        if batch.disc_spec in self._rip_workers:
+            raise RuntimeError(f"Drive {batch.disc_spec} is already busy ripping.")
+
+        worker = DriveRipWorker(batch, self)
+        worker.log_line.connect(self.log_line)
+        worker.drive_progress.connect(self.drive_progress)
+        worker.item_ready.connect(self._process_worker.enqueue)
+        worker.rip_failed.connect(self.outcome_recorded)
+        worker.drive_finished.connect(self._on_drive_finished)
+
+        self._rip_workers[batch.disc_spec] = worker
+        self.busy_drives_changed.emit(self.busy_drives())
+        worker.start()
+
+    def enqueue_mode_b(self, item: PostProcessItem) -> None:
+        self._process_worker.enqueue(item)
+
+    def _on_drive_finished(self, disc_spec: str, _cancelled: bool) -> None:
+        worker = self._rip_workers.pop(disc_spec, None)
+        if worker:
+            worker.wait(2000)
+        self.drive_progress.emit(disc_spec, 100, "Drive idle (ready for next disc).")
+        self.busy_drives_changed.emit(self.busy_drives())
+
+    def submit_review(self, tracks: list[TrackInfo], splits: list[int]) -> None:
+        self._process_worker.submit_review(tracks, splits)
+
+    def skip_current_review(self) -> None:
+        self._process_worker.skip_current()
+
+    def cancel_all(self) -> None:
+        for worker in list(self._rip_workers.values()):
+            worker.cancel()
+        self._process_worker.cancel_all()
+
+    def shutdown(self) -> None:
+        for worker in list(self._rip_workers.values()):
+            worker.cancel()
+            worker.wait(3000)
+        self._rip_workers.clear()
+        self._process_worker.shutdown()
+        self._process_worker.wait(3000)

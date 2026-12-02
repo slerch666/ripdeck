@@ -1,0 +1,1361 @@
+"""Pure-Python backend for MKV inspection (mkvmerge -J / mkvextract), track triage, chapter splitting, and muxing."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from typing import Callable, Optional
+import xml.etree.ElementTree as ET
+
+from config_manager import PLEX_EXTRA_TYPES, PublisherProfile, find_mkvextract_path
+
+
+LOSSLESS_AUDIO_MARKERS = (
+    "PCM",
+    "LPCM",
+    "FLAC",
+    "TRUEHD",
+    "DTS-HD",
+    "MLP",
+    "A_PCM",
+    "A_FLAC",
+    "A_TRUEHD",
+)
+
+COMMENTARY_MARKERS = (
+    "commentary",
+    "cast",
+    "staff",
+    "director",
+    "actor",
+)
+
+CC_MARKERS = (
+    "cc",
+    "sdh",
+    "closed caption",
+    "hearing",
+)
+
+SIGNS_MARKERS = (
+    "sign",
+    "song",
+    "forced",
+)
+
+
+@dataclass
+class TrackInfo:
+    """Represents a track inside an MKV container along with user/triage decisions."""
+
+    track_id: int
+    track_type: str  # "video", "audio", "subtitles"
+    codec: str = ""
+    language: str = "und"
+    track_name: str = ""
+    default_track: bool = False
+    forced_track: bool = False
+    num_frames: Optional[int] = None
+    num_bytes: Optional[int] = None
+    keep: bool = True
+    role_label: str = ""
+    order_priority: int = 50
+
+    @property
+    def stats_metric(self) -> Optional[int]:
+        if self.num_frames is not None:
+            return self.num_frames
+        if self.num_bytes is not None:
+            return self.num_bytes
+        return None
+
+    def stats_display(self) -> str:
+        frames = f"{self.num_frames:,} f" if self.num_frames is not None else "? f"
+        if self.num_bytes is not None:
+            if self.num_bytes >= 1024 * 1024:
+                bytes_str = f"{self.num_bytes / (1024 * 1024):.1f} MB"
+            elif self.num_bytes >= 1024:
+                bytes_str = f"{self.num_bytes / 1024:.1f} KB"
+            else:
+                bytes_str = f"{self.num_bytes} B"
+        else:
+            bytes_str = "? B"
+        return f"{frames} / {bytes_str}"
+
+
+@dataclass
+class ChapterInfo:
+    """Represents a chapter entry inside an MKV file."""
+
+    chapter_number: int  # 1-indexed
+    start_ns: int
+    end_ns: Optional[int] = None
+    name: str = ""
+    split_before: bool = False
+
+    @property
+    def duration_ns(self) -> int:
+        if self.end_ns is None or self.end_ns < self.start_ns:
+            return 0
+        return self.end_ns - self.start_ns
+
+
+@dataclass
+class MkvInspection:
+    """Result of inspecting an MKV file with mkvmerge -J (+ mkvextract chapters)."""
+
+    file_path: str
+    duration_ns: int = 0
+    tracks: list[TrackInfo] = field(default_factory=list)
+    chapters: list[ChapterInfo] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TriageResult:
+    """Output of track triage against a PublisherProfile."""
+
+    tracks: list[TrackInfo]
+    drift_detected: bool
+    drift_reasons: list[str]
+    signature: tuple[int, int, tuple[str, ...], tuple[str, ...]]
+
+
+@dataclass
+class ChapterRowPreview:
+    """Computed display values for a row in the Chapter-to-Episode table."""
+
+    chapter_number: int
+    start_str: str
+    duration_str: str
+    cumulative_str: str
+    episode_label: str
+    name: str
+    split_before: bool
+
+
+def format_ns(ns: int, include_ms: bool = False) -> str:
+    """Format nanoseconds as H:MM:SS or HH:MM:SS.mmm."""
+    if ns < 0:
+        ns = 0
+    total_ms = ns // 1_000_000
+    ms = total_ms % 1000
+    total_sec = total_ms // 1000
+    hours = total_sec // 3600
+    minutes = (total_sec % 3600) // 60
+    seconds = total_sec % 60
+    if include_ms:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{ms:03d}"
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def parse_timestamp_to_ns(ts: str) -> int:
+    """Parse HH:MM:SS.nnnnnnnnn / HH:MM:SS.mmm into nanoseconds."""
+    text = ts.strip()
+    match = re.match(r"^(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d+))?$", text)
+    if not match:
+        return 0
+    hours = int(match.group(1))
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    frac_str = (match.group(4) or "").ljust(9, "0")[:9]
+    frac_ns = int(frac_str) if frac_str else 0
+    total_sec = hours * 3600 + minutes * 60 + seconds
+    return total_sec * 1_000_000_000 + frac_ns
+
+
+def _extract_stat_value(props: dict, base_key: str) -> Optional[int]:
+    """Read standard or language-suffixed MKV stats tags (e.g., tag_number_of_frames-eng)."""
+    if base_key in props and props[base_key] is not None:
+        try:
+            return int(props[base_key])
+        except (TypeError, ValueError):
+            pass
+
+    prefix = f"{base_key}-"
+    best: Optional[int] = None
+    for key, val in props.items():
+        if key.startswith(prefix) and val is not None:
+            try:
+                num = int(val)
+                if best is None or num > best:
+                    best = num
+            except (TypeError, ValueError):
+                continue
+    return best
+
+
+def _norm_lang(lang: str) -> str:
+    code = (lang or "und").strip().lower()
+    if code in ("jp", "ja", "jpn"):
+        return "jpn"
+    if code in ("en", "eng"):
+        return "eng"
+    return code or "und"
+
+
+def parse_mkvmerge_json(raw_json: str, file_path: str = "") -> MkvInspection:
+    """Parse mkvmerge -J JSON output into an MkvInspection (tracks + duration + chapter count placeholder)."""
+    data = json.loads(raw_json)
+    container = data.get("container", {}) or {}
+    container_props = container.get("properties", {}) or {}
+    duration_ns = int(container_props.get("duration", 0) or 0)
+
+    tracks: list[TrackInfo] = []
+    for t in data.get("tracks", []) or []:
+        props = t.get("properties", {}) or {}
+        track_type = str(t.get("type", "")).lower()
+        tracks.append(
+            TrackInfo(
+                track_id=int(t["id"]),
+                track_type=track_type,
+                codec=str(t.get("codec", "") or props.get("codec_id", "")),
+                language=_norm_lang(str(props.get("language", "und"))),
+                track_name=str(props.get("track_name", "") or ""),
+                default_track=bool(props.get("default_track", False)),
+                forced_track=bool(props.get("forced_track", False)),
+                num_frames=_extract_stat_value(props, "tag_number_of_frames"),
+                num_bytes=_extract_stat_value(props, "tag_number_of_bytes"),
+                keep=True,
+            )
+        )
+
+    chapters: list[ChapterInfo] = []
+    raw_chapters = data.get("chapters", []) or []
+    if raw_chapters and isinstance(raw_chapters[0], dict) and "num_entries" in raw_chapters[0]:
+        num_entries = int(raw_chapters[0].get("num_entries", 0) or 0)
+        if num_entries > 0 and duration_ns > 0:
+            # Placeholder timestamps when mkvextract wasn't available; replaced when mkvextract succeeds.
+            step = duration_ns // num_entries
+            for i in range(num_entries):
+                start = i * step
+                end = (i + 1) * step if i < num_entries - 1 else duration_ns
+                chapters.append(
+                    ChapterInfo(
+                        chapter_number=i + 1,
+                        start_ns=start,
+                        end_ns=end,
+                        name=f"Chapter {i + 1:02d}",
+                    )
+                )
+
+    return MkvInspection(
+        file_path=file_path,
+        duration_ns=duration_ns,
+        tracks=tracks,
+        chapters=chapters,
+    )
+
+
+def _finalize_chapter_ends(chapters: list[ChapterInfo], duration_ns: int) -> list[ChapterInfo]:
+    if not chapters:
+        return []
+    chapters.sort(key=lambda c: (c.start_ns, c.chapter_number))
+    for i, ch in enumerate(chapters):
+        ch.chapter_number = i + 1
+        if i + 1 < len(chapters):
+            ch.end_ns = chapters[i + 1].start_ns
+        else:
+            ch.end_ns = max(ch.start_ns, duration_ns) if duration_ns > 0 else ch.end_ns
+    return chapters
+
+
+def parse_chapters_simple(ogm_text: str, duration_ns: int = 0) -> list[ChapterInfo]:
+    """Parse mkvextract <file> chapters -s (OGM simple chapter format)."""
+    entries: dict[str, tuple[Optional[int], str]] = {}
+    order: list[str] = []
+
+    for raw_line in ogm_text.splitlines():
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        m = re.match(r"^CHAPTER(\d+)(NAME)?$", key.strip(), re.IGNORECASE)
+        if not m:
+            continue
+        idx = m.group(1)
+        is_name = bool(m.group(2))
+        if idx not in entries:
+            entries[idx] = (None, "")
+            order.append(idx)
+        start_ns, name = entries[idx]
+        if is_name:
+            entries[idx] = (start_ns, value.strip())
+        else:
+            entries[idx] = (parse_timestamp_to_ns(value), name)
+
+    chapters: list[ChapterInfo] = []
+    for num, idx in enumerate(order, start=1):
+        start_ns, name = entries[idx]
+        if start_ns is None:
+            continue
+        chapters.append(
+            ChapterInfo(
+                chapter_number=num,
+                start_ns=start_ns,
+                name=name or f"Chapter {num:02d}",
+            )
+        )
+    return _finalize_chapter_ends(chapters, duration_ns)
+
+
+def parse_chapters_xml(xml_text: str, duration_ns: int = 0) -> list[ChapterInfo]:
+    """Parse mkvextract <file> chapters (Matroska XML format)."""
+    if not xml_text.strip():
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    chapters: list[ChapterInfo] = []
+    for idx, atom in enumerate(root.findall(".//ChapterAtom"), start=1):
+        start_el = atom.find("ChapterTimeStart")
+        if start_el is None or not (start_el.text or "").strip():
+            continue
+        start_ns = parse_timestamp_to_ns(start_el.text or "")
+        end_el = atom.find("ChapterTimeEnd")
+        end_ns = parse_timestamp_to_ns(end_el.text or "") if (end_el is not None and end_el.text) else None
+        name_el = atom.find(".//ChapterDisplay/ChapterString")
+        name = (name_el.text or "").strip() if name_el is not None else ""
+        chapters.append(
+            ChapterInfo(
+                chapter_number=idx,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                name=name or f"Chapter {idx:02d}",
+            )
+        )
+    return _finalize_chapter_ends(chapters, duration_ns)
+
+
+def _windows_creation_flags() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return 0
+
+
+def inspect_mkv(mkvmerge_exe: str, mkv_path: str | Path) -> MkvInspection:
+    """Inspect an MKV file using mkvmerge -J and sibling mkvextract for chapter timestamps."""
+    mkv_str = str(mkv_path)
+    proc = subprocess.run(
+        [mkvmerge_exe, "-J", mkv_str],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_windows_creation_flags(),
+    )
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(f"mkvmerge -J failed (exit {proc.returncode}): {proc.stderr or proc.stdout}")
+
+    inspection = parse_mkvmerge_json(proc.stdout, file_path=mkv_str)
+
+    # mkvmerge -J only gives num_entries for chapters; fetch exact timestamps via mkvextract.
+    mkvextract_exe = find_mkvextract_path(mkvmerge_exe)
+    if mkvextract_exe:
+        ch_proc = subprocess.run(
+            [mkvextract_exe, mkv_str, "chapters", "-s"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_windows_creation_flags(),
+        )
+        if ch_proc.returncode == 0 and ch_proc.stdout.strip():
+            parsed = parse_chapters_simple(ch_proc.stdout, inspection.duration_ns)
+            if parsed:
+                inspection.chapters = parsed
+                return inspection
+
+        xml_proc = subprocess.run(
+            [mkvextract_exe, mkv_str, "chapters"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_windows_creation_flags(),
+        )
+        if xml_proc.returncode == 0 and xml_proc.stdout.strip():
+            parsed_xml = parse_chapters_xml(xml_proc.stdout, inspection.duration_ns)
+            if parsed_xml:
+                inspection.chapters = parsed_xml
+                return inspection
+
+        if inspection.chapters:
+            inspection.warnings.append(
+                "mkvextract returned no chapter timestamps; chapter durations are estimated evenly."
+            )
+    elif inspection.chapters:
+        inspection.warnings.append(
+            "mkvextract.exe was not found next to mkvmerge.exe; chapter durations are estimated evenly."
+        )
+
+    return inspection
+
+
+def _is_lossless_audio(track: TrackInfo) -> bool:
+    codec_up = track.codec.upper()
+    return any(marker in codec_up for marker in LOSSLESS_AUDIO_MARKERS)
+
+
+def is_pcm_audio(track: TrackInfo) -> bool:
+    """Return True if track is an uncompressed PCM/LPCM audio track."""
+    if track.track_type != "audio":
+        return False
+    codec_up = track.codec.upper()
+    return "PCM" in codec_up
+
+
+def has_kept_pcm_audio(tracks: list[TrackInfo]) -> bool:
+    """Return True if any kept track is a PCM/LPCM audio track."""
+    return any(t.keep and is_pcm_audio(t) for t in tracks)
+
+
+def get_audio_ordinal(all_tracks: list[TrackInfo], target_track_id: int) -> int:
+    """Return 0-based audio stream index (for ffmpeg -map 0:a:<ord>) in container track_id order."""
+    audio_ids = sorted(t.track_id for t in all_tracks if t.track_type == "audio")
+    try:
+        return audio_ids.index(target_track_id)
+    except ValueError as exc:
+        raise ValueError(f"Audio track_id {target_track_id} not found in container tracks {audio_ids}") from exc
+
+
+def _has_commentary_hint(track: TrackInfo) -> bool:
+    name_low = track.track_name.lower()
+    return any(marker in name_low for marker in COMMENTARY_MARKERS)
+
+
+def _is_english_lang(lang: str) -> bool:
+    return lang in ("eng", "en")
+
+
+def _compute_signature(tracks: list[TrackInfo]) -> tuple[int, int, tuple[str, ...], tuple[str, ...]]:
+    audio = [t for t in tracks if t.track_type == "audio"]
+    subs = [t for t in tracks if t.track_type == "subtitles"]
+    return (
+        len(audio),
+        len(subs),
+        tuple(t.language for t in audio),
+        tuple(t.language for t in subs),
+    )
+
+
+def triage_tracks(
+    tracks: list[TrackInfo],
+    profile: PublisherProfile,
+    keep_signs_and_songs: bool,
+    baseline_signature: Optional[tuple[int, int, tuple[str, ...], tuple[str, ...]]] = None,
+    is_extra: bool = False,
+) -> TriageResult:
+    """Apply publisher-aware audio/subtitle selection, flags, ordering, and drift detection."""
+    # Deep copy TrackInfo objects so caller originals aren't mutated unexpectedly
+    cloned = [
+        TrackInfo(
+            track_id=t.track_id,
+            track_type=t.track_type,
+            codec=t.codec,
+            language=t.language,
+            track_name=t.track_name,
+            default_track=False,
+            forced_track=False,
+            num_frames=t.num_frames,
+            num_bytes=t.num_bytes,
+            keep=False,
+            role_label="",
+            order_priority=50,
+        )
+        for t in tracks
+    ]
+
+    drift_reasons: list[str] = []
+    signature = _compute_signature(cloned)
+
+    video_tracks = [t for t in cloned if t.track_type == "video"]
+    audio_tracks = [t for t in cloned if t.track_type == "audio"]
+    sub_tracks = [t for t in cloned if t.track_type == "subtitles"]
+
+    # 1. Video
+    for idx, vt in enumerate(video_tracks):
+        vt.keep = idx == 0
+        vt.default_track = idx == 0
+        vt.role_label = "Main Video" if idx == 0 else "Secondary Video"
+        vt.order_priority = idx
+
+    # 2. Audio
+    if profile.audio_strategy == "eng_lossless_plus_jpn":
+        # Movie mode: English lossless (Default) + Japanese (lossless preferred, else lossy) if present
+        eng_audio = [t for t in audio_tracks if _is_english_lang(t.language) and not _has_commentary_hint(t)]
+        eng_lossless = [t for t in eng_audio if _is_lossless_audio(t)]
+        chosen_eng: Optional[TrackInfo] = (
+            eng_lossless[0] if eng_lossless else (eng_audio[0] if eng_audio else (audio_tracks[0] if audio_tracks else None))
+        )
+
+        jpn_audio = [t for t in audio_tracks if t.language == "jpn" and not _has_commentary_hint(t)]
+        jpn_lossless = [t for t in jpn_audio if _is_lossless_audio(t)]
+        chosen_jpn: Optional[TrackInfo] = (
+            jpn_lossless[0] if jpn_lossless else (jpn_audio[0] if jpn_audio else None)
+        )
+        if chosen_jpn is not None and chosen_eng is not None and chosen_jpn.track_id == chosen_eng.track_id:
+            chosen_jpn = None
+
+        if chosen_eng is None:
+            drift_reasons.append("No audio track found.")
+
+        for idx, at in enumerate(audio_tracks):
+            if chosen_eng is not None and at.track_id == chosen_eng.track_id:
+                at.keep = True
+                at.default_track = True
+                at.role_label = "Main Audio (ENG Lossless)" if _is_lossless_audio(at) else "Main Audio (ENG)"
+                at.order_priority = 0
+            elif chosen_jpn is not None and at.track_id == chosen_jpn.track_id:
+                at.keep = True
+                at.default_track = False
+                at.role_label = "Japanese Audio (Lossless)" if _is_lossless_audio(at) else "Japanese Audio"
+                at.order_priority = 1
+            else:
+                at.keep = False
+                at.default_track = False
+                at.role_label = "Commentary (Dropped)" if _has_commentary_hint(at) else f"Audio ({at.language.upper()})"
+                at.order_priority = 10 + idx
+    else:
+        # Anime mode: Japanese lossless/PCM preferred
+        if any(_has_commentary_hint(t) for t in audio_tracks):
+            drift_reasons.append("Commentary/cast/staff audio track hint detected — verify audio selection.")
+
+        jpn_audio = [t for t in audio_tracks if t.language == "jpn"]
+        jpn_lossless = [t for t in jpn_audio if _is_lossless_audio(t) and not _has_commentary_hint(t)]
+
+        chosen_audio: Optional[TrackInfo] = None
+        if len(jpn_lossless) == 1:
+            chosen_audio = jpn_lossless[0]
+        elif len(jpn_lossless) > 1:
+            chosen_audio = jpn_lossless[0]
+            drift_reasons.append(
+                f"Found {len(jpn_lossless)} Japanese lossless audio tracks — verify which is main vs commentary."
+            )
+        elif len(jpn_audio) == 1:
+            chosen_audio = jpn_audio[0]
+            drift_reasons.append(
+                f"No lossless Japanese audio detected (found {chosen_audio.codec}); selected available Japanese track."
+            )
+        elif len(jpn_audio) > 1:
+            chosen_audio = jpn_audio[0]
+            drift_reasons.append("Multiple lossy Japanese audio tracks found — verify main audio track.")
+        else:
+            if audio_tracks:
+                chosen_audio = audio_tracks[0]
+            drift_reasons.append("No Japanese (jpn) audio track found — manual audio selection required.")
+
+        for idx, at in enumerate(audio_tracks):
+            if chosen_audio is not None and at.track_id == chosen_audio.track_id:
+                at.keep = True
+                at.default_track = True
+                at.role_label = "Main Audio (JPN Lossless)" if _is_lossless_audio(at) else "Main Audio"
+                at.order_priority = 0
+            else:
+                at.keep = False
+                at.default_track = False
+                if _has_commentary_hint(at):
+                    at.role_label = "Commentary (Dropped)"
+                else:
+                    at.role_label = f"Audio ({at.language.upper()})"
+                at.order_priority = 10 + idx
+
+    # 3. Subtitles
+    if profile.subtitle_strategy == "movie_standard":
+        eng_subs = [t for t in sub_tracks if _is_english_lang(t.language)]
+        jpn_subs = [t for t in sub_tracks if t.language == "jpn"]
+
+        for st in sub_tracks:
+            st.keep = False
+            st.default_track = False
+            st.forced_track = False
+            st.role_label = f"Sub ({st.language.upper()})"
+            st.order_priority = 90
+
+        if len(eng_subs) == 1:
+            eng_subs[0].keep = True
+            eng_subs[0].role_label = "English Full"
+            eng_subs[0].order_priority = 15
+            if not eng_subs[0].track_name:
+                eng_subs[0].track_name = "English"
+        elif len(eng_subs) >= 2:
+            if all(s.stats_metric is not None for s in eng_subs):
+                by_size = sorted(eng_subs, key=lambda s: s.stats_metric or 0)
+                forced_t = by_size[0]
+                full_t = by_size[-1]
+                forced_t.keep = True
+                forced_t.forced_track = True
+                forced_t.role_label = "English Forced"
+                forced_t.order_priority = 10
+                if not forced_t.track_name:
+                    forced_t.track_name = "English (Forced)"
+
+                full_t.keep = True
+                full_t.forced_track = False
+                full_t.role_label = "English Full"
+                full_t.order_priority = 15
+                if not full_t.track_name:
+                    full_t.track_name = "English"
+            else:
+                drift_reasons.append("Movie English subtitles missing stats tags — verify Forced vs Full.")
+                eng_subs[0].keep = True
+                eng_subs[0].role_label = "English Sub (Review)"
+                eng_subs[0].order_priority = 10
+
+        # Anytime Japanese subtitles are included, keep ALL of them (not forced)
+        for j_idx, jt in enumerate(jpn_subs):
+            jt.keep = True
+            jt.default_track = False
+            jt.forced_track = False
+            jt.role_label = "Japanese Subtitles"
+            jt.order_priority = 25 + j_idx
+            if not jt.track_name:
+                jt.track_name = "Japanese"
+    else:
+        eng_subs = [t for t in sub_tracks if _is_english_lang(t.language)]
+        if not eng_subs:
+            und_subs = [t for t in sub_tracks if t.language == "und"]
+            if und_subs:
+                eng_subs = und_subs
+                drift_reasons.append("Subtitle language marked 'und' (no 'eng') — verify subtitle tracks.")
+
+        for st in sub_tracks:
+            if st not in eng_subs:
+                st.keep = False
+                st.role_label = f"Non-ENG ({st.language.upper()})"
+                st.order_priority = 90
+
+        if not eng_subs:
+            if not is_extra:
+                drift_reasons.append("No English subtitle tracks found.")
+        elif len(eng_subs) == 1:
+            only = eng_subs[0]
+            only.keep = True
+            only.default_track = True
+            only.forced_track = False
+            only.role_label = "Full Dialogue"
+            only.order_priority = 10
+            if not only.track_name:
+                only.track_name = "Full Dialogue"
+        elif len(eng_subs) == 2:
+            metrics = [s.stats_metric for s in eng_subs]
+            if any(m is None for m in metrics):
+                drift_reasons.append(
+                    "Missing MKV frame/byte statistics on 2 English subtitle tracks — cannot safely auto-detect Full vs Signs."
+                )
+                # Tentative fallback
+                full_t, signs_t = eng_subs[0], eng_subs[1]
+            else:
+                # Largest is Full Dialogue, smaller is Signs & Songs
+                sorted_by_size = sorted(eng_subs, key=lambda s: s.stats_metric or 0, reverse=True)
+                full_t, signs_t = sorted_by_size[0], sorted_by_size[1]
+                full_m = full_t.stats_metric or 0
+                signs_m = signs_t.stats_metric or 0
+                if full_m > 0 and signs_m / full_m >= 0.95:
+                    drift_reasons.append(
+                        "Two English subtitle tracks have nearly identical sizes (possible Full + CC/SDH instead of Signs) — review required."
+                    )
+
+            full_t.keep = True
+            full_t.default_track = True
+            full_t.forced_track = False
+            full_t.role_label = "Full Dialogue"
+            full_t.order_priority = 10
+            if not full_t.track_name:
+                full_t.track_name = "Full Dialogue"
+
+            signs_t.keep = keep_signs_and_songs
+            signs_t.default_track = False
+            signs_t.forced_track = True
+            signs_t.role_label = "Signs & Songs" if keep_signs_and_songs else "Signs & Songs (Skipped)"
+            signs_t.order_priority = 20
+            if not signs_t.track_name:
+                signs_t.track_name = "Signs & Songs"
+        elif len(eng_subs) == 3 and profile.subtitle_strategy == "sentai_three_stream":
+            # Sentai expected order: [0] Signs & Songs, [1] Full Dialogue, [2] Closed Captions (CC)
+            metrics = [s.stats_metric for s in eng_subs]
+            if any(m is None for m in metrics):
+                drift_reasons.append(
+                    "Sentai 3-stream subtitles missing MKV frame/byte statistics — cannot verify [Signs, Full, CC] order."
+                )
+                signs_t, full_t, cc_t = eng_subs[0], eng_subs[1], eng_subs[2]
+            else:
+                m0, m1, m2 = metrics[0] or 0, metrics[1] or 0, metrics[2] or 0
+                # Sanity check: stream 0 (Signs) must be clearly smaller (< 65%) than both stream 1 and stream 2
+                if m1 > 0 and m2 > 0 and m0 < 0.65 * min(m1, m2):
+                    signs_t, full_t, cc_t = eng_subs[0], eng_subs[1], eng_subs[2]
+                else:
+                    drift_reasons.append(
+                        "Sentai 3-stream subtitle sizes do not match [Signs < Full & CC] pattern — manual verification needed."
+                    )
+                    sorted_subs = sorted(eng_subs, key=lambda s: s.stats_metric or 0)
+                    signs_t, full_t, cc_t = sorted_subs[0], sorted_subs[2], sorted_subs[1]
+
+            full_t.keep = True
+            full_t.default_track = True
+            full_t.forced_track = False
+            full_t.role_label = "Full Dialogue"
+            full_t.order_priority = 10
+            if not full_t.track_name:
+                full_t.track_name = "Full Dialogue"
+
+            signs_t.keep = keep_signs_and_songs
+            signs_t.default_track = False
+            signs_t.forced_track = True
+            signs_t.role_label = "Signs & Songs" if keep_signs_and_songs else "Signs & Songs (Skipped)"
+            signs_t.order_priority = 20
+            if not signs_t.track_name:
+                signs_t.track_name = "Signs & Songs"
+
+            cc_t.keep = False
+            cc_t.default_track = False
+            cc_t.forced_track = False
+            cc_t.role_label = "CC / SDH (Dropped)"
+            cc_t.order_priority = 30
+        else:
+            # 3 subs on non-Sentai profile OR 4+ subs anywhere
+            drift_reasons.append(
+                f"Unexpected number of English subtitle tracks ({len(eng_subs)}) for {profile.name} — manual selection needed."
+            )
+            if all(s.stats_metric is not None for s in eng_subs):
+                sorted_subs = sorted(eng_subs, key=lambda s: s.stats_metric or 0, reverse=True)
+                full_t = sorted_subs[0]
+                signs_t = sorted_subs[-1]
+                others = sorted_subs[1:-1]
+            else:
+                full_t = eng_subs[0]
+                signs_t = eng_subs[1]
+                others = eng_subs[2:]
+
+            full_t.keep = True
+            full_t.default_track = True
+            full_t.forced_track = False
+            full_t.role_label = "Full Dialogue"
+            full_t.order_priority = 10
+
+            signs_t.keep = keep_signs_and_songs
+            signs_t.default_track = False
+            signs_t.forced_track = True
+            signs_t.role_label = "Signs & Songs" if keep_signs_and_songs else "Signs & Songs (Skipped)"
+            signs_t.order_priority = 20
+
+            for idx, ot in enumerate(others):
+                ot.keep = False
+                ot.role_label = "Extra Sub (Review)"
+                ot.order_priority = 40 + idx
+
+    # 4. Batch baseline drift check (skip for Extra-role titles whose track layout naturally differs)
+    if not is_extra and baseline_signature is not None and signature != baseline_signature:
+        drift_reasons.append(
+            "Track layout differs from Episode 1 baseline "
+            f"(expected {baseline_signature[0]} audio / {baseline_signature[1]} subs, "
+            f"got {signature[0]} audio / {signature[1]} subs)."
+        )
+
+    # Order tracks: Video -> Audio -> Subtitles (Full Dialogue first, then Signs & Songs)
+    ordered = (
+        sorted(video_tracks, key=lambda t: (t.order_priority, t.track_id))
+        + sorted(audio_tracks, key=lambda t: (t.order_priority, t.track_id))
+        + sorted(sub_tracks, key=lambda t: (t.order_priority, t.track_id))
+    )
+
+    return TriageResult(
+        tracks=ordered,
+        drift_detected=bool(drift_reasons),
+        drift_reasons=drift_reasons,
+        signature=signature,
+    )
+
+
+def suggest_episode_splits(
+    chapters: list[ChapterInfo],
+    target_min: float = 24.0,
+    min_min: float = 20.0,
+    max_min: float = 27.0,
+) -> list[int]:
+    """Return 1-indexed chapter numbers (>= 2) where a new episode should begin."""
+    if len(chapters) < 2:
+        return []
+
+    target_ns = int(target_min * 60 * 1_000_000_000)
+    min_ns = int(min_min * 60 * 1_000_000_000)
+    max_ns = int(max_min * 60 * 1_000_000_000)
+    min_stub_ns = 5 * 60 * 1_000_000_000
+
+    total_ns = sum(ch.duration_ns for ch in chapters)
+    # If the entire file is roughly one episode, don't split
+    if total_ns <= max_ns + min_stub_ns:
+        return []
+
+    splits: list[int] = []
+    cum_ns = 0
+    remaining_ns = total_ns
+
+    for idx, ch in enumerate(chapters):
+        cum_ns += ch.duration_ns
+        remaining_ns -= ch.duration_ns
+        if idx == len(chapters) - 1:
+            break
+
+        next_ch = chapters[idx + 1]
+        # Avoid creating a tiny < 5 min trailing stub at the very end
+        if remaining_ns < min_stub_ns:
+            continue
+
+        if min_ns <= cum_ns <= max_ns:
+            next_cum = cum_ns + next_ch.duration_ns
+            if next_cum > max_ns or abs(cum_ns - target_ns) <= abs(next_cum - target_ns):
+                splits.append(next_ch.chapter_number)
+                cum_ns = 0
+        elif cum_ns > max_ns:
+            splits.append(next_ch.chapter_number)
+            cum_ns = 0
+
+    return splits
+
+
+def sanitize_filename(name: str) -> str:
+    """Strip Windows-illegal characters from a series title or filename component."""
+    cleaned = re.sub(r'[<>:"/\\|?*]', "", name or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(".")
+    return cleaned or "Untitled"
+
+
+def format_episode_filename(
+    series_title: str,
+    season: int,
+    episode: int,
+    episode_title: str = "",
+) -> str:
+    safe_title = sanitize_filename(series_title)
+    ep_code = f"S{season:02d}E{episode:02d}"
+    if episode_title and episode_title.strip():
+        safe_ep = sanitize_filename(episode_title)
+        return f"{safe_title} - {ep_code} - {safe_ep}.mkv"
+    return f"{safe_title} - {ep_code}.mkv"
+
+
+def format_movie_folder_and_filename(
+    movie_title: str,
+    year: str = "",
+    imdb_id: str = "",
+    media_server: str = "Plex",
+) -> tuple[str, str]:
+    """Return (folder_name, filename) formatted for Plex ({imdb-tt...}) or Jellyfin ([imdbid-tt...])."""
+    safe_title = sanitize_filename(movie_title)
+    yr = re.sub(r"[^0-9]", "", (year or "").strip())[:4]
+    base = f"{safe_title} ({yr})" if yr else safe_title
+    clean_imdb = (imdb_id or "").strip().lower()
+    if clean_imdb:
+        tag = f"[imdbid-{clean_imdb}]" if media_server == "Jellyfin" else f"{{imdb-{clean_imdb}}}"
+        base = f"{base} {tag}"
+    return base, f"{base}.mkv"
+
+
+def resolve_tv_output_dirs(
+    anime_tv_root: str,
+    series_title: str,
+    season: int,
+    custom_override: str = "",
+) -> tuple[Path, Path]:
+    """Return (season_episode_dir, show_extras_root) for Anime TV."""
+    override = (custom_override or "").strip()
+    if override:
+        p = Path(override)
+        return p, p
+    root = Path(anime_tv_root.strip() or r"Z:\\")
+    show_root = root / sanitize_filename(series_title)
+    season_dir = show_root / f"Season {season:02d}"
+    return season_dir, show_root
+
+
+def resolve_movie_output_dir(
+    movie_root: str,
+    movie_title: str,
+    year: str = "",
+    imdb_id: str = "",
+    media_server: str = "Plex",
+    custom_override: str = "",
+) -> Path:
+    """Return target movie folder (e.g. Y:\\Title (Year) {imdb-tt...}) or custom override."""
+    override = (custom_override or "").strip()
+    if override:
+        return Path(override)
+    root = Path(movie_root.strip() or r"Y:\\")
+    folder_name, _ = format_movie_folder_and_filename(movie_title, year, imdb_id, media_server)
+    return root / folder_name
+
+
+def format_extra_relative_path(extra_type: str, extra_name: str) -> Path:
+    """Return Plex/Jellyfin-approved relative path '<Extra Type>/<Extra Name>.mkv'."""
+    folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"
+    safe_name = sanitize_filename(extra_name or "Extra")
+    return Path(folder) / f"{safe_name}.mkv"
+
+
+def compute_chapter_rows(
+    chapters: list[ChapterInfo],
+    series_title: str,
+    season: int,
+    start_episode: int,
+) -> list[ChapterRowPreview]:
+    """Compute cumulative episode runtimes and episode labels for UI display."""
+    rows: list[ChapterRowPreview] = []
+    cum_ns = 0
+    ep_num = start_episode
+
+    for idx, ch in enumerate(chapters):
+        is_split = bool(ch.split_before) and idx > 0
+        if is_split:
+            cum_ns = 0
+            ep_num += 1
+        cum_ns += ch.duration_ns
+        rows.append(
+            ChapterRowPreview(
+                chapter_number=ch.chapter_number,
+                start_str=format_ns(ch.start_ns),
+                duration_str=format_ns(ch.duration_ns),
+                cumulative_str=format_ns(cum_ns),
+                episode_label=f"S{season:02d}E{ep_num:02d}",
+                name=ch.name or f"Chapter {ch.chapter_number:02d}",
+                split_before=is_split,
+            )
+        )
+    return rows
+
+
+def build_mkvmerge_cmd(
+    mkvmerge_exe: str,
+    input_mkv: str | Path,
+    output_mkv: str | Path,
+    tracks: list[TrackInfo],
+    split_chapters: Optional[list[int]] = None,
+    flac_replacements: Optional[dict[int, Path]] = None,
+) -> list[str]:
+    """Build an mkvmerge command respecting track selection, flags, track order, chapter splits, and optional FLAC replacements."""
+    replacements = flac_replacements or {}
+    cmd: list[str] = [mkvmerge_exe, "--gui-mode", "-o", str(output_mkv)]
+
+    kept_all = [t for t in tracks if t.keep]
+    kept_video = [t for t in kept_all if t.track_type == "video"]
+    kept_audio_in0 = [t for t in kept_all if t.track_type == "audio" and t.track_id not in replacements]
+    kept_subs = [t for t in kept_all if t.track_type == "subtitles"]
+
+    # Map each replaced track_id to its mkvmerge input file index (1, 2, ...)
+    replacement_entries: list[tuple[int, TrackInfo, Path]] = []
+    replacement_idx_map: dict[int, int] = {}
+    next_input_idx = 1
+    for t in kept_all:
+        if t.track_id in replacements:
+            replacement_entries.append((next_input_idx, t, replacements[t.track_id]))
+            replacement_idx_map[t.track_id] = next_input_idx
+            next_input_idx += 1
+
+    # Global options: --split and --track-order
+    valid_splits = sorted({int(c) for c in (split_chapters or []) if int(c) >= 2})
+    if valid_splits:
+        cmd.extend(["--split", f"chapters:{','.join(str(c) for c in valid_splits)}"])
+
+    if kept_all:
+        order_tokens: list[str] = []
+        for t in kept_all:
+            if t.track_id in replacement_idx_map:
+                order_tokens.append(f"{replacement_idx_map[t.track_id]}:0")
+            else:
+                order_tokens.append(f"0:{t.track_id}")
+        cmd.extend(["--track-order", ",".join(order_tokens)])
+
+    # Input 0 (source MKV) track selection & per-track flags
+    if kept_video:
+        cmd.extend(["-d", ",".join(str(t.track_id) for t in kept_video)])
+    else:
+        cmd.append("-D")
+
+    if kept_audio_in0:
+        cmd.extend(["-a", ",".join(str(t.track_id) for t in kept_audio_in0)])
+    else:
+        cmd.append("-A")
+
+    if kept_subs:
+        cmd.extend(["-s", ",".join(str(t.track_id) for t in kept_subs)])
+    else:
+        cmd.append("-S")
+
+    for t in kept_all:
+        if t.track_id in replacement_idx_map:
+            continue
+        if t.track_type in ("audio", "subtitles"):
+            cmd.extend(["--default-track-flag", f"{t.track_id}:{'1' if t.default_track else '0'}"])
+        if t.track_type == "subtitles":
+            cmd.extend(["--forced-display-flag", f"{t.track_id}:{'1' if t.forced_track else '0'}"])
+        if t.track_name.strip():
+            cmd.extend(["--track-name", f"{t.track_id}:{t.track_name.strip()}"])
+
+    cmd.append(str(input_mkv))
+
+    # Additional inputs for PCM -> FLAC converted audio tracks
+    for _in_idx, t, flac_path in replacement_entries:
+        cmd.extend(["--language", f"0:{t.language or 'und'}"])
+        cmd.extend(["--default-track-flag", f"0:{'1' if t.default_track else '0'}"])
+        if t.track_name.strip():
+            cmd.extend(["--track-name", f"0:{t.track_name.strip()}"])
+        cmd.append(str(flac_path))
+
+    return cmd
+
+
+def build_ffmpeg_pcm_to_flac_cmd(
+    ffmpeg_exe: str,
+    input_mkv: str | Path,
+    output_flac: str | Path,
+    audio_ordinal: int,
+) -> list[str]:
+    """Build an audio-only ffmpeg command converting one PCM stream to lossless FLAC at source bit depth & sample rate."""
+    return [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-stats",
+        "-i",
+        str(input_mkv),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map",
+        f"0:a:{audio_ordinal}",
+        "-c:a",
+        "flac",
+        "-compression_level",
+        "8",
+        str(output_flac),
+    ]
+
+
+def parse_ffmpeg_time_progress(line: str, total_duration_ns: int) -> Optional[int]:
+    """Parse ffmpeg stats output 'time=HH:MM:SS.xx' into 0..100 percentage."""
+    if total_duration_ns <= 0:
+        return None
+    m = re.search(r"time=(\d+:\d{2}:\d{2}(?:\.\d+)?)", line)
+    if not m:
+        return None
+    cur_ns = parse_timestamp_to_ns(m.group(1))
+    pct = int((cur_ns / total_duration_ns) * 100)
+    return max(0, min(100, pct))
+
+
+def run_ffmpeg_command(
+    cmd: list[str],
+    total_duration_ns: int = 0,
+    log_callback: Optional[Callable[[str], None]] = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    process_callback: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
+) -> tuple[int, str]:
+    """Execute ffmpeg synchronously with live progress parsing and clean cancellation."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=_windows_creation_flags(),
+    )
+    if process_callback:
+        process_callback(proc)
+
+    lines: list[str] = []
+    cancelled = False
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+                _terminate_process(proc)
+                break
+
+            # ffmpeg -stats uses \r updates
+            for segment in raw_line.replace("\r", "\n").splitlines():
+                seg = segment.strip()
+                if not seg:
+                    continue
+                lines.append(seg)
+                pct = parse_ffmpeg_time_progress(seg, total_duration_ns)
+                if pct is not None:
+                    if progress_callback:
+                        progress_callback(pct)
+                    continue
+                if log_callback:
+                    log_callback(seg)
+
+        if cancel_event and cancel_event.is_set() and not cancelled:
+            cancelled = True
+            _terminate_process(proc)
+
+        return_code = proc.wait()
+        if cancelled:
+            return -1, "\n".join(lines)
+        return return_code, "\n".join(lines)
+    finally:
+        if process_callback:
+            process_callback(None)
+
+
+def parse_mkvmerge_progress(line: str) -> Optional[int]:
+    """Parse #GUI#progress 45% or Progress: 45% lines from mkvmerge."""
+    text = line.strip()
+    m = re.search(r"(?:#GUI#progress|Progress:)\s*(\d+)%", text, re.IGNORECASE)
+    if not m:
+        return None
+    return max(0, min(100, int(m.group(1))))
+
+
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def run_mkvmerge_command(
+    cmd: list[str],
+    log_callback: Optional[Callable[[str], None]] = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    process_callback: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
+) -> tuple[int, str]:
+    """Execute mkvmerge synchronously, streaming logs and progress updates."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=_windows_creation_flags(),
+    )
+    if process_callback:
+        process_callback(proc)
+
+    lines: list[str] = []
+    cancelled = False
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+                _terminate_process(proc)
+                break
+
+            line = raw_line.rstrip("\r\n")
+            lines.append(line)
+
+            pct = parse_mkvmerge_progress(line)
+            if pct is not None:
+                if progress_callback:
+                    progress_callback(pct)
+                continue
+
+            if line.startswith("#GUI#begin_scanning") or line.startswith("#GUI#warning"):
+                if log_callback:
+                    log_callback(line)
+                continue
+
+            if log_callback and line:
+                log_callback(line)
+
+        if cancel_event and cancel_event.is_set() and not cancelled:
+            cancelled = True
+            _terminate_process(proc)
+
+        return_code = proc.wait()
+        if cancelled:
+            return -1, "\n".join(lines)
+        return return_code, "\n".join(lines)
+    finally:
+        if process_callback:
+            process_callback(None)
+
+
+def cleanup_temp_parts(target_dir: str | Path, base_stem: str) -> None:
+    """Remove any leftover temporary mux parts (e.g. ._tmp_part*.mkv) on error or cancel."""
+    d = Path(target_dir)
+    if not d.is_dir():
+        return
+    for pattern in (f"{base_stem}.mkv", f"{base_stem}-*.mkv"):
+        for p in d.glob(pattern):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def move_file_with_progress(
+    src: Path,
+    dst: Path,
+    progress_callback: Optional[Callable[[int, int, int], None]] = None,
+) -> None:
+    """Instant same-volume atomic rename via os.replace; falls back to chunked copy with progress across drives."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(str(src), str(dst))
+        if progress_callback:
+            size = dst.stat().st_size if dst.is_file() else 0
+            progress_callback(100, size, size)
+        return
+    except OSError:
+        pass
+
+    # Cross-drive fallback: copy in 8 MB chunks so UI shows live progress instead of freezing
+    total = src.stat().st_size if src.is_file() else 0
+    copied = 0
+    chunk_size = 8 * 1024 * 1024
+    with src.open("rb") as f_in, dst.open("wb") as f_out:
+        while True:
+            buf = f_in.read(chunk_size)
+            if not buf:
+                break
+            f_out.write(buf)
+            copied += len(buf)
+            if progress_callback and total > 0:
+                pct = max(0, min(100, int((copied / total) * 100)))
+                progress_callback(pct, copied, total)
+    try:
+        src.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _resolve_unique_target(target: Path) -> Path:
+    if not target.exists():
+        return target
+    stem = target.stem
+    suffix = target.suffix
+    counter = 2
+    candidate = target.parent / f"{stem} ({counter}){suffix}"
+    while candidate.exists():
+        counter += 1
+        candidate = target.parent / f"{stem} ({counter}){suffix}"
+    return candidate
+
+
+def _find_mux_sources(src_dir: Path, base_stem: str) -> list[Path]:
+    single = src_dir / f"{base_stem}.mkv"
+    split_parts = sorted(src_dir.glob(f"{base_stem}-*.mkv"))
+    if split_parts:
+        return split_parts
+    if single.is_file():
+        return [single]
+    return sorted(p for p in src_dir.glob("*.mkv") if not p.name.startswith("._tmp_") or base_stem in p.name)
+
+
+def collect_and_rename_outputs(
+    temp_mux_dir: str | Path,
+    base_stem: str,
+    output_dir: str | Path,
+    series_title: str,
+    season: int,
+    start_episode: int,
+    episode_titles: Optional[dict[int, str]] = None,
+    progress_callback: Optional[Callable[[int, int, int], None]] = None,
+) -> list[Path]:
+    """Rename/move temp muxed files (._tmp_part*.mkv) to final SxxExx names in output_dir."""
+    src_dir = Path(temp_mux_dir)
+    dest_dir = Path(output_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    titles_map = episode_titles or {}
+
+    sources = _find_mux_sources(src_dir, base_stem)
+    if not sources:
+        raise FileNotFoundError(f"No output MKV files produced in {src_dir}")
+
+    final_paths: list[Path] = []
+    for idx, src in enumerate(sources):
+        ep = start_episode + idx
+        ep_title = titles_map.get(ep, "")
+        target = _resolve_unique_target(dest_dir / format_episode_filename(series_title, season, ep, ep_title))
+        move_file_with_progress(src, target, progress_callback=progress_callback)
+        final_paths.append(target)
+
+    return final_paths
+
+
+def collect_and_rename_movie_output(
+    temp_mux_dir: str | Path,
+    base_stem: str,
+    output_dir: str | Path,
+    movie_title: str,
+    year: str = "",
+    imdb_id: str = "",
+    media_server: str = "Plex",
+    progress_callback: Optional[Callable[[int, int, int], None]] = None,
+) -> list[Path]:
+    """Rename/move temp muxed Movie file(s) into Plex/Jellyfin movie naming."""
+    src_dir = Path(temp_mux_dir)
+    dest_dir = Path(output_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = _find_mux_sources(src_dir, base_stem)
+    if not sources:
+        raise FileNotFoundError(f"No output MKV files produced in {src_dir}")
+
+    _, movie_filename = format_movie_folder_and_filename(movie_title, year, imdb_id, media_server)
+    base_stem_name = Path(movie_filename).stem
+    final_paths: list[Path] = []
+    for idx, src in enumerate(sources):
+        fname = movie_filename if len(sources) == 1 else f"{base_stem_name} - part{idx + 1}.mkv"
+        target = _resolve_unique_target(dest_dir / fname)
+        move_file_with_progress(src, target, progress_callback=progress_callback)
+        final_paths.append(target)
+    return final_paths
+
+
+def collect_and_rename_extra_output(
+    temp_mux_dir: str | Path,
+    base_stem: str,
+    output_dir: str | Path,
+    extra_type: str,
+    extra_name: str,
+    progress_callback: Optional[Callable[[int, int, int], None]] = None,
+) -> list[Path]:
+    """Rename/move temp muxed Extra file(s) into Plex/Jellyfin subfolder '<output_dir>/<Extra Type>/<Extra Name>.mkv'."""
+    src_dir = Path(temp_mux_dir)
+    rel_path = format_extra_relative_path(extra_type, extra_name)
+    dest_folder = Path(output_dir) / rel_path.parent
+    dest_folder.mkdir(parents=True, exist_ok=True)
+
+    sources = _find_mux_sources(src_dir, base_stem)
+    if not sources:
+        raise FileNotFoundError(f"No output MKV files produced in {src_dir}")
+
+    base_name = rel_path.stem
+    final_paths: list[Path] = []
+    for idx, src in enumerate(sources):
+        filename = f"{base_name}.mkv" if len(sources) == 1 else f"{base_name} - Part {idx + 1}.mkv"
+        target = _resolve_unique_target(dest_folder / filename)
+        move_file_with_progress(src, target, progress_callback=progress_callback)
+        final_paths.append(target)
+
+    return final_paths

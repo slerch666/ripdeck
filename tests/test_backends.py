@@ -1,0 +1,563 @@
+"""Unit tests for AnimeMKV Studio backends, config persistence, and Mode B safety."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from config_manager import AppConfig, ConfigManager, get_profile
+from makemkv_backend import (
+    DiscTitle,
+    build_rip_cmd,
+    parse_disc_info,
+    parse_drives,
+    parse_progress_line,
+    select_recommended_titles,
+)
+from metadata_backend import (
+    detect_next_episode_number,
+    extract_imdb_id,
+    parse_disc_label,
+)
+from mkvmerge_backend import (
+    ChapterInfo,
+    TrackInfo,
+    build_ffmpeg_pcm_to_flac_cmd,
+    build_mkvmerge_cmd,
+    cleanup_temp_parts,
+    collect_and_rename_extra_output,
+    collect_and_rename_movie_output,
+    collect_and_rename_outputs,
+    compute_chapter_rows,
+    format_episode_filename,
+    format_extra_relative_path,
+    format_movie_folder_and_filename,
+    get_audio_ordinal,
+    is_pcm_audio,
+    parse_chapters_simple,
+    parse_chapters_xml,
+    parse_ffmpeg_time_progress,
+    parse_mkvmerge_json,
+    parse_mkvmerge_progress,
+    resolve_movie_output_dir,
+    resolve_tv_output_dirs,
+    sanitize_filename,
+    suggest_episode_splits,
+    triage_tracks,
+)
+
+
+class TestConfigManager(unittest.TestCase):
+    def test_save_and_load_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            mgr = ConfigManager(cfg_path)
+            cfg = AppConfig(
+                makemkv_path=r"C:\Tools\makemkvcon64.exe",
+                mkvmerge_path=r"C:\Tools\mkvmerge.exe",
+                ffmpeg_path=r"C:\Tools\ffmpeg.exe",
+                makemkv_profile_path=r"C:\Tools\custom.mmcp.xml",
+                staging_dir=r"D:\Temp\Staging",
+                output_dir=r"E:\Anime",
+                keep_signs_and_songs=False,
+                convert_pcm_to_flac=True,
+                active_profile="Sentai",
+                force_manual_review=True,
+                last_series_title="Cowboy Bebop",
+                last_season=2,
+                last_start_episode=5,
+            )
+            mgr.save(cfg)
+            loaded = mgr.load()
+            self.assertEqual(loaded.makemkv_path, cfg.makemkv_path)
+            self.assertEqual(loaded.mkvmerge_path, cfg.mkvmerge_path)
+            self.assertEqual(loaded.ffmpeg_path, cfg.ffmpeg_path)
+            self.assertEqual(loaded.makemkv_profile_path, cfg.makemkv_profile_path)
+            self.assertEqual(loaded.staging_dir, cfg.staging_dir)
+            self.assertEqual(loaded.output_dir, cfg.output_dir)
+            self.assertFalse(loaded.keep_signs_and_songs)
+            self.assertTrue(loaded.convert_pcm_to_flac)
+            self.assertEqual(loaded.active_profile, "Sentai")
+            self.assertTrue(loaded.force_manual_review)
+            self.assertEqual(loaded.last_series_title, "Cowboy Bebop")
+            self.assertEqual(loaded.last_season, 2)
+            self.assertEqual(loaded.last_start_episode, 5)
+
+
+class TestMakeMKVBackend(unittest.TestCase):
+    def test_parse_drives_filters_unused_slots(self) -> None:
+        raw = (
+            'DRV:0,2,999,12,"BD-RE  WH16NS60","ANIME_DISC_1","D:"\n'
+            'DRV:1,0,999,0,"DVD-ROM Virtual","","E:"\n'
+            'DRV:2,256,999,0,"","",""\n'
+        )
+        drives = parse_drives(raw)
+        self.assertEqual(len(drives), 2)
+        self.assertTrue(drives[0].has_disc)
+        self.assertEqual(drives[0].spec, "disc:0")
+        self.assertEqual(drives[0].disc_name, "ANIME_DISC_1")
+        self.assertFalse(drives[1].has_disc)
+        self.assertEqual(drives[1].spec, "disc:1")
+
+    def test_parse_disc_info_and_progress(self) -> None:
+        raw = (
+            'CINFO:2,0,"TEST_DISC"\n'
+            'TINFO:0,2,0,"Title 0"\n'
+            'TINFO:0,8,0,"24"\n'
+            'TINFO:0,9,0,"1:36:00"\n'
+            'TINFO:0,11,0,"21474836480"\n'
+            'TINFO:0,16,0,"00001.mpls"\n'
+            'SINFO:0,0,1,6201,"Video"\n'
+            'SINFO:0,1,1,6202,"Audio"\n'
+            'SINFO:0,1,3,0,"jpn"\n'
+            'SINFO:0,1,6,0,"FLAC"\n'
+            'SINFO:0,1,14,0,"2"\n'
+            'SINFO:0,2,1,6203,"Subtitles"\n'
+            'SINFO:0,2,3,0,"eng"\n'
+            'SINFO:0,3,1,6203,"Subtitles"\n'
+            'SINFO:0,3,3,0,"eng"\n'
+        )
+        disc_name, titles = parse_disc_info(raw)
+        self.assertEqual(disc_name, "TEST_DISC")
+        self.assertEqual(len(titles), 1)
+        t = titles[0]
+        self.assertEqual(t.chapter_count, 24)
+        self.assertEqual(t.duration_seconds, 5760)
+        self.assertAlmostEqual(t.size_gb, 20.0, places=2)
+        self.assertIn("JPN FLAC 2ch", t.audio_summary())
+        self.assertEqual(t.subtitle_summary(), "ENG x2")
+
+        self.assertEqual(parse_progress_line("PRGV:120,45000,65536"), (120, 45000, 65536))
+        self.assertIsNone(parse_progress_line("MSG:1005,0,1"))
+
+    def test_title_selection_discotek_vs_sentai(self) -> None:
+        discotek_titles = [
+            DiscTitle(title_id=0, duration_seconds=5800, chapter_count=20, size_bytes=20_000_000_000, source_file="00001.mpls"),
+            DiscTitle(title_id=1, duration_seconds=90, chapter_count=1, size_bytes=200_000_000, source_file="00002.mpls"),
+        ]
+        ids, pause = select_recommended_titles(discotek_titles, "mega_preferred")
+        self.assertEqual(ids, [0])
+        self.assertTrue(pause)
+
+        # Sentai disc with a Play-All mega title + 4 episode titles + 1 duplicate playlist
+        sentai_titles = [
+            DiscTitle(title_id=0, duration_seconds=5800, chapter_count=20, size_bytes=20_000_000_000, source_file="00000.mpls"),
+            DiscTitle(title_id=1, duration_seconds=1440, chapter_count=5, size_bytes=5_000_000_000, source_file="00001.mpls"),
+            DiscTitle(title_id=2, duration_seconds=1440, chapter_count=5, size_bytes=5_000_000_000, source_file="00001.mpls"),  # duplicate
+            DiscTitle(title_id=3, duration_seconds=1435, chapter_count=5, size_bytes=4_900_000_000, source_file="00002.mpls"),
+            DiscTitle(title_id=4, duration_seconds=1450, chapter_count=5, size_bytes=5_100_000_000, source_file="00003.mpls"),
+        ]
+        ids, pause = select_recommended_titles(sentai_titles, "episodes_preferred")
+        self.assertEqual(ids, [1, 3, 4])
+        self.assertFalse(pause)
+
+    def test_build_rip_cmd_with_profile(self) -> None:
+        cmd = build_rip_cmd("makemkvcon64.exe", "disc:0", 2, r"C:\staging", r"C:\custom.mmcp.xml")
+        self.assertEqual(
+            cmd,
+            [
+                "makemkvcon64.exe",
+                "-r",
+                "--progress=-same",
+                "--profile=C:\\custom.mmcp.xml",
+                "mkv",
+                "disc:0",
+                "2",
+                r"C:\staging",
+            ],
+        )
+
+
+class TestMkvmergeBackend(unittest.TestCase):
+    def test_parse_mkvmerge_json_and_language_suffixed_stats(self) -> None:
+        payload = {
+            "container": {"properties": {"duration": 1440_000_000_000}},
+            "tracks": [
+                {"id": 0, "type": "video", "codec": "MPEG-4p10/AVC/H.264", "properties": {"language": "und"}},
+                {
+                    "id": 1,
+                    "type": "audio",
+                    "codec": "PCM",
+                    "properties": {"language": "jpn", "tag_number_of_bytes-jpn": "500000000"},
+                },
+                {
+                    "id": 2,
+                    "type": "subtitles",
+                    "codec": "HDMV PGS",
+                    "properties": {"language": "eng", "tag_number_of_frames-eng": "35", "tag_number_of_bytes-eng": "120000"},
+                },
+                {
+                    "id": 3,
+                    "type": "subtitles",
+                    "codec": "HDMV PGS",
+                    "properties": {"language": "eng", "tag_number_of_frames": "410", "tag_number_of_bytes": "2400000"},
+                },
+            ],
+            "chapters": [{"num_entries": 5}],
+        }
+        info = parse_mkvmerge_json(json.dumps(payload), "test.mkv")
+        self.assertEqual(len(info.tracks), 4)
+        self.assertEqual(info.tracks[2].num_frames, 35)
+        self.assertEqual(info.tracks[2].num_bytes, 120000)
+        self.assertEqual(info.tracks[3].num_frames, 410)
+        self.assertEqual(len(info.chapters), 5)
+
+    def test_parse_chapters_simple_and_xml(self) -> None:
+        ogm = (
+            "CHAPTER01=00:00:00.000\n"
+            "CHAPTER01NAME=Intro\n"
+            "CHAPTER02=00:01:30.000\n"
+            "CHAPTER02NAME=Part A\n"
+            "CHAPTER03=00:12:00.000\n"
+            "CHAPTER03NAME=Part B\n"
+        )
+        chs = parse_chapters_simple(ogm, duration_ns=24 * 60 * 1_000_000_000)
+        self.assertEqual(len(chs), 3)
+        self.assertEqual(chs[0].duration_ns, 90 * 1_000_000_000)
+        self.assertEqual(chs[2].duration_ns, 12 * 60 * 1_000_000_000)
+
+        xml = """<?xml version="1.0"?>
+        <Chapters><EditionEntry>
+          <ChapterAtom><ChapterTimeStart>00:00:00.000000000</ChapterTimeStart><ChapterDisplay><ChapterString>Cold Open</ChapterString></ChapterDisplay></ChapterAtom>
+          <ChapterAtom><ChapterTimeStart>00:02:00.000000000</ChapterTimeStart><ChapterDisplay><ChapterString>Opening</ChapterString></ChapterDisplay></ChapterAtom>
+        </EditionEntry></Chapters>"""
+        xml_chs = parse_chapters_xml(xml, duration_ns=1500 * 1_000_000_000)
+        self.assertEqual(len(xml_chs), 2)
+        self.assertEqual(xml_chs[0].name, "Cold Open")
+        self.assertEqual(xml_chs[0].duration_ns, 120 * 1_000_000_000)
+
+    def test_triage_discotek_two_subs_and_toggle(self) -> None:
+        tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="PCM", language="jpn"),
+            TrackInfo(track_id=2, track_type="audio", codec="AC-3", language="eng"),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", num_frames=40, num_bytes=100_000),
+            TrackInfo(track_id=4, track_type="subtitles", codec="PGS", language="eng", num_frames=500, num_bytes=2_500_000),
+        ]
+        prof = get_profile("Discotek / Aniplex")
+
+        # Keep Signs & Songs ON
+        res_keep = triage_tracks(tracks, prof, keep_signs_and_songs=True)
+        self.assertFalse(res_keep.drift_detected)
+        kept_subs = [t for t in res_keep.tracks if t.track_type == "subtitles" and t.keep]
+        self.assertEqual([t.track_id for t in kept_subs], [4, 3])  # Full Dialogue first
+        self.assertTrue(kept_subs[0].default_track)
+        self.assertFalse(kept_subs[0].forced_track)
+        self.assertFalse(kept_subs[1].default_track)
+        self.assertTrue(kept_subs[1].forced_track)
+
+        # Keep Signs & Songs OFF
+        res_drop = triage_tracks(tracks, prof, keep_signs_and_songs=False)
+        kept_subs_drop = [t for t in res_drop.tracks if t.track_type == "subtitles" and t.keep]
+        self.assertEqual([t.track_id for t in kept_subs_drop], [4])
+
+    def test_triage_sentai_three_streams_drops_cc_and_catches_bad_order(self) -> None:
+        prof = get_profile("Sentai")
+        # Standard Sentai: [0] Signs (small), [1] Full Dialogue (large), [2] CC (large)
+        sentai_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="DTS-HD MA", language="jpn"),
+            TrackInfo(track_id=2, track_type="audio", codec="DTS-HD MA", language="eng"),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", num_frames=45, num_bytes=110_000),
+            TrackInfo(track_id=4, track_type="subtitles", codec="PGS", language="eng", num_frames=420, num_bytes=1_900_000),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="eng", num_frames=460, num_bytes=2_100_000),
+        ]
+        res = triage_tracks(sentai_tracks, prof, keep_signs_and_songs=True)
+        self.assertFalse(res.drift_detected)
+        subs = {t.track_id: t for t in res.tracks if t.track_type == "subtitles"}
+        self.assertTrue(subs[4].keep and subs[4].default_track and not subs[4].forced_track)
+        self.assertTrue(subs[3].keep and not subs[3].default_track and subs[3].forced_track)
+        self.assertFalse(subs[5].keep)
+        self.assertEqual(subs[5].role_label, "CC / SDH (Dropped)")
+
+        # Reordered / abnormal Sentai streams: stream 0 is huge -> drift must trigger!
+        weird_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="FLAC", language="jpn"),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", num_frames=460, num_bytes=2_100_000),
+            TrackInfo(track_id=4, track_type="subtitles", codec="PGS", language="eng", num_frames=45, num_bytes=110_000),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="eng", num_frames=420, num_bytes=1_900_000),
+        ]
+        res_weird = triage_tracks(weird_tracks, prof, keep_signs_and_songs=True)
+        self.assertTrue(res_weird.drift_detected)
+
+    def test_triage_drift_on_missing_stats_commentary_and_baseline_mismatch(self) -> None:
+        prof = get_profile("Crunchyroll / Funimation")
+
+        missing_stats = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="FLAC", language="jpn"),
+            TrackInfo(track_id=2, track_type="subtitles", codec="PGS", language="eng"),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng"),
+        ]
+        self.assertTrue(triage_tracks(missing_stats, prof, True).drift_detected)
+
+        ep1 = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="FLAC", language="jpn"),
+            TrackInfo(track_id=2, track_type="audio", codec="FLAC", language="eng"),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", num_frames=400),
+        ]
+        r1 = triage_tracks(ep1, prof, True)
+        self.assertFalse(r1.drift_detected)
+
+        # Episode 5 adds an extra English commentary audio + extra sub -> baseline drift!
+        ep5 = ep1 + [
+            TrackInfo(track_id=4, track_type="audio", codec="AC-3", language="eng"),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="eng", num_frames=350),
+        ]
+        r5 = triage_tracks(ep5, prof, True, baseline_signature=r1.signature)
+        self.assertTrue(r5.drift_detected)
+
+    def test_suggest_episode_splits_and_cumulative_rows(self) -> None:
+        # 3 episodes x 4 chapters of 6 min each = 12 chapters (24 min per episode)
+        min_ns = 60 * 1_000_000_000
+        chapters = [
+            ChapterInfo(
+                chapter_number=i + 1,
+                start_ns=i * 6 * min_ns,
+                end_ns=(i + 1) * 6 * min_ns,
+                name=f"Chapter {i + 1:02d}",
+            )
+            for i in range(12)
+        ]
+        splits = suggest_episode_splits(chapters)
+        self.assertEqual(splits, [5, 9])
+
+        for ch in chapters:
+            ch.split_before = ch.chapter_number in splits
+        rows = compute_chapter_rows(chapters, "Test Show", season=1, start_episode=1)
+        self.assertEqual(rows[0].episode_label, "S01E01")
+        self.assertEqual(rows[3].cumulative_str, "24:00")
+        self.assertEqual(rows[4].episode_label, "S01E02")
+        self.assertEqual(rows[4].cumulative_str, "06:00")
+        self.assertEqual(rows[8].episode_label, "S01E03")
+
+    def test_build_mkvmerge_cmd_and_progress(self) -> None:
+        tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", keep=True),
+            TrackInfo(track_id=1, track_type="audio", codec="FLAC", language="jpn", default_track=True, keep=True),
+            TrackInfo(track_id=4, track_type="subtitles", codec="PGS", language="eng", track_name="Full Dialogue", default_track=True, forced_track=False, keep=True),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", track_name="Signs & Songs", default_track=False, forced_track=True, keep=True),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="eng", keep=False),
+        ]
+        cmd = build_mkvmerge_cmd("mkvmerge.exe", "in.mkv", "out.mkv", tracks, split_chapters=[5, 9])
+        self.assertIn("--track-order", cmd)
+        self.assertEqual(cmd[cmd.index("--track-order") + 1], "0:0,0:1,0:4,0:3")
+        self.assertEqual(cmd[cmd.index("--split") + 1], "chapters:5,9")
+        self.assertEqual(parse_mkvmerge_progress("#GUI#progress 73%"), 73)
+
+    def test_filename_sanitization_and_mode_b_source_safety(self) -> None:
+        self.assertEqual(sanitize_filename('Show: "Re:Zero" / Test?'), "Show ReZero Test")
+        self.assertEqual(format_episode_filename("Show: Test", 1, 3), "Show Test - S01E03.mkv")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_mkv = root / "user_source_do_not_delete.mkv"
+            source_mkv.write_bytes(b"source")
+
+            temp_mux = root / "staging" / "mux_modeb"
+            temp_mux.mkdir(parents=True)
+            (temp_mux / "_part-001.mkv").write_bytes(b"ep1")
+            (temp_mux / "_part-002.mkv").write_bytes(b"ep2")
+
+            out_dir = root / "output"
+            produced = collect_and_rename_outputs(
+                temp_mux_dir=temp_mux,
+                base_stem="_part",
+                output_dir=out_dir,
+                series_title="My Anime",
+                season=1,
+                start_episode=1,
+            )
+            self.assertEqual([p.name for p in produced], ["My Anime - S01E01.mkv", "My Anime - S01E02.mkv"])
+            self.assertTrue(source_mkv.is_file())
+
+    def test_extras_triage_allows_zero_subs_and_plex_extra_output(self) -> None:
+        prof = get_profile("Discotek / Aniplex")
+        clean_op_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="PCM", language="jpn"),
+        ]
+        # Episode mode flags drift for 0 subs
+        ep_res = triage_tracks(clean_op_tracks, prof, True, is_extra=False)
+        self.assertTrue(ep_res.drift_detected)
+
+        # Extra mode allows 0 subs without drift
+        extra_res = triage_tracks(clean_op_tracks, prof, True, is_extra=True)
+        self.assertFalse(extra_res.drift_detected)
+
+        self.assertEqual(
+            format_extra_relative_path("Featurettes", "Clean Opening: 1"),
+            Path("Featurettes") / "Clean Opening 1.mkv",
+        )
+        self.assertEqual(
+            format_extra_relative_path("InvalidType", "Live Event"),
+            Path("Other") / "Live Event.mkv",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            temp_mux = root / "mux"
+            temp_mux.mkdir()
+            (temp_mux / "_part.mkv").write_bytes(b"op")
+            out_dir = root / "Show"
+            produced = collect_and_rename_extra_output(
+                temp_mux_dir=temp_mux,
+                base_stem="_part",
+                output_dir=out_dir,
+                extra_type="Featurettes",
+                extra_name="Clean Opening 1",
+            )
+            self.assertEqual(len(produced), 1)
+            self.assertEqual(produced[0], out_dir / "Featurettes" / "Clean Opening 1.mkv")
+            self.assertTrue(produced[0].is_file())
+
+    def test_pcm_to_flac_helpers_and_mkvmerge_replacement(self) -> None:
+        all_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", keep=True),
+            TrackInfo(track_id=1, track_type="audio", codec="PCM", language="jpn", default_track=True, keep=True),
+            TrackInfo(track_id=2, track_type="audio", codec="DTS-HD MA", language="eng", keep=False),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", track_name="Full Dialogue", default_track=True, keep=True),
+        ]
+        self.assertTrue(is_pcm_audio(all_tracks[1]))
+        self.assertFalse(is_pcm_audio(all_tracks[2]))
+        self.assertEqual(get_audio_ordinal(all_tracks, 1), 0)
+        self.assertEqual(get_audio_ordinal(all_tracks, 2), 1)
+
+        ff_cmd = build_ffmpeg_pcm_to_flac_cmd("ffmpeg.exe", "in.mkv", "track_1.flac", audio_ordinal=0)
+        self.assertIn("-vn", ff_cmd)
+        self.assertIn("0:a:0", ff_cmd)
+        self.assertIn("flac", ff_cmd)
+        self.assertEqual(
+            parse_ffmpeg_time_progress("size= 1234kB time=00:12:00.00 bitrate=1000kbits/s", 24 * 60 * 1_000_000_000),
+            50,
+        )
+
+        # Build mkvmerge command replacing PCM track 1 with external track_1.flac
+        cmd = build_mkvmerge_cmd(
+            "mkvmerge.exe",
+            "in.mkv",
+            "out.mkv",
+            all_tracks,
+            flac_replacements={1: Path("track_1.flac")},
+        )
+        # Input 0 should drop all audio (-A) since only kept audio track was replaced
+        self.assertIn("-A", cmd)
+        self.assertEqual(cmd[cmd.index("--track-order") + 1], "0:0,1:0,0:3")
+        self.assertEqual(cmd[-1], "track_1.flac")
+        self.assertIn("0:jpn", cmd)
+
+    def test_v2_disc_label_parser_and_auto_continue_scanner(self) -> None:
+        p1 = parse_disc_label("APOTHECARY_DIARIES_S2D2")
+        self.assertEqual(p1.series_title, "Apothecary Diaries")
+        self.assertEqual(p1.season, 2)
+        self.assertEqual(p1.disc_number, 2)
+
+        p2 = parse_disc_label("COWBOY_BEBOP_SEASON_1_DISC_3_BD")
+        self.assertEqual(p2.series_title, "Cowboy Bebop")
+        self.assertEqual(p2.season, 1)
+        self.assertEqual(p2.disc_number, 3)
+
+        self.assertEqual(extract_imdb_id("https://www.imdb.com/title/tt0133093/?ref_=fn_al_tt_1"), "tt0133093")
+        self.assertEqual(extract_imdb_id("TT0133093"), "tt0133093")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s2 = Path(tmp) / "Season 02"
+            s2.mkdir()
+            # Mix of S02E## and legacy FileBot 2x## formats
+            (s2 / "The Apothecary Diaries - S02E01 - Maomao.mkv").write_bytes(b"1")
+            (s2 / "The Apothecary Diaries - 2x06 - Test.mkv").write_bytes(b"6")
+            (s2 / "._tmp_part_999.mkv").write_bytes(b"ignore")
+
+            next_ep, existing = detect_next_episode_number(s2, season=2)
+            self.assertEqual(existing, [1, 6])
+            self.assertEqual(next_ep, 7)
+
+            next_with_queue, _ = detect_next_episode_number(s2, season=2, queued_max_episode=12)
+            self.assertEqual(next_with_queue, 13)
+
+    def test_v2_movie_triage_english_plus_japanese_and_plex_jellyfin_naming(self) -> None:
+        prof = get_profile("Movie (Standard)")
+        movie_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="HEVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="TrueHD", language="eng"),
+            TrackInfo(track_id=2, track_type="audio", codec="AC-3", language="eng"),
+            TrackInfo(track_id=3, track_type="audio", codec="DTS-HD MA", language="jpn"),
+            TrackInfo(track_id=4, track_type="audio", codec="AC-3", language="fra"),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="eng", num_frames=20),
+            TrackInfo(track_id=6, track_type="subtitles", codec="PGS", language="eng", num_frames=900),
+            TrackInfo(track_id=7, track_type="subtitles", codec="PGS", language="jpn", num_frames=850),
+            TrackInfo(track_id=8, track_type="subtitles", codec="PGS", language="jpn", num_frames=120),
+            TrackInfo(track_id=9, track_type="subtitles", codec="PGS", language="spa", num_frames=800),
+        ]
+        res = triage_tracks(movie_tracks, prof, keep_signs_and_songs=True)
+        self.assertFalse(res.drift_detected)
+        by_id = {t.track_id: t for t in res.tracks}
+        # English lossless is Default, Japanese lossless is kept (non-default), French/AC-3 dropped
+        self.assertTrue(by_id[1].keep and by_id[1].default_track)
+        self.assertTrue(by_id[3].keep and not by_id[3].default_track)
+        self.assertFalse(by_id[2].keep)
+        self.assertFalse(by_id[4].keep)
+        # English Forced + Full kept, ALL Japanese subs kept (non-forced), Spanish dropped
+        self.assertTrue(by_id[5].keep and by_id[5].forced_track)
+        self.assertTrue(by_id[6].keep and not by_id[6].forced_track)
+        self.assertTrue(by_id[7].keep and not by_id[7].forced_track and not by_id[7].default_track)
+        self.assertTrue(by_id[8].keep and not by_id[8].forced_track and not by_id[8].default_track)
+        self.assertFalse(by_id[9].keep)
+
+        # Plex vs Jellyfin Movie naming + Episode titles
+        self.assertEqual(
+            format_episode_filename("The Apothecary Diaries", 2, 1, "Maomao and Maomao"),
+            "The Apothecary Diaries - S02E01 - Maomao and Maomao.mkv",
+        )
+        self.assertEqual(
+            format_movie_folder_and_filename("The Matrix", "1999", "tt0133093", "Plex"),
+            ("The Matrix (1999) {imdb-tt0133093}", "The Matrix (1999) {imdb-tt0133093}.mkv"),
+        )
+        self.assertEqual(
+            format_movie_folder_and_filename("The Matrix", "1999", "tt0133093", "Jellyfin"),
+            ("The Matrix (1999) [imdbid-tt0133093]", "The Matrix (1999) [imdbid-tt0133093].mkv"),
+        )
+
+        s_dir, ex_dir = resolve_tv_output_dirs(r"Z:\\", "The Apothecary Diaries", 2)
+        self.assertEqual(s_dir, Path(r"Z:\\") / "The Apothecary Diaries" / "Season 02")
+        self.assertEqual(ex_dir, Path(r"Z:\\") / "The Apothecary Diaries")
+
+        m_dir = resolve_movie_output_dir(r"Y:\\", "The Matrix", "1999", "tt0133093", "Plex")
+        self.assertEqual(m_dir, Path(r"Y:\\") / "The Matrix (1999) {imdb-tt0133093}")
+
+    def test_v2_direct_to_destination_rename_and_temp_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "The Matrix (1999) {imdb-tt0133093}"
+            dest.mkdir()
+            (dest / "._tmp_part_1.mkv").write_bytes(b"movie_bytes")
+            produced = collect_and_rename_movie_output(
+                temp_mux_dir=dest,
+                base_stem="._tmp_part_1",
+                output_dir=dest,
+                movie_title="The Matrix",
+                year="1999",
+                imdb_id="tt0133093",
+                media_server="Plex",
+            )
+            self.assertEqual(produced[0].name, "The Matrix (1999) {imdb-tt0133093}.mkv")
+            self.assertFalse((dest / "._tmp_part_1.mkv").exists())
+
+            # Verify cleanup_temp_parts removes aborted temp splits without touching real outputs
+            (dest / "._tmp_part_2-001.mkv").write_bytes(b"junk")
+            cleanup_temp_parts(dest, "._tmp_part_2")
+            self.assertFalse((dest / "._tmp_part_2-001.mkv").exists())
+            self.assertTrue(produced[0].is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()
