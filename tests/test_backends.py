@@ -84,11 +84,13 @@ class TestConfigManager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
             mgr = ConfigManager(cfg_path)
+            self.assertFalse(AppConfig.default(Path(tmp)).makemkv_directio)
             cfg = AppConfig(
                 makemkv_path=r"C:\Tools\makemkvcon64.exe",
                 mkvmerge_path=r"C:\Tools\mkvmerge.exe",
                 ffmpeg_path=r"C:\Tools\ffmpeg.exe",
                 makemkv_profile_path=r"C:\Tools\custom.mmcp.xml",
+                makemkv_directio=True,
                 staging_dir=r"D:\Temp\Staging",
                 output_dir=r"E:\Anime",
                 keep_signs_and_songs=False,
@@ -105,6 +107,7 @@ class TestConfigManager(unittest.TestCase):
             self.assertEqual(loaded.mkvmerge_path, cfg.mkvmerge_path)
             self.assertEqual(loaded.ffmpeg_path, cfg.ffmpeg_path)
             self.assertEqual(loaded.makemkv_profile_path, cfg.makemkv_profile_path)
+            self.assertTrue(loaded.makemkv_directio)
             self.assertEqual(loaded.staging_dir, cfg.staging_dir)
             self.assertEqual(loaded.output_dir, cfg.output_dir)
             self.assertFalse(loaded.keep_signs_and_songs)
@@ -204,6 +207,14 @@ class TestMakeMKVBackend(unittest.TestCase):
         self.assertEqual(
             build_scan_disc_cmd("makemkvcon64.exe", "disc:1"),
             ["makemkvcon64.exe", "-r", "--noscan", "--progress=-same", "info", "disc:1"],
+        )
+        self.assertEqual(
+            build_scan_disc_cmd("makemkvcon64.exe", "disc:1", directio=True),
+            ["makemkvcon64.exe", "-r", "--noscan", "--directio=true", "--progress=-same", "info", "disc:1"],
+        )
+        self.assertEqual(
+            build_rip_cmd("makemkvcon64.exe", "disc:0", 2, r"C:\staging", "", directio=True),
+            ["makemkvcon64.exe", "-r", "--noscan", "--directio=true", "--progress=-same", "mkv", "disc:0", "2", r"C:\staging"],
         )
         self.assertEqual(
             build_scan_drives_cmd("makemkvcon64.exe"),

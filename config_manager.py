@@ -427,6 +427,7 @@ class AppConfig:
     mkvmerge_path: str = DEFAULT_MKVMERGE_PATHS[0]
     ffmpeg_path: str = ""
     makemkv_profile_path: str = ""
+    makemkv_directio: bool = False
     staging_dir: str = ""
     output_dir: str = ""
     anime_tv_root: str = ""
@@ -457,6 +458,7 @@ class AppConfig:
             mkvmerge_path=detect_mkvmerge_path() or DEFAULT_MKVMERGE_PATHS[0],
             ffmpeg_path=detect_ffmpeg_path() or "",
             makemkv_profile_path="",
+            makemkv_directio=False,
             staging_dir=str(base_dir / "staging"),
             output_dir="",
             anime_tv_root=neutral_default_tv_root(),
@@ -576,6 +578,7 @@ class ConfigManager:
             mkvmerge_path=str(raw.get("mkvmerge_path", defaults.mkvmerge_path)),
             ffmpeg_path=str(raw.get("ffmpeg_path", defaults.ffmpeg_path)),
             makemkv_profile_path=str(raw.get("makemkv_profile_path", defaults.makemkv_profile_path)),
+            makemkv_directio=bool(raw.get("makemkv_directio", defaults.makemkv_directio)),
             staging_dir=str(raw.get("staging_dir", defaults.staging_dir) or defaults.staging_dir),
             output_dir=str(raw.get("output_dir", defaults.output_dir)),
             anime_tv_root=str(raw.get("anime_tv_root", defaults.anime_tv_root) or defaults.anime_tv_root),

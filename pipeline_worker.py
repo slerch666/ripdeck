@@ -109,6 +109,7 @@ class DiscRipBatch:
     pause_chapters_on_multi: bool
     convert_pcm_to_flac: bool
     jobs: list[ModeAJob]
+    makemkv_directio: bool = False
 
 
 @dataclass
@@ -217,10 +218,11 @@ class DiscInfoWorker(QThread):
     log_line = Signal(str)
     error_occurred = Signal(str)
 
-    def __init__(self, makemkv_exe: str, disc_spec: str, parent=None) -> None:
+    def __init__(self, makemkv_exe: str, disc_spec: str, directio: bool = False, parent=None) -> None:
         super().__init__(parent)
         self.makemkv_exe = makemkv_exe
         self.disc_spec = disc_spec
+        self.directio = directio
         self.cancel_event = threading.Event()
         self._proc: Optional[subprocess.Popen[str]] = None
 
@@ -236,7 +238,7 @@ class DiscInfoWorker(QThread):
 
     def run(self) -> None:
         try:
-            cmd = build_scan_disc_cmd(self.makemkv_exe, self.disc_spec)
+            cmd = build_scan_disc_cmd(self.makemkv_exe, self.disc_spec, directio=self.directio)
             self.log_line.emit(f"Running: {' '.join(cmd)}")
             rc, out = run_makemkv_command(
                 cmd,
@@ -407,6 +409,7 @@ class DriveRipWorker(QThread):
                     t.title_id,
                     rip_dir,
                     b.makemkv_profile_path,
+                    directio=b.makemkv_directio,
                 )
                 self.log_line.emit(f"[makemkv:{b.disc_spec}] {' '.join(cmd)}")
 

@@ -1281,6 +1281,26 @@ class SettingsDialog(QDialog):
         self.mmcp_status = QLabel()
         form.addRow("Custom .mmcp.xml:", self._path_row(self.mmcp_edit, self.mmcp_status, self._browse_mmcp))
 
+        directio_wrap = QWidget()
+        directio_layout = QVBoxLayout(directio_wrap)
+        directio_layout.setContentsMargins(0, 2, 0, 2)
+        directio_layout.setSpacing(2)
+        self.directio_cb = QCheckBox("Force MakeMKV Direct Disc Access (--directio=true)")
+        self.directio_cb.setChecked(config.makemkv_directio)
+        self.directio_cb.setToolTip(
+            "Passes --directio=true to makemkvcon64 so MakeMKV bypasses Windows filesystem handles. "
+            "Helpful if background media players (e.g. JRiver) or Explorer fight over optical drives while ripping. "
+            "Off by default; if Windows Controlled Folder Access is enabled, allow makemkvcon64.exe."
+        )
+        directio_layout.addWidget(self.directio_cb)
+        directio_desc = QLabel(
+            "Bypasses Windows filesystem handles to reduce drive fights with background apps (e.g. JRiver/Explorer). Off by default."
+        )
+        directio_desc.setWordWrap(True)
+        directio_desc.setStyleSheet("color: #9ba3b4; font-size: 11px;")
+        directio_layout.addWidget(directio_desc)
+        form.addRow("Optical Drive I/O:", directio_wrap)
+
         self.staging_edit = QLineEdit(config.staging_dir)
         self.staging_status = QLabel()
         form.addRow("Local Staging Folder:", self._path_row(self.staging_edit, self.staging_status, self._browse_staging))
@@ -1448,6 +1468,7 @@ class SettingsDialog(QDialog):
         cfg.mkvmerge_path = self.mkvmerge_edit.text().strip()
         cfg.ffmpeg_path = self.ffmpeg_edit.text().strip()
         cfg.makemkv_profile_path = self.mmcp_edit.text().strip()
+        cfg.makemkv_directio = self.directio_cb.isChecked()
         cfg.staging_dir = self.staging_edit.text().strip() or cfg.staging_dir
         cfg.anime_tv_root = self.tv_root_edit.text().strip() or cfg.anime_tv_root
         cfg.movie_root = self.movie_root_edit.text().strip() or cfg.movie_root
@@ -2927,7 +2948,12 @@ class MainWindow(QMainWindow):
         self.detect_drives_btn.setEnabled(False)
         self._show_scan_bar(f"[{disc_spec}] Opening disc...", determinate=False)
 
-        self._disc_worker = DiscInfoWorker(self.config.makemkv_path, disc_spec, self)
+        self._disc_worker = DiscInfoWorker(
+            self.config.makemkv_path,
+            disc_spec,
+            directio=self.config.makemkv_directio,
+            parent=self,
+        )
         self._disc_worker.log_line.connect(self.append_log)
         self._disc_worker.progress_updated.connect(
             lambda pct, st, ds=disc_spec: self._on_disc_scan_progress(ds, pct, st)
@@ -3249,6 +3275,7 @@ class MainWindow(QMainWindow):
             mkvmerge_exe=self.config.mkvmerge_path,
             ffmpeg_exe=self.config.ffmpeg_path,
             makemkv_profile_path=self.config.makemkv_profile_path,
+            makemkv_directio=self.config.makemkv_directio,
             staging_dir=Path(self.config.staging_dir),
             auto_eject=self.auto_eject_cb.isChecked(),
             library_mode=lib_mode,

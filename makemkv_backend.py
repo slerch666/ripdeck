@@ -379,8 +379,12 @@ def build_scan_drives_cmd(makemkv_exe: str, noscan: bool = False) -> list[str]:
     return cmd
 
 
-def build_scan_disc_cmd(makemkv_exe: str, disc_spec: str) -> list[str]:
-    return [makemkv_exe, "-r", "--noscan", "--progress=-same", "info", disc_spec]
+def build_scan_disc_cmd(makemkv_exe: str, disc_spec: str, directio: bool = False) -> list[str]:
+    cmd = [makemkv_exe, "-r", "--noscan"]
+    if directio:
+        cmd.append("--directio=true")
+    cmd.extend(["--progress=-same", "info", disc_spec])
+    return cmd
 
 
 def build_rip_cmd(
@@ -389,8 +393,12 @@ def build_rip_cmd(
     title_id: int,
     output_dir: str | Path,
     profile_path: str = "",
+    directio: bool = False,
 ) -> list[str]:
-    cmd = [makemkv_exe, "-r", "--noscan", "--progress=-same"]
+    cmd = [makemkv_exe, "-r", "--noscan"]
+    if directio:
+        cmd.append("--directio=true")
+    cmd.append("--progress=-same")
     if profile_path and profile_path.strip():
         cmd.append(f"--profile={profile_path.strip()}")
     cmd.extend(["mkv", disc_spec, str(title_id), str(output_dir)])
