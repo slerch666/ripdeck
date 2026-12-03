@@ -1515,6 +1515,33 @@ def build_ffmpeg_pcm_to_flac_cmd(
     ]
 
 
+def build_ffmpeg_remux_pcm_to_flac_cmd(
+    ffmpeg_exe: str,
+    input_mkv: str | Path,
+    output_mkv: str | Path,
+    pcm_audio_ordinals: list[int],
+) -> list[str]:
+    """Remux an already-split MKV copying video/subs/chapters/metadata while converting specific PCM audio tracks to FLAC."""
+    cmd: list[str] = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-stats",
+        "-i",
+        str(input_mkv),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+    ]
+    for ord_idx in sorted({int(o) for o in pcm_audio_ordinals if int(o) >= 0}):
+        cmd.extend([f"-c:a:{ord_idx}", "flac", "-compression_level", "8"])
+    cmd.append(str(output_mkv))
+    return cmd
+
+
 def parse_ffmpeg_time_progress(line: str, total_duration_ns: int) -> Optional[int]:
     """Parse ffmpeg stats output 'time=HH:MM:SS.xx' into 0..100 percentage."""
     if total_duration_ns <= 0:
@@ -1730,6 +1757,11 @@ def _resolve_unique_target(target: Path) -> Path:
         counter += 1
         candidate = target.parent / f"{stem} ({counter}){suffix}"
     return candidate
+
+
+def find_mux_sources(src_dir: Path, base_stem: str) -> list[Path]:
+    """Return ordered temp muxed MKV part(s) matching base_stem in src_dir."""
+    return _find_mux_sources(src_dir, base_stem)
 
 
 def _find_mux_sources(src_dir: Path, base_stem: str) -> list[Path]:

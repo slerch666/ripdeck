@@ -47,6 +47,7 @@ from mkvmerge_backend import (
     TrackInfo,
     apply_learned_track_override,
     build_ffmpeg_pcm_to_flac_cmd,
+    build_ffmpeg_remux_pcm_to_flac_cmd,
     build_mkvmerge_cmd,
     build_track_override_template,
     cleanup_temp_parts,
@@ -55,6 +56,7 @@ from mkvmerge_backend import (
     collect_and_rename_outputs,
     combine_splits_with_trim,
     discard_trimmed_tail_part,
+    find_mux_sources,
     format_extra_relative_path,
     format_movie_folder_and_filename,
     get_audio_ordinal,
@@ -909,24 +911,42 @@ class PostProcessQueueWorker(QThread):
                         self._batch_baselines[item.batch_id] = triage.signature
                         self._job_log(item, "[auto] Saved approved track layout for remaining matching titles on this disc.")
 
-            # 2. Optional PCM -> FLAC conversion
-            flac_replacements = self._convert_pcm_tracks(item, all_tracks, final_tracks, flac_dir, duration_ns)
-            if flac_replacements is None:
-                shutil.rmtree(flac_dir, ignore_errors=True)
-                return _done_outcome(
-                    "cancelled",
-                    error_message="Cancelled during PCM->FLAC conversion.",
-                    staging_mkv_path=str(item.source_mkv),
-                )
-
-            # 3. Direct-to-destination mkvmerge mux/split (minimizes SSD writes & local space!)
+            # 2. Compute effective splits and check whether PCM->FLAC must run post-split
+            #    (MKVToolNix cannot split FLAC tracks, so split PCM locally first, then convert each split part to FLAC!)
             effective_splits, has_trim = combine_splits_with_trim(final_splits, final_trim_ch)
-            self._set_stage(item, f"Muxing to {dest_dir.name or dest_dir}...")
+            post_split_flac = bool(
+                effective_splits and item.convert_pcm_to_flac and has_kept_pcm_audio(final_tracks)
+            )
+
+            if post_split_flac:
+                if not item.ffmpeg_exe or not Path(item.ffmpeg_exe).is_file():
+                    raise RuntimeError(
+                        f"PCM->FLAC enabled, but ffmpeg.exe was not found at: {item.ffmpeg_exe or '(unset)'}"
+                    )
+                flac_replacements: Optional[dict[int, Path]] = {}
+                mux_target_dir = flac_dir / "split_pcm"
+                mux_target_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                flac_replacements = self._convert_pcm_tracks(item, all_tracks, final_tracks, flac_dir, duration_ns)
+                if flac_replacements is None:
+                    shutil.rmtree(flac_dir, ignore_errors=True)
+                    return _done_outcome(
+                        "cancelled",
+                        error_message="Cancelled during PCM->FLAC conversion.",
+                        staging_mkv_path=str(item.source_mkv),
+                    )
+                mux_target_dir = dest_dir
+
+            # 3. Direct-to-destination mkvmerge mux/split (or local PCM split when post-split FLAC is needed)
+            self._set_stage(
+                item,
+                "Splitting PCM chapters locally before FLAC..." if post_split_flac else f"Muxing to {dest_dir.name or dest_dir}...",
+            )
             self.progress_changed.emit(0)
             mux_cmd = build_mkvmerge_cmd(
                 item.mkvmerge_exe,
                 item.source_mkv,
-                dest_dir / f"{temp_base_stem}.mkv",
+                mux_target_dir / f"{temp_base_stem}.mkv",
                 final_tracks,
                 effective_splits,
                 flac_replacements=flac_replacements,
@@ -940,7 +960,7 @@ class PostProcessQueueWorker(QThread):
                 process_callback=self._set_active_proc,
             )
             if self._cancel_current_event.is_set() or mux_rc == -1:
-                cleanup_temp_parts(dest_dir, temp_base_stem)
+                cleanup_temp_parts(mux_target_dir, temp_base_stem)
                 shutil.rmtree(flac_dir, ignore_errors=True)
                 return _done_outcome(
                     "cancelled",
@@ -951,9 +971,53 @@ class PostProcessQueueWorker(QThread):
                 raise RuntimeError(f"mkvmerge exited with code {mux_rc}.")
 
             if has_trim:
-                trimmed_tail = discard_trimmed_tail_part(dest_dir, temp_base_stem)
+                trimmed_tail = discard_trimmed_tail_part(mux_target_dir, temp_base_stem)
                 if trimmed_tail is not None:
                     self._job_log(item, f"[trim] Discarded trailing part from Chapter {final_trim_ch}+ ({trimmed_tail.name}).")
+
+            if post_split_flac:
+                kept_audio = [t for t in final_tracks if t.keep and t.track_type == "audio"]
+                pcm_ords = [idx for idx, tr in enumerate(kept_audio) if is_pcm_audio(tr)]
+                split_parts = find_mux_sources(mux_target_dir, temp_base_stem)
+                if not split_parts:
+                    raise FileNotFoundError(f"No split MKV parts produced in {mux_target_dir}")
+                est_part_dur = duration_ns // max(1, len(split_parts))
+                for p_idx, part_src in enumerate(split_parts, start=1):
+                    if self._cancel_current_event.is_set():
+                        cleanup_temp_parts(dest_dir, temp_base_stem)
+                        shutil.rmtree(flac_dir, ignore_errors=True)
+                        return _done_outcome(
+                            "cancelled",
+                            error_message="Cancelled during post-split PCM->FLAC conversion.",
+                            staging_mkv_path=str(item.source_mkv),
+                        )
+                    part_dst = dest_dir / f"{temp_base_stem}-{p_idx:03d}.mkv"
+                    self._set_stage(item, f"Converting split part {p_idx}/{len(split_parts)} PCM -> FLAC...")
+                    self.progress_changed.emit(0)
+                    ff_cmd = build_ffmpeg_remux_pcm_to_flac_cmd(item.ffmpeg_exe, part_src, part_dst, pcm_ords)
+                    self._job_log(item, f"[ffmpeg] {' '.join(ff_cmd)}")
+                    rc_ff, out_ff = run_ffmpeg_command(
+                        ff_cmd,
+                        total_duration_ns=est_part_dur,
+                        log_callback=lambda l, it=item: self._job_log(it, l),
+                        progress_callback=self.progress_changed.emit,
+                        cancel_event=self._cancel_current_event,
+                        process_callback=self._set_active_proc,
+                    )
+                    if self._cancel_current_event.is_set() or rc_ff == -1:
+                        cleanup_temp_parts(dest_dir, temp_base_stem)
+                        shutil.rmtree(flac_dir, ignore_errors=True)
+                        return _done_outcome(
+                            "cancelled",
+                            error_message="Cancelled during post-split PCM->FLAC conversion.",
+                            staging_mkv_path=str(item.source_mkv),
+                        )
+                    if rc_ff != 0 or not part_dst.is_file():
+                        raise RuntimeError(f"ffmpeg PCM->FLAC failed on split part {p_idx} (exit {rc_ff}).\n{out_ff[-300:]}")
+                    try:
+                        part_src.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             # 4. Instant same-volume rename (with chunked progress fallback if cross-drive)
             def on_transfer(pct: int, copied: int, total: int) -> None:

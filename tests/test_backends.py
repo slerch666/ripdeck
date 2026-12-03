@@ -1368,6 +1368,16 @@ class TestMkvmergeBackend(unittest.TestCase):
             staged_mkv.write_bytes(b"mkv")
             self.assertEqual(find_orphaned_staged_rips(base / "staging"), [staged_mkv])
 
+        # v3.1.1: post-split PCM->FLAC remux command preserves all streams while converting selected PCM ordinals
+        from mkvmerge_backend import build_ffmpeg_remux_pcm_to_flac_cmd
+
+        remux_cmd = build_ffmpeg_remux_pcm_to_flac_cmd("ffmpeg.exe", "part_001.mkv", "out_001.mkv", [0])
+        self.assertIn("-map", remux_cmd)
+        self.assertIn("0", remux_cmd)
+        self.assertIn("-c", remux_cmd)
+        self.assertIn("copy", remux_cmd)
+        self.assertEqual(remux_cmd[remux_cmd.index("-c:a:0") + 1], "flac")
+
 
 if __name__ == "__main__":
     unittest.main()
