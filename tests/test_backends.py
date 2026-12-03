@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from config_manager import (
     AppConfig,
     ConfigManager,
+    LibraryDestination,
     ProfileManager,
     PublisherProfile,
     available_tv_providers,
@@ -28,12 +29,14 @@ from config_manager import (
     list_settings_backups,
     neutral_default_movie_root,
     neutral_default_tv_root,
+    neutral_default_tv_shows_root,
     resolve_language_input,
     restore_settings_backup,
 )
 from makemkv_backend import (
     DiscTitle,
     OpticalDrive,
+    _is_verbose_makemkv_dump_line,
     build_rip_cmd,
     build_scan_disc_cmd,
     build_scan_drives_cmd,
@@ -45,6 +48,7 @@ from makemkv_backend import (
 )
 from metadata_backend import (
     QueuedEpisodeRange,
+    are_placeholder_episode_titles,
     detect_episode_overlap,
     detect_next_episode_number,
     extract_imdb_id,
@@ -72,8 +76,10 @@ from mkvmerge_backend import (
     collect_and_rename_extra_output,
     collect_and_rename_movie_output,
     collect_and_rename_outputs,
+    combine_splits_with_trim,
     compute_chapter_rows,
     detect_next_extra_number,
+    discard_trimmed_tail_part,
     find_mpls_split_chapters,
     format_episode_filename,
     format_extra_relative_path,
@@ -1111,6 +1117,86 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertEqual(detect_next_extra_number(show_dir, "Featurettes"), 3)
             self.assertEqual(detect_next_extra_number(show_dir, "Featurettes", queued_max=4), 5)
             self.assertEqual(detect_next_extra_number(show_dir, "Trailers"), 1)
+
+    def test_v25_log_filter_libraries_trim_and_placeholders(self) -> None:
+        # 1. Verbose MakeMKV dump filter
+        self.assertTrue(_is_verbose_makemkv_dump_line('SINFO:46,0,1,6201,"Video"'))
+        self.assertTrue(_is_verbose_makemkv_dump_line('TINFO:0,2,0,"Title"'))
+        self.assertTrue(_is_verbose_makemkv_dump_line('CINFO:32,0,"MY_DISC"'))
+        self.assertFalse(_is_verbose_makemkv_dump_line('MSG:1005,0,1,"MakeMKV v1.17.8 started"'))
+        self.assertFalse(_is_verbose_makemkv_dump_line('DRV:0,2,999,1,"BD-RE","DISC","D:"'))
+
+        # 2. LibraryDestination v2.4 -> v2.5 migration, custom libraries, and Profile.default_library
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_path = base / "config.json"
+            prof_path = base / "profiles.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "anime_tv_root": r"Z:\Anime",
+                        "movie_root": r"Y:\Movies",
+                        "last_library_mode": "Movie",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prof_mgr = ProfileManager(prof_path)
+            cfg_mgr = ConfigManager(cfg_path, profile_manager=prof_mgr)
+            loaded = cfg_mgr.load()
+            self.assertEqual(loaded.library_names(), ["Anime TV", "TV Shows", "Movies"])
+            self.assertEqual(loaded.get_library("Anime TV").root_dir, r"Z:\Anime")
+            self.assertEqual(loaded.get_library("Movies").kind, "Movie")
+            self.assertEqual(loaded.get_library("Movie").name, "Movies")
+            self.assertEqual(loaded.last_library_mode, "Movies")
+
+            # Custom library + Profile.default_library persistence
+            loaded.libraries.append({"name": "4K Movies", "kind": "Movie", "root_dir": r"Y:\Movies4K"})
+            cfg_mgr.save(loaded)
+            reloaded = cfg_mgr.load()
+            self.assertIn("4K Movies", reloaded.library_names())
+            self.assertEqual(reloaded.get_library("4K Movies").root_dir, r"Y:\Movies4K")
+
+            custom = PublisherProfile(
+                name="My 4K Profile",
+                description="4K test",
+                built_in=False,
+                default_library="4K Movies",
+            )
+            prof_mgr.save_custom(custom)
+            prof_mgr2 = ProfileManager(prof_path)
+            self.assertEqual(prof_mgr2.get("My 4K Profile").default_library, "4K Movies")
+
+        # 3. Chapter Trim-End helpers and compute_chapter_rows preview
+        splits, has_trim = combine_splits_with_trim([6, 11, 13], trim_end_chapter=11)
+        self.assertTrue(has_trim)
+        self.assertEqual(splits, [6, 11])
+        self.assertEqual(combine_splits_with_trim([6, 11], trim_end_chapter=None), ([6, 11], False))
+
+        chapters = [
+            ChapterInfo(chapter_number=i, start_ns=(i - 1) * 300_000_000_000, end_ns=i * 300_000_000_000)
+            for i in range(1, 5)
+        ]
+        rows = compute_chapter_rows(chapters, "Show", 1, 1, trim_end_chapter=4)
+        self.assertEqual(rows[2].episode_label, "S01E01")
+        self.assertEqual(rows[3].episode_label, "TRIMMED (Discarded)")
+        self.assertEqual(rows[3].cumulative_str, "—")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mux_dir = Path(tmp)
+            (mux_dir / "_animemkv_tmp_1-001.mkv").write_bytes(b"ep1")
+            (mux_dir / "_animemkv_tmp_1-002.mkv").write_bytes(b"trim_tail")
+            removed = discard_trimmed_tail_part(mux_dir, "_animemkv_tmp_1")
+            self.assertIsNotNone(removed)
+            self.assertFalse((mux_dir / "_animemkv_tmp_1-002.mkv").exists())
+            out_dir = mux_dir / "out"
+            produced = collect_and_rename_outputs(mux_dir, "_animemkv_tmp_1", out_dir, "Show", 1, 5)
+            self.assertEqual([p.name for p in produced], ["Show - S01E05.mkv"])
+
+        # 4. Placeholder episode title detection
+        self.assertTrue(are_placeholder_episode_titles({1: "Episode 1", 2: "Episode 2", 3: "Episode 3"}))
+        self.assertFalse(are_placeholder_episode_titles({1: "Episode 1", 2: "Real Title", 3: "Another Real Title"}))
+        self.assertFalse(are_placeholder_episode_titles({1: "Episode 1", 2: "Episode 2"}))
 
 
 if __name__ == "__main__":

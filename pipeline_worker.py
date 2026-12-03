@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-import queue
 import shutil
 import subprocess
 import threading
@@ -46,6 +47,8 @@ from mkvmerge_backend import (
     collect_and_rename_extra_output,
     collect_and_rename_movie_output,
     collect_and_rename_outputs,
+    combine_splits_with_trim,
+    discard_trimmed_tail_part,
     format_extra_relative_path,
     format_movie_folder_and_filename,
     get_audio_ordinal,
@@ -69,6 +72,8 @@ class TitleOutcome:
     output_files: list[str] = field(default_factory=list)
     error_message: str = ""
     staging_mkv_path: str = ""
+    finished_at: str = ""
+    series_title: str = ""
 
 
 @dataclass
@@ -95,7 +100,7 @@ class DiscRipBatch:
     makemkv_profile_path: str
     staging_dir: Path
     auto_eject: bool
-    library_mode: str  # "Anime TV" | "Movie"
+    library_mode: str
     media_server: str  # "Plex" | "Jellyfin"
     series_title: str
     season: int
@@ -111,6 +116,13 @@ class DiscRipBatch:
     convert_pcm_to_flac: bool
     jobs: list[ModeAJob]
     makemkv_directio: bool = False
+    library_kind: str = ""  # "TV" | "Movie"
+
+    @property
+    def is_movie_library(self) -> bool:
+        if self.library_kind:
+            return self.library_kind == "Movie"
+        return self.library_mode == "Movie"
 
 
 @dataclass
@@ -126,7 +138,7 @@ class PostProcessItem:
     role: str  # "Episode" | "Multi-Episode" | "Feature Film" | "Extra"
     extra_type: str
     extra_name: str
-    library_mode: str  # "Anime TV" | "Movie"
+    library_mode: str
     media_server: str  # "Plex" | "Jellyfin"
     series_title: str
     season: int
@@ -149,6 +161,42 @@ class PostProcessItem:
     pre_duration_ns: int = 0
     pre_splits: Optional[list[int]] = None
     playitem_durations_ns: list[int] = field(default_factory=list)
+    disc_spec: str = ""
+    device_path: str = ""
+    library_kind: str = ""  # "TV" | "Movie"
+    trim_end_chapter: Optional[int] = None
+
+    @property
+    def is_movie_library(self) -> bool:
+        if self.library_kind:
+            return self.library_kind == "Movie"
+        return self.library_mode == "Movie"
+
+    @property
+    def short_job_tag(self) -> str:
+        raw_name = (self.extra_name if self.role == "Extra" else self.series_title) or self.title_label
+        short = raw_name.strip()
+        if len(short) > 22:
+            short = short[:19].rstrip() + "..."
+        src = self.disc_spec or ("Mode B" if self.mode == "mkv" else "disc")
+        return f"{src} | {short}"
+
+    @property
+    def target_summary(self) -> str:
+        if self.role == "Extra":
+            return str(format_extra_relative_path(self.extra_type, self.extra_name))
+        if self.is_movie_library:
+            _, mf = format_movie_folder_and_filename(
+                self.series_title,
+                self.movie_year,
+                self.imdb_id,
+                self.media_server,
+            )
+            return Path(mf).stem
+        base = f"{self.series_title} S{self.season:02d}E{self.assigned_start_episode:02d}"
+        if self.role == "Multi-Episode" or (self.pre_splits and len(self.pre_splits) > 0):
+            return f"{base}+"
+        return base
 
 
 # ------------------------------------------------------------------ Scan & Lookup Workers
@@ -361,6 +409,7 @@ class DriveRipWorker(QThread):
     def __init__(self, batch: DiscRipBatch, parent=None) -> None:
         super().__init__(parent)
         self.batch = batch
+        self.was_ejected: bool = False
         self.cancel_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_proc: Optional[subprocess.Popen[str]] = None
@@ -472,6 +521,9 @@ class DriveRipWorker(QThread):
                     mkvmerge_exe=b.mkvmerge_exe,
                     ffmpeg_exe=b.ffmpeg_exe,
                     playitem_durations_ns=playitem_durs,
+                    disc_spec=b.disc_spec,
+                    device_path=b.device_path,
+                    library_kind=b.library_kind,
                 )
                 self.item_ready.emit(item)
             except Exception as exc:
@@ -482,11 +534,14 @@ class DriveRipWorker(QThread):
                         intended_episodes=job.extra_name if job.role == "Extra" else f"S{b.season:02d}E{job.assigned_start_episode:02d}",
                         status="failed",
                         error_message=str(exc),
+                        finished_at=datetime.now().strftime("%H:%M:%S"),
+                        series_title=b.series_title,
                     )
                 )
                 continue
 
         if not self.cancel_event.is_set() and b.auto_eject and b.device_path:
+            self.was_ejected = True
             ejected = eject_optical_drive(b.device_path)
             if ejected:
                 self.log_line.emit(f"[eject] Ejected optical drive {b.device_path} ({b.disc_spec}).")
@@ -506,6 +561,7 @@ class PostProcessQueueWorker(QThread):
     status_changed = Signal(str)
     progress_changed = Signal(int)
     queue_size_changed = Signal(int)
+    jobs_changed = Signal()
     review_requested = Signal(
         object,  # MkvInspection
         object,  # list[TrackInfo]
@@ -513,12 +569,16 @@ class PostProcessQueueWorker(QThread):
         list,    # list[str] review reasons
         str,     # title label
         int,     # target start episode
+        object,  # PostProcessItem context
     )
     item_finished = Signal(object)  # TitleOutcome
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._queue: queue.Queue[Optional[PostProcessItem]] = queue.Queue()
+        self._cond = threading.Condition()
+        self._pending: deque[Optional[PostProcessItem]] = deque()
+        self._active_item: Optional[PostProcessItem] = None
+        self._active_stage: str = ""
         self._stop_event = threading.Event()
         self._cancel_current_event = threading.Event()
         self._proc_lock = threading.Lock()
@@ -528,6 +588,7 @@ class PostProcessQueueWorker(QThread):
         self._review_action: str = "approve"
         self._approved_tracks: list[TrackInfo] = []
         self._approved_splits: list[int] = []
+        self._approved_trim_end: Optional[int] = None
         self._apply_review_to_rest: bool = False
 
         self._batch_baselines: dict[str, tuple] = {}
@@ -539,20 +600,52 @@ class PostProcessQueueWorker(QThread):
             self._active_proc = proc
 
     def enqueue(self, item: PostProcessItem) -> None:
-        self._queue.put(item)
-        self.queue_size_changed.emit(self._queue.qsize())
+        with self._cond:
+            self._pending.append(item)
+            q_len = sum(1 for x in self._pending if x is not None)
+            self._cond.notify_all()
+        self.queue_size_changed.emit(q_len)
+        self.jobs_changed.emit()
 
     def pending_count(self) -> int:
-        return self._queue.qsize()
+        with self._cond:
+            return sum(1 for x in self._pending if x is not None)
+
+    def is_busy(self) -> bool:
+        with self._cond:
+            return (self._active_item is not None) or any(x is not None for x in self._pending)
+
+    def snapshot_queue(self) -> tuple[Optional[PostProcessItem], list[PostProcessItem], str]:
+        with self._cond:
+            waiting = [x for x in self._pending if x is not None]
+            return self._active_item, waiting, self._active_stage
+
+    def remove_pending_item(self, item_id: str) -> bool:
+        removed = False
+        with self._cond:
+            new_q: deque[Optional[PostProcessItem]] = deque()
+            for x in self._pending:
+                if x is not None and x.item_id == item_id and not removed:
+                    removed = True
+                    continue
+                new_q.append(x)
+            self._pending = new_q
+            q_len = sum(1 for x in self._pending if x is not None)
+        if removed:
+            self.queue_size_changed.emit(q_len)
+            self.jobs_changed.emit()
+        return removed
 
     def submit_review(
         self,
         tracks: list[TrackInfo],
         split_chapters: list[int],
         apply_to_rest_of_disc: bool = False,
+        trim_end_chapter: Optional[int] = None,
     ) -> None:
         self._approved_tracks = tracks
         self._approved_splits = split_chapters
+        self._approved_trim_end = trim_end_chapter
         self._apply_review_to_rest = bool(apply_to_rest_of_disc)
         self._review_action = "approve"
         self._review_event.set()
@@ -568,24 +661,27 @@ class PostProcessQueueWorker(QThread):
         self._review_event.set()
         with self._proc_lock:
             proc = self._active_proc
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        # Drain pending queue items
-        while True:
-            try:
-                self._queue.get_nowait()
-                self._queue.task_done()
-            except queue.Empty:
-                break
+        terminate_process_tree(proc)
+        with self._cond:
+            self._pending.clear()
+            self._cond.notify_all()
         self.queue_size_changed.emit(0)
+        self.jobs_changed.emit()
 
     def shutdown(self) -> None:
         self._stop_event.set()
         self.cancel_all()
-        self._queue.put(None)
+        with self._cond:
+            self._pending.append(None)
+            self._cond.notify_all()
+
+    def _job_log(self, item: PostProcessItem, line: str) -> None:
+        self.log_line.emit(f"[{item.short_job_tag}] {line}")
+
+    def _set_stage(self, item: PostProcessItem, stage_msg: str) -> None:
+        with self._cond:
+            self._active_stage = stage_msg
+        self.status_changed.emit(f"{item.target_summary}: {stage_msg}")
 
     def _convert_pcm_tracks(
         self,
@@ -609,14 +705,14 @@ class PostProcessQueueWorker(QThread):
                 return None
             audio_ord = get_audio_ordinal(all_tracks, tr.track_id)
             out_flac = flac_dir / f"track_{tr.track_id}.flac"
-            self.status_changed.emit(f"Converting PCM track {tr.track_id} -> FLAC ({i}/{len(pcm_tracks)})...")
+            self._set_stage(item, f"Converting PCM track {tr.track_id} -> FLAC ({i}/{len(pcm_tracks)})...")
             self.progress_changed.emit(0)
             ff_cmd = build_ffmpeg_pcm_to_flac_cmd(item.ffmpeg_exe, item.source_mkv, out_flac, audio_ord)
-            self.log_line.emit(f"[ffmpeg] {' '.join(ff_cmd)}")
+            self._job_log(item, f"[ffmpeg] {' '.join(ff_cmd)}")
             rc, out = run_ffmpeg_command(
                 ff_cmd,
                 total_duration_ns=duration_ns,
-                log_callback=self.log_line.emit,
+                log_callback=lambda l, it=item: self._job_log(it, l),
                 progress_callback=self.progress_changed.emit,
                 cancel_event=self._cancel_current_event,
                 process_callback=self._set_active_proc,
@@ -630,23 +726,38 @@ class PostProcessQueueWorker(QThread):
 
     def run(self) -> None:
         while not self._stop_event.is_set():
-            item = self._queue.get()
-            if item is None:
-                self._queue.task_done()
-                break
+            with self._cond:
+                while not self._pending:
+                    self._cond.wait()
+                item = self._pending.popleft()
+                if item is None:
+                    self._active_item = None
+                    self._active_stage = ""
+                    break
+                self._active_item = item
+                self._active_stage = "Starting..."
+                q_len = sum(1 for x in self._pending if x is not None)
+
             self._cancel_current_event.clear()
-            self.queue_size_changed.emit(self._queue.qsize())
+            self.queue_size_changed.emit(q_len)
+            self.jobs_changed.emit()
             try:
                 outcome = self._process_one(item)
                 self.item_finished.emit(outcome)
             finally:
-                self._queue.task_done()
-                if self._queue.empty():
+                with self._cond:
+                    self._active_item = None
+                    self._active_stage = ""
+                    empty_now = not any(x is not None for x in self._pending)
+                    q_len_after = sum(1 for x in self._pending if x is not None)
+                self.queue_size_changed.emit(q_len_after)
+                self.jobs_changed.emit()
+                if empty_now:
                     self.status_changed.emit("Post-processing queue idle.")
 
     def _process_one(self, item: PostProcessItem) -> TitleOutcome:
         is_extra = item.role == "Extra"
-        is_movie = item.library_mode == "Movie" and not is_extra
+        is_movie = item.is_movie_library and not is_extra
         ep_start = (
             self._batch_ep_cursors.get(item.batch_id, item.assigned_start_episode)
             if (not is_extra and not is_movie and item.batch_id in self._batch_ep_cursors)
@@ -668,7 +779,26 @@ class PostProcessQueueWorker(QThread):
         temp_base_stem = f"_animemkv_tmp_{int(time.time())}"
         flac_dir = (item.staging_dir_to_clean / "flac") if item.staging_dir_to_clean else (item.source_mkv.parent / f"_animemkv_tmp_flac_{int(time.time())}")
 
+        def _done_outcome(
+            status: str,
+            intended: str = ep_label,
+            output_files: Optional[list[str]] = None,
+            error_message: str = "",
+            staging_mkv_path: str = "",
+        ) -> TitleOutcome:
+            return TitleOutcome(
+                title_label=item.title_label,
+                intended_episodes=intended,
+                status=status,
+                output_files=output_files or [],
+                error_message=error_message,
+                staging_mkv_path=staging_mkv_path,
+                finished_at=datetime.now().strftime("%H:%M:%S"),
+                series_title=item.series_title,
+            )
+
         try:
+            final_trim_ch: Optional[int] = item.trim_end_chapter
             # 1. Inspect & Triage (Mode A) or use pre-configured (Mode B)
             if item.mode == "mkv" and item.pre_tracks is not None:
                 all_tracks = item.pre_all_tracks or item.pre_tracks
@@ -676,12 +806,12 @@ class PostProcessQueueWorker(QThread):
                 final_splits = list(item.pre_splits or [])
                 duration_ns = item.pre_duration_ns
             else:
-                self.status_changed.emit(f"Inspecting {item.title_label}...")
+                self._set_stage(item, "Inspecting MKV tracks & chapters...")
                 inspection = inspect_mkv(item.mkvmerge_exe, item.source_mkv)
                 duration_ns = inspection.duration_ns
                 all_tracks = inspection.tracks
                 for w in inspection.warnings:
-                    self.log_line.emit(f"[warn] {w}")
+                    self._job_log(item, f"[warn] {w}")
 
                 baseline = None if (is_extra or is_movie) else self._batch_baselines.get(item.batch_id)
                 triage = triage_tracks(
@@ -700,7 +830,7 @@ class PostProcessQueueWorker(QThread):
                     if triage.signature == learned_sig:
                         final_tracks = apply_learned_track_override(inspection.tracks, learned_tmpl)
                         learned_applied = True
-                        self.log_line.emit(f"[auto] Applied saved disc track selection to {item.title_label}.")
+                        self._job_log(item, f"[auto] Applied saved disc track selection to {item.title_label}.")
 
                 if not is_extra and not is_movie and item.batch_id not in self._batch_baselines and (not triage.drift_detected or learned_applied):
                     self._batch_baselines[item.batch_id] = triage.signature
@@ -730,9 +860,10 @@ class PostProcessQueueWorker(QThread):
                 final_splits = suggested_splits
 
                 if review_reasons:
-                    self.status_changed.emit(f"Waiting for review: {item.title_label}...")
+                    self._set_stage(item, "Waiting for Review Queue...")
                     self._review_event.clear()
                     self._review_action = "approve"
+                    self._approved_trim_end = None
                     self._apply_review_to_rest = False
                     self.review_requested.emit(
                         inspection,
@@ -741,61 +872,58 @@ class PostProcessQueueWorker(QThread):
                         review_reasons,
                         item.title_label,
                         ep_start,
+                        item,
                     )
                     self._review_event.wait()
 
                     if self._cancel_current_event.is_set() or self._review_action == "cancel":
-                        return TitleOutcome(
-                            title_label=item.title_label,
-                            intended_episodes=ep_label,
-                            status="cancelled",
+                        return _done_outcome(
+                            "cancelled",
                             error_message="Cancelled during review.",
                             staging_mkv_path=str(item.source_mkv),
                         )
                     if self._review_action == "skip":
-                        self.log_line.emit(f"[skip] Skipped {item.title_label}; staging MKV preserved at {item.source_mkv}")
-                        return TitleOutcome(
-                            title_label=item.title_label,
-                            intended_episodes=ep_label,
-                            status="skipped",
+                        self._job_log(item, f"[skip] Skipped {item.title_label}; staging MKV preserved at {item.source_mkv}")
+                        return _done_outcome(
+                            "skipped",
                             error_message="Skipped by user during review.",
                             staging_mkv_path=str(item.source_mkv),
                         )
                     final_tracks = self._approved_tracks
                     final_splits = self._approved_splits
+                    final_trim_ch = self._approved_trim_end
                     if self._apply_review_to_rest and not is_extra:
                         tmpl = build_track_override_template(inspection.tracks, final_tracks)
                         self._batch_track_overrides[item.batch_id] = (triage.signature, tmpl)
                         self._batch_baselines[item.batch_id] = triage.signature
-                        self.log_line.emit("[auto] Saved approved track layout for remaining matching titles on this disc.")
+                        self._job_log(item, "[auto] Saved approved track layout for remaining matching titles on this disc.")
 
             # 2. Optional PCM -> FLAC conversion
             flac_replacements = self._convert_pcm_tracks(item, all_tracks, final_tracks, flac_dir, duration_ns)
             if flac_replacements is None:
                 shutil.rmtree(flac_dir, ignore_errors=True)
-                return TitleOutcome(
-                    title_label=item.title_label,
-                    intended_episodes=ep_label,
-                    status="cancelled",
+                return _done_outcome(
+                    "cancelled",
                     error_message="Cancelled during PCM->FLAC conversion.",
                     staging_mkv_path=str(item.source_mkv),
                 )
 
             # 3. Direct-to-destination mkvmerge mux/split (minimizes SSD writes & local space!)
-            self.status_changed.emit(f"Muxing directly to {dest_dir}...")
+            effective_splits, has_trim = combine_splits_with_trim(final_splits, final_trim_ch)
+            self._set_stage(item, f"Muxing to {dest_dir.name or dest_dir}...")
             self.progress_changed.emit(0)
             mux_cmd = build_mkvmerge_cmd(
                 item.mkvmerge_exe,
                 item.source_mkv,
                 dest_dir / f"{temp_base_stem}.mkv",
                 final_tracks,
-                final_splits,
+                effective_splits,
                 flac_replacements=flac_replacements,
             )
-            self.log_line.emit(f"[mkvmerge] {' '.join(mux_cmd)}")
+            self._job_log(item, f"[mkvmerge] {' '.join(mux_cmd)}")
             mux_rc, _mux_out = run_mkvmerge_command(
                 mux_cmd,
-                log_callback=self.log_line.emit,
+                log_callback=lambda l, it=item: self._job_log(it, l),
                 progress_callback=self.progress_changed.emit,
                 cancel_event=self._cancel_current_event,
                 process_callback=self._set_active_proc,
@@ -803,25 +931,29 @@ class PostProcessQueueWorker(QThread):
             if self._cancel_current_event.is_set() or mux_rc == -1:
                 cleanup_temp_parts(dest_dir, temp_base_stem)
                 shutil.rmtree(flac_dir, ignore_errors=True)
-                return TitleOutcome(
-                    title_label=item.title_label,
-                    intended_episodes=ep_label,
-                    status="cancelled",
+                return _done_outcome(
+                    "cancelled",
                     error_message="Cancelled during mux.",
                     staging_mkv_path=str(item.source_mkv),
                 )
             if mux_rc not in (0, 1):
                 raise RuntimeError(f"mkvmerge exited with code {mux_rc}.")
 
+            if has_trim:
+                trimmed_tail = discard_trimmed_tail_part(dest_dir, temp_base_stem)
+                if trimmed_tail is not None:
+                    self._job_log(item, f"[trim] Discarded trailing part from Chapter {final_trim_ch}+ ({trimmed_tail.name}).")
+
             # 4. Instant same-volume rename (with chunked progress fallback if cross-drive)
             def on_transfer(pct: int, copied: int, total: int) -> None:
                 self.progress_changed.emit(pct)
                 if total > 0:
-                    self.status_changed.emit(
-                        f"Finalizing {ep_label} ({pct}% — {copied / (1024**3):.2f} / {total / (1024**3):.2f} GB)..."
+                    self._set_stage(
+                        item,
+                        f"Finalizing {ep_label} ({pct}% — {copied / (1024**3):.2f} / {total / (1024**3):.2f} GB)...",
                     )
 
-            self.status_changed.emit(f"Finalizing {ep_label}...")
+            self._set_stage(item, f"Finalizing {ep_label}...")
             if is_extra:
                 produced = collect_and_rename_extra_output(
                     temp_mux_dir=dest_dir,
@@ -866,20 +998,17 @@ class PostProcessQueueWorker(QThread):
             if not is_extra and not is_movie and len(produced) > 1:
                 out_range = f"S{item.season:02d}E{ep_start:02d}-E{ep_start + len(produced) - 1:02d}"
 
-            return TitleOutcome(
-                title_label=item.title_label,
-                intended_episodes=out_range,
-                status="succeeded",
+            return _done_outcome(
+                "succeeded",
+                intended=out_range,
                 output_files=[str(p) for p in produced],
             )
         except Exception as exc:
             cleanup_temp_parts(dest_dir, temp_base_stem)
             shutil.rmtree(flac_dir, ignore_errors=True)
-            self.log_line.emit(f"[ERROR] {item.title_label} failed: {exc}")
-            return TitleOutcome(
-                title_label=item.title_label,
-                intended_episodes=ep_label,
-                status="failed",
+            self._job_log(item, f"[ERROR] {item.title_label} failed: {exc}")
+            return _done_outcome(
+                "failed",
                 error_message=str(exc),
                 staging_mkv_path=str(item.source_mkv),
             )
@@ -898,17 +1027,20 @@ class QueueManager(QObject):
     process_status = Signal(str)
     process_progress = Signal(int)
     queue_size_changed = Signal(int)
-    review_requested = Signal(object, object, list, list, str, int)
+    jobs_changed = Signal()
+    review_requested = Signal(object, object, list, list, str, int, object)
     outcome_recorded = Signal(object)  # TitleOutcome
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._rip_workers: dict[str, DriveRipWorker] = {}
+        self._ejected_drives: set[str] = set()
         self._process_worker = PostProcessQueueWorker(self)
         self._process_worker.log_line.connect(self.log_line)
         self._process_worker.status_changed.connect(self.process_status)
         self._process_worker.progress_changed.connect(self.process_progress)
         self._process_worker.queue_size_changed.connect(self.queue_size_changed)
+        self._process_worker.jobs_changed.connect(self.jobs_changed)
         self._process_worker.review_requested.connect(self.review_requested)
         self._process_worker.item_finished.connect(self.outcome_recorded)
         self._process_worker.start()
@@ -919,12 +1051,22 @@ class QueueManager(QObject):
     def is_drive_busy(self, disc_spec: str) -> bool:
         return disc_spec in self._rip_workers
 
+    def was_drive_ejected(self, disc_spec: str) -> bool:
+        return disc_spec in self._ejected_drives
+
     def has_active_work(self) -> bool:
-        return bool(self._rip_workers) or self._process_worker.pending_count() > 0
+        return bool(self._rip_workers) or self._process_worker.is_busy()
+
+    def snapshot_queue(self) -> tuple[Optional[PostProcessItem], list[PostProcessItem], str]:
+        return self._process_worker.snapshot_queue()
+
+    def remove_pending_item(self, item_id: str) -> bool:
+        return self._process_worker.remove_pending_item(item_id)
 
     def enqueue_disc_batch(self, batch: DiscRipBatch) -> None:
         if batch.disc_spec in self._rip_workers:
             raise RuntimeError(f"Drive {batch.disc_spec} is already busy ripping.")
+        self._ejected_drives.discard(batch.disc_spec)
 
         worker = DriveRipWorker(batch, self)
         worker.log_line.connect(self.log_line)
@@ -942,8 +1084,14 @@ class QueueManager(QObject):
 
     def _on_drive_finished(self, disc_spec: str, _cancelled: bool) -> None:
         worker = self._rip_workers.pop(disc_spec, None)
+        ejected = False
         if worker:
+            ejected = bool(worker.was_ejected)
             worker.wait(2000)
+        if ejected:
+            self._ejected_drives.add(disc_spec)
+        else:
+            self._ejected_drives.discard(disc_spec)
         self.drive_progress.emit(disc_spec, 100, "Drive idle (ready for next disc).")
         self.busy_drives_changed.emit(self.busy_drives())
         self.drive_cleared.emit(disc_spec)
@@ -953,8 +1101,14 @@ class QueueManager(QObject):
         tracks: list[TrackInfo],
         splits: list[int],
         apply_to_rest_of_disc: bool = False,
+        trim_end_chapter: Optional[int] = None,
     ) -> None:
-        self._process_worker.submit_review(tracks, splits, apply_to_rest_of_disc=apply_to_rest_of_disc)
+        self._process_worker.submit_review(
+            tracks,
+            splits,
+            apply_to_rest_of_disc=apply_to_rest_of_disc,
+            trim_end_chapter=trim_end_chapter,
+        )
 
     def skip_current_review(self) -> None:
         self._process_worker.skip_current()

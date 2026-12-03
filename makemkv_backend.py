@@ -464,6 +464,11 @@ def terminate_process_tree(proc: Optional[subprocess.Popen[str]]) -> None:
         pass
 
 
+def _is_verbose_makemkv_dump_line(line: str) -> bool:
+    """Return True for raw per-title/per-stream metadata dump lines that bloat the UI log."""
+    return line.startswith(("SINFO:", "TINFO:", "CINFO:"))
+
+
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
     terminate_process_tree(proc)
 
@@ -515,7 +520,7 @@ def run_makemkv_command(
                         progress_callback(prgv[0], prgv[1], prgv[2], status_text)
                     continue
 
-                if log_callback and line:
+                if log_callback and line and not _is_verbose_makemkv_dump_line(line):
                     log_callback(line)
         except (ValueError, OSError):
             if cancel_event and cancel_event.is_set():

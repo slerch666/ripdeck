@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         assert window.profile_combo.count() >= 1
         assert window.start_ep_spin.minimum() == 0
         assert window.mode_b_start_ep_spin.minimum() == 0
-        assert window.library_mode_combo.count() == 2
+        assert window.library_mode_combo.count() >= 3
         assert window.mode_tabs.count() == 3
         assert window.mode_tabs.tabText(0) == "1. Rip Optical Disc"
         assert window.titles_table.columnCount() == 11
@@ -64,9 +64,15 @@ def main(argv: list[str] | None = None) -> int:
         assert window.mode_b_chapter_widget.table.columnCount() == 7
         assert window.review_chapter_widget.pattern_start_spin.value() == 6
         assert window.mode_b_chapter_widget.pattern_step_spin.value() == 5
+        assert window.review_chapter_widget.trim_end_cb is not None
+        assert window.mode_b_chapter_widget.trim_end_cb is not None
         assert window.active_drives_grid is not None
         assert window.process_progress_bar is not None
         assert window.rip_options_frame is not None
+        assert not window.rip_options_frame.isHidden()
+        assert window.keep_signs_cb.text() == "Keep Signs && Songs"
+        assert window.report_btn.isEnabled()
+        assert window.queue_manager.snapshot_queue() == (None, [], "")
         assert window.empty_hint_frame is not None
         assert window.apply_review_to_disc_cb is not None
         assert bool(window.profile_summary_label.text())
@@ -75,6 +81,10 @@ def main(argv: list[str] | None = None) -> int:
         wiz = FirstRunDialog(cfg, profile_mgr, is_rerun=True, parent=window)
         assert wiz.pages.count() == 3
         assert wiz.pages.currentIndex() == 0
+        assert wiz.lang_override_row.isHidden()
+        wiz.use_sys_lang_cb.setChecked(False)
+        assert not wiz.lang_override_row.isHidden()
+        assert wiz.tv_shows_edit is not None
         wiz._go_next()
         assert wiz.pages.currentIndex() == 1
         wiz._go_next()
@@ -146,6 +156,19 @@ def main(argv: list[str] | None = None) -> int:
         window._populate_titles_table()
         assert window.title_extra_names[2] == "Clean Opening"
         assert window.title_extra_names[3] == "Extra 1"
+
+        # Regression guard: scan updates OpticalDrive.disc_name and eject clears it
+        from makemkv_backend import OpticalDrive
+
+        window.discovered_drives = [
+            OpticalDrive(index=0, visible=2, flags=1, drive_name="BD-RE", disc_name="OLD_DISC", device_path="D:")
+        ]
+        window._on_disc_scanned("disc:0", "NEW_DISC", d3_titles)
+        assert window.discovered_drives[0].disc_name == "NEW_DISC"
+        window.queue_manager._ejected_drives.add("disc:0")
+        window._on_drive_cleared("disc:0")
+        assert window.discovered_drives[0].disc_name == ""
+        assert window.discovered_drives[0].visible == 0
 
         # Exercise all theme modes and Sakura / Custom accents without QSS warnings
         for mode in ("Dark", "Light", "High Contrast Dark", "High Contrast Light"):

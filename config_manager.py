@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
 import locale
@@ -49,7 +49,17 @@ PLEX_EXTRA_TYPES: tuple[str, ...] = (
 
 MEDIA_SERVER_FORMATS: tuple[str, ...] = ("Plex", "Jellyfin")
 METADATA_PROVIDERS: tuple[str, ...] = ("TMDB", "TVDB", "TVMaze", "Jikan")
+LIBRARY_KINDS: tuple[str, ...] = ("TV", "Movie")
 LIBRARY_MODES: tuple[str, ...] = ("Anime TV", "Movie")
+
+
+@dataclass(frozen=True)
+class LibraryDestination:
+    """Named output library destination with TV or Movie naming semantics."""
+
+    name: str
+    kind: str = "TV"  # "TV" | "Movie"
+    root_dir: str = ""
 
 # Primary user-friendly languages shown first in pickers (Display Name, ISO-639-2 code)
 COMMON_LANGUAGES: tuple[tuple[str, str], ...] = (
@@ -242,6 +252,7 @@ class PublisherProfile:
     pause_on_drift: bool = True
     always_manual_review: bool = False
     include_closed_captions: bool = False
+    default_library: str = ""
     examples: str = ""
 
     def summary_text(self) -> str:
@@ -289,7 +300,11 @@ class PublisherProfile:
 
         tag = "Built-in" if self.built_in else "Custom"
         ex_prefix = f"Best for: {self.examples}  •  " if self.examples else ""
-        return f"[{tag}] {ex_prefix}Titles: {title_desc}  |  Audio: {audio_desc}  |  Subs: {sub_desc}  |  Review: {rev_desc}"
+        lib_suffix = f"  |  Library: {self.default_library}" if self.default_library else ""
+        return (
+            f"[{tag}] {ex_prefix}Titles: {title_desc}  |  Audio: {audio_desc}"
+            f"  |  Subs: {sub_desc}  |  Review: {rev_desc}{lib_suffix}"
+        )
 
     @classmethod
     def from_dict(cls, raw: dict, built_in: bool = False) -> "PublisherProfile":
@@ -311,6 +326,7 @@ class PublisherProfile:
             pause_on_drift=bool(raw.get("pause_on_drift", True)),
             always_manual_review=bool(raw.get("always_manual_review", False)),
             include_closed_captions=bool(raw.get("include_closed_captions", False)),
+            default_library=str(raw.get("default_library", "")).strip(),
             examples=str(raw.get("examples", "")).strip(),
         )
 
@@ -536,6 +552,7 @@ class ProfileManager:
             pause_on_drift=profile.pause_on_drift,
             always_manual_review=profile.always_manual_review,
             include_closed_captions=profile.include_closed_captions,
+            default_library=profile.default_library.strip(),
             examples=profile.examples.strip(),
         )
         self.custom_profiles[clean_name] = stored
@@ -579,6 +596,10 @@ def neutral_default_tv_root() -> str:
     return str(Path.home() / "Videos" / "Anime")
 
 
+def neutral_default_tv_shows_root() -> str:
+    return str(Path.home() / "Videos" / "TV Shows")
+
+
 def neutral_default_movie_root() -> str:
     return str(Path.home() / "Videos" / "Movies")
 
@@ -595,7 +616,9 @@ class AppConfig:
     staging_dir: str = ""
     output_dir: str = ""
     anime_tv_root: str = ""
+    tv_shows_root: str = ""
     movie_root: str = ""
+    libraries: list[dict[str, str]] = field(default_factory=list)
     media_server_format: str = "Plex"
     metadata_provider: str = "TMDB"
     tmdb_api_key: str = ""
@@ -614,15 +637,125 @@ class AppConfig:
     theme_mode: str = "System (Follow OS)"
     theme_accent: str = "Ocean Blue"
     theme_custom_accent: str = "#3b82f6"
-    rip_options_expanded: bool = False
+    rip_options_expanded: bool = True
     last_series_title: str = ""
     last_season: int = 1
     last_start_episode: int = 1
     last_movie_year: str = ""
     last_imdb_id: str = ""
 
+    def __post_init__(self) -> None:
+        if not self.libraries:
+            self.sync_libraries_from_legacy_roots()
+
+    def _default_library_dicts(self) -> list[dict[str, str]]:
+        return [
+            {
+                "name": "Anime TV",
+                "kind": "TV",
+                "root_dir": self.anime_tv_root or neutral_default_tv_root(),
+            },
+            {
+                "name": "TV Shows",
+                "kind": "TV",
+                "root_dir": self.tv_shows_root or neutral_default_tv_shows_root(),
+            },
+            {
+                "name": "Movies",
+                "kind": "Movie",
+                "root_dir": self.movie_root or neutral_default_movie_root(),
+            },
+        ]
+
+    def library_destinations(self) -> list[LibraryDestination]:
+        """Return validated LibraryDestination objects, auto-seeding defaults if empty."""
+        out: list[LibraryDestination] = []
+        seen: set[str] = set()
+        raw_list = self.libraries if self.libraries else self._default_library_dicts()
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            kind = str(entry.get("kind") or "TV").strip()
+            if kind not in LIBRARY_KINDS:
+                kind = "Movie" if kind.lower() == "movie" else "TV"
+            fallback_root = neutral_default_movie_root() if kind == "Movie" else neutral_default_tv_root()
+            root_dir = _normalize_root_str(str(entry.get("root_dir") or ""), fallback_root)
+            out.append(LibraryDestination(name=name, kind=kind, root_dir=root_dir))
+        if not out:
+            for entry in self._default_library_dicts():
+                out.append(LibraryDestination(name=entry["name"], kind=entry["kind"], root_dir=entry["root_dir"]))
+        return out
+
+    def library_names(self) -> list[str]:
+        return [lib.name for lib in self.library_destinations()]
+
+    def get_library(self, name: str) -> LibraryDestination:
+        """Look up a library by exact or case-insensitive name, handling legacy 'Movie' aliases."""
+        libs = self.library_destinations()
+        cleaned = (name or "").strip()
+        for lib in libs:
+            if lib.name == cleaned:
+                return lib
+        lowered = cleaned.lower()
+        for lib in libs:
+            if lib.name.lower() == lowered:
+                return lib
+        if lowered == "movie":
+            for lib in libs:
+                if lib.kind == "Movie":
+                    return lib
+        return libs[0]
+
+    def sync_legacy_roots_from_libraries(self) -> None:
+        """Keep anime_tv_root, tv_shows_root, and movie_root aligned with configured libraries."""
+        libs = self.library_destinations()
+        tv_libs = [l for l in libs if l.kind == "TV"]
+        movie_libs = [l for l in libs if l.kind == "Movie"]
+
+        anime_match = next((l for l in tv_libs if "anime" in l.name.lower()), None)
+        tv_show_match = next((l for l in tv_libs if l.name.lower() == "tv shows"), None)
+
+        if anime_match:
+            self.anime_tv_root = anime_match.root_dir
+        elif tv_libs:
+            self.anime_tv_root = tv_libs[0].root_dir
+
+        if tv_show_match:
+            self.tv_shows_root = tv_show_match.root_dir
+        elif len(tv_libs) > 1:
+            self.tv_shows_root = tv_libs[1].root_dir
+        elif tv_libs:
+            self.tv_shows_root = tv_libs[0].root_dir
+
+        if movie_libs:
+            self.movie_root = movie_libs[0].root_dir
+
+    def sync_libraries_from_legacy_roots(self) -> None:
+        """Update or seed Anime TV, TV Shows, and Movies entries from legacy root fields without dropping extras."""
+        existing = [dict(e) for e in (self.libraries or []) if isinstance(e, dict)]
+        seeded = self._default_library_dicts()
+        if not existing:
+            self.libraries = seeded
+            return
+
+        by_lower = {str(e.get("name") or "").strip().lower(): e for e in existing}
+        for spec in seeded:
+            key = spec["name"].lower()
+            if key in by_lower:
+                by_lower[key]["root_dir"] = spec["root_dir"]
+            else:
+                existing.append(spec)
+        self.libraries = existing
+
     @classmethod
     def default(cls, base_dir: Path) -> "AppConfig":
+        anime_root = neutral_default_tv_root()
+        tv_root = neutral_default_tv_shows_root()
+        mv_root = neutral_default_movie_root()
         return cls(
             makemkv_path=detect_makemkv_path() or DEFAULT_MAKEMKV_PATHS[0],
             mkvmerge_path=detect_mkvmerge_path() or DEFAULT_MKVMERGE_PATHS[0],
@@ -631,8 +764,14 @@ class AppConfig:
             makemkv_directio=False,
             staging_dir=str(base_dir / "staging"),
             output_dir="",
-            anime_tv_root=neutral_default_tv_root(),
-            movie_root=neutral_default_movie_root(),
+            anime_tv_root=anime_root,
+            tv_shows_root=tv_root,
+            movie_root=mv_root,
+            libraries=[
+                {"name": "Anime TV", "kind": "TV", "root_dir": anime_root},
+                {"name": "TV Shows", "kind": "TV", "root_dir": tv_root},
+                {"name": "Movies", "kind": "Movie", "root_dir": mv_root},
+            ],
             media_server_format="Plex",
             metadata_provider="TMDB",
             tmdb_api_key="",
@@ -651,7 +790,7 @@ class AppConfig:
             theme_mode="System (Follow OS)",
             theme_accent="Ocean Blue",
             theme_custom_accent="#3b82f6",
-            rip_options_expanded=False,
+            rip_options_expanded=True,
             last_series_title="",
             last_season=1,
             last_start_episode=1,
@@ -749,6 +888,37 @@ class ConfigManager:
         # Existing config.json files are treated as already onboarded unless explicitly False
         first_run_done = bool(raw.get("first_run_completed", True))
 
+        raw_libs = raw.get("libraries")
+        parsed_libs: list[dict[str, str]] = []
+        if isinstance(raw_libs, list):
+            seen_lib_names: set[str] = set()
+            for entry in raw_libs:
+                if not isinstance(entry, dict):
+                    continue
+                lname = str(entry.get("name") or "").strip()
+                if not lname or lname.lower() in seen_lib_names:
+                    continue
+                seen_lib_names.add(lname.lower())
+                lkind = str(entry.get("kind") or "TV").strip()
+                if lkind not in LIBRARY_KINDS:
+                    lkind = "Movie" if lkind.lower() == "movie" else "TV"
+                lroot = _normalize_root_str(
+                    str(entry.get("root_dir") or ""),
+                    defaults.movie_root if lkind == "Movie" else defaults.anime_tv_root,
+                )
+                parsed_libs.append({"name": lname, "kind": lkind, "root_dir": lroot})
+
+        anime_root = _normalize_root_str(str(raw.get("anime_tv_root", defaults.anime_tv_root) or ""), defaults.anime_tv_root)
+        tv_shows_root = _normalize_root_str(str(raw.get("tv_shows_root", defaults.tv_shows_root) or ""), defaults.tv_shows_root)
+        movie_root = _normalize_root_str(str(raw.get("movie_root", defaults.movie_root) or ""), defaults.movie_root)
+
+        if not parsed_libs:
+            parsed_libs = [
+                {"name": "Anime TV", "kind": "TV", "root_dir": anime_root},
+                {"name": "TV Shows", "kind": "TV", "root_dir": tv_shows_root},
+                {"name": "Movies", "kind": "Movie", "root_dir": movie_root},
+            ]
+
         cfg = AppConfig(
             makemkv_path=str(raw.get("makemkv_path", defaults.makemkv_path)),
             mkvmerge_path=str(raw.get("mkvmerge_path", defaults.mkvmerge_path)),
@@ -757,8 +927,10 @@ class ConfigManager:
             makemkv_directio=bool(raw.get("makemkv_directio", defaults.makemkv_directio)),
             staging_dir=str(raw.get("staging_dir", defaults.staging_dir) or defaults.staging_dir),
             output_dir=str(raw.get("output_dir", defaults.output_dir)),
-            anime_tv_root=str(raw.get("anime_tv_root", defaults.anime_tv_root) or defaults.anime_tv_root),
-            movie_root=str(raw.get("movie_root", defaults.movie_root) or defaults.movie_root),
+            anime_tv_root=anime_root,
+            tv_shows_root=tv_shows_root,
+            movie_root=movie_root,
+            libraries=parsed_libs,
             media_server_format=str(raw.get("media_server_format", defaults.media_server_format)),
             metadata_provider=str(raw.get("metadata_provider", defaults.metadata_provider)),
             tmdb_api_key=str(raw.get("tmdb_api_key", defaults.tmdb_api_key)),
@@ -796,16 +968,18 @@ class ConfigManager:
             cfg.media_server_format = "Plex"
         if cfg.metadata_provider not in METADATA_PROVIDERS:
             cfg.metadata_provider = "TMDB"
-        if cfg.last_library_mode not in LIBRARY_MODES:
-            cfg.last_library_mode = "Anime TV"
+
+        cfg.sync_legacy_roots_from_libraries()
+        valid_lib_names = cfg.library_names()
+        if cfg.last_library_mode not in valid_lib_names:
+            cfg.last_library_mode = cfg.get_library(cfg.last_library_mode).name
+
         if cfg.theme_mode not in THEME_MODES:
             cfg.theme_mode = "System (Follow OS)"
         if cfg.theme_accent != "Custom" and cfg.theme_accent not in ACCENT_PRESETS:
             cfg.theme_accent = "Ocean Blue"
 
-        cfg.anime_tv_root = _normalize_root_str(cfg.anime_tv_root, defaults.anime_tv_root)
-        cfg.movie_root = _normalize_root_str(cfg.movie_root, defaults.movie_root)
-        if _same_dir_str(cfg.output_dir, cfg.anime_tv_root) or _same_dir_str(cfg.output_dir, cfg.movie_root):
+        if any(_same_dir_str(cfg.output_dir, lib.root_dir) for lib in cfg.library_destinations()):
             cfg.output_dir = ""
         return cfg
 

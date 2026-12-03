@@ -1338,13 +1338,29 @@ def compute_chapter_rows(
     series_title: str,
     season: int,
     start_episode: int,
+    trim_end_chapter: Optional[int] = None,
 ) -> list[ChapterRowPreview]:
     """Compute cumulative episode runtimes and episode labels for UI display."""
     rows: list[ChapterRowPreview] = []
     cum_ns = 0
     ep_num = start_episode
+    trim_at = int(trim_end_chapter) if (trim_end_chapter is not None and int(trim_end_chapter) >= 2) else None
 
     for idx, ch in enumerate(chapters):
+        if trim_at is not None and ch.chapter_number >= trim_at:
+            rows.append(
+                ChapterRowPreview(
+                    chapter_number=ch.chapter_number,
+                    start_str=format_ns(ch.start_ns),
+                    duration_str=format_ns(ch.duration_ns),
+                    cumulative_str="—",
+                    episode_label="TRIMMED (Discarded)",
+                    name=ch.name or f"Chapter {ch.chapter_number:02d}",
+                    split_before=False,
+                )
+            )
+            continue
+
         is_split = bool(ch.split_before) and idx > 0
         if is_split:
             cum_ns = 0
@@ -1362,6 +1378,32 @@ def compute_chapter_rows(
             )
         )
     return rows
+
+
+def combine_splits_with_trim(
+    split_chapters: Optional[list[int]],
+    trim_end_chapter: Optional[int],
+) -> tuple[list[int], bool]:
+    """Merge user episode split points with an optional Trim-End cutoff chapter >= 2."""
+    if trim_end_chapter is not None and int(trim_end_chapter) >= 2:
+        cutoff = int(trim_end_chapter)
+        merged = sorted({int(c) for c in (split_chapters or []) if 2 <= int(c) < cutoff} | {cutoff})
+        return merged, True
+    clean = sorted({int(c) for c in (split_chapters or []) if int(c) >= 2})
+    return clean, False
+
+
+def discard_trimmed_tail_part(temp_mux_dir: str | Path, base_stem: str) -> Optional[Path]:
+    """Delete the final trailing split MKV produced by a Trim-End chapter split."""
+    sources = _find_mux_sources(Path(temp_mux_dir), base_stem)
+    if len(sources) < 2:
+        return None
+    tail = sources[-1]
+    try:
+        tail.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return tail
 
 
 def build_mkvmerge_cmd(

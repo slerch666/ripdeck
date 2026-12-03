@@ -629,3 +629,14 @@ def series_titles_match(title_a: str, title_b: str) -> bool:
     if len(shorter) >= 8 and longer.startswith(shorter):
         return True
     return False
+
+
+_PLACEHOLDER_EP_TITLE_RE = re.compile(r"^(?:episode\s*\d+|ep\.?\s*\d+|tba|tbd|untitled)$", re.IGNORECASE)
+
+
+def are_placeholder_episode_titles(episodes: dict[int, str]) -> bool:
+    """Return True when a fetched episode list mostly consists of generic placeholder titles like 'Episode 2'."""
+    if len(episodes) < 3:
+        return False
+    hits = sum(1 for t in episodes.values() if _PLACEHOLDER_EP_TITLE_RE.match((t or "").strip()))
+    return (hits * 2) >= len(episodes)
