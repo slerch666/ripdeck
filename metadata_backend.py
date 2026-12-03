@@ -529,3 +529,87 @@ def fetch_season_episodes(
             if isinstance(num, int) and name:
                 episodes[num] = name
     return episodes
+
+
+@dataclass(frozen=True)
+class QueuedEpisodeRange:
+    """Tracks episode numbers reserved by an in-flight or queued optical drive batch."""
+
+    disc_spec: str
+    start_ep: int
+    end_ep: int
+    is_multi_ep: bool = False
+
+
+@dataclass(frozen=True)
+class EpisodeOverlapReport:
+    """Result of checking a candidate rip's episode numbers against disk & in-flight drives."""
+
+    has_overlap: bool
+    overlapping_episodes: list[int]
+    conflicting_drives: list[str]
+    existing_disk_conflicts: list[int]
+    has_inflight_multi_ep: bool
+    suggested_next_ep: int
+    reason: str
+
+
+def _format_ep_span(eps: list[int]) -> str:
+    if not eps:
+        return ""
+    ordered = sorted(set(eps))
+    if len(ordered) == 1:
+        return f"E{ordered[0]:02d}"
+    return f"E{ordered[0]:02d}-E{ordered[-1]:02d}"
+
+
+def detect_episode_overlap(
+    start_ep: int,
+    episode_count: int,
+    existing_disk_eps: list[int],
+    inflight_ranges: list[QueuedEpisodeRange],
+) -> EpisodeOverlapReport:
+    """Detect whether [start_ep .. start_ep + episode_count - 1] collides with existing files or active drives."""
+    count = max(1, int(episode_count))
+    target_set = set(range(start_ep, start_ep + count))
+
+    disk_conflicts = sorted(target_set & set(existing_disk_eps))
+    drive_hits: dict[str, list[int]] = {}
+    inflight_overlap_eps: set[int] = set()
+    multi_ep_drives: list[str] = []
+
+    for rng in inflight_ranges:
+        rng_set = set(range(rng.start_ep, max(rng.start_ep, rng.end_ep) + 1))
+        shared = sorted(target_set & rng_set)
+        if shared:
+            inflight_overlap_eps.update(shared)
+            drive_hits.setdefault(rng.disc_spec, []).extend(shared)
+        if rng.is_multi_ep and (start_ep >= rng.start_ep or rng.start_ep in target_set):
+            if rng.disc_spec not in multi_ep_drives:
+                multi_ep_drives.append(rng.disc_spec)
+            if rng.disc_spec not in drive_hits:
+                drive_hits[rng.disc_spec] = [rng.start_ep]
+
+    all_conflicts = sorted(set(disk_conflicts) | inflight_overlap_eps)
+    max_taken = max([0] + list(existing_disk_eps) + [max(r.start_ep, r.end_ep) for r in inflight_ranges])
+    suggested_next_ep = max_taken + 1
+    has_overlap = bool(all_conflicts or multi_ep_drives)
+
+    reasons: list[str] = []
+    for drv, eps in drive_hits.items():
+        if drv in multi_ep_drives:
+            reasons.append(f"{drv} has a Play-All/Multi-Episode rip queued starting at E{min(eps):02d}")
+        else:
+            reasons.append(f"{drv} already queued {_format_ep_span(eps)}")
+    if disk_conflicts:
+        reasons.append(f"output folder already has {_format_ep_span(disk_conflicts)} on disk")
+
+    return EpisodeOverlapReport(
+        has_overlap=has_overlap,
+        overlapping_episodes=all_conflicts,
+        conflicting_drives=list(drive_hits.keys()),
+        existing_disk_conflicts=disk_conflicts,
+        has_inflight_multi_ep=bool(multi_ep_drives),
+        suggested_next_ep=suggested_next_ep,
+        reason="; ".join(reasons),
+    )

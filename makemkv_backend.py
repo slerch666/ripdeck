@@ -37,6 +37,24 @@ EPISODE_MAX_SECONDS = 35 * 60
 MEGA_TITLE_MIN_SECONDS = 60 * 60
 
 
+def _short_drive_model(drive_name: str) -> str:
+    """Trim verbose optical drive prefixes and firmware/serial tails for scannable dropdowns."""
+    text = " ".join((drive_name or "").split())
+    if not text:
+        return ""
+    prefixes = ("BD-RE ", "BD-ROM ", "DVD-ROM ", "DVD+RW ", "HL-DT-ST ", "ASUS ", "PIONEER ", "LG ")
+    changed = True
+    while changed and text:
+        changed = False
+        for prefix in prefixes:
+            if text.upper().startswith(prefix):
+                text = text[len(prefix):].strip()
+                changed = True
+    tokens = text.split()
+    model = tokens[0] if tokens else text
+    return model[:22]
+
+
 @dataclass
 class OpticalDrive:
     """Represents an optical drive reported by makemkvcon64 -r info disc:9999."""
@@ -60,7 +78,9 @@ class OpticalDrive:
     def display_label(self) -> str:
         status = self.disc_name if self.disc_name else ("Disc Ready" if self.has_disc else "Empty")
         dev = f" ({self.device_path})" if self.device_path else ""
-        return f"disc:{self.index} — {self.drive_name}{dev} [{status}]"
+        model = _short_drive_model(self.drive_name)
+        tail = f"  •  {model}" if model else ""
+        return f"disc:{self.index}{dev} — [{status}]{tail}"
 
 
 @dataclass

@@ -4,13 +4,14 @@
 
 AnimeMKV Studio is organized into three full-height tabs above a **Dual Progress Footer**:
 
-1. **`1. Rip Discs (Mode A)`** — Multi-drive optical scanning, title/role assignment, naming/metadata lookup, and queueing rips.
-2. **`2. Review Queue`** — Interactive Track Triage and Chapter-to-Episode Mapper whenever a title pauses for review.
-3. **`3. Existing MKV (Mode B)`** — Completely independent workspace for inspecting, cleaning, and splitting existing `.mkv` files on disk without disturbing active disc rips.
+1. **`1. Rip Optical Disc`** — Multi-drive optical scanning (with `--noscan` safe multi-drive locking & optional `--directio=true`), title/role assignment, naming/metadata lookup, and **Queue Rip** beside the live filename preview.
+2. **`2. Review Queue`** — Interactive Track Triage and Chapter-to-Episode Mapper whenever a title pauses for review (`(1)` badge alerts when active).
+3. **`3. Process Existing MKV`** — Completely independent Mode B workspace for inspecting, cleaning, and splitting existing `.mkv` files on disk without disturbing active disc rips.
 
-### Dual Progress Footer
-- **Active Rips bar:** Tracks optical drive ripping (`MakeMKV`) across your active drives.
+### Dual Progress Footer & Multi-Drive Grid
+- **Active Rips Grid:** Automatically grows into a 2-column grid of per-drive progress cards with individual cancel buttons (`✕`) when ripping 2 to 5+ optical drives simultaneously.
 - **Post-Process bar:** Tracks the sequential background queue (`Inspect → PCM→FLAC → mkvmerge → Rename`) running **in parallel** while your optical drives continue ripping the next episode or disc.
+- **Theme Engine (`Theme...`):** Supports **System (Follow OS)**, **Dark**, **Light**, **High Contrast Dark**, and **High Contrast Light** with 7 accent presets (**Ocean Blue**, **Indigo**, **Sakura**, **Emerald**, **Amber**, **Teal**, **Crimson**) plus a custom color picker.
 
 ---
 

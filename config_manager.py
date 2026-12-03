@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 from typing import Optional
 
+from theme_manager import ACCENT_PRESETS, THEME_MODES, normalize_hex_color
+
 
 DEFAULT_MAKEMKV_PATHS = (
     r"C:\Program Files (x86)\MakeMKV\makemkvcon64.exe",
@@ -103,6 +105,7 @@ class PublisherProfile:
     pause_chapters_for_mega: bool = True
     pause_on_drift: bool = True
     always_manual_review: bool = False
+    examples: str = ""
 
     def summary_text(self) -> str:
         """Return a concise plain-English summary of what this profile keeps, drops, and pauses on."""
@@ -145,7 +148,8 @@ class PublisherProfile:
             rev_desc = "Unattended"
 
         tag = "Built-in" if self.built_in else "Custom"
-        return f"[{tag}] Titles: {title_desc}  |  Audio: {audio_desc}  |  Subs: {sub_desc}  |  Review: {rev_desc}"
+        ex_prefix = f"Best for: {self.examples}  •  " if self.examples else ""
+        return f"[{tag}] {ex_prefix}Titles: {title_desc}  |  Audio: {audio_desc}  |  Subs: {sub_desc}  |  Review: {rev_desc}"
 
     @classmethod
     def from_dict(cls, raw: dict, built_in: bool = False) -> "PublisherProfile":
@@ -166,13 +170,15 @@ class PublisherProfile:
             pause_chapters_for_mega=bool(raw.get("pause_chapters_for_mega", True)),
             pause_on_drift=bool(raw.get("pause_on_drift", True)),
             always_manual_review=bool(raw.get("always_manual_review", False)),
+            examples=str(raw.get("examples", "")).strip(),
         )
 
 
 BUILTIN_PROFILES: dict[str, PublisherProfile] = {
-    "Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)": PublisherProfile(
-        name="Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)",
+    "Play-All / Multi-Episode": PublisherProfile(
+        name="Play-All / Multi-Episode",
         description="Single >60 min play-all title + pause to split chapters; Japanese lossless audio + English Full & Signs subs.",
+        examples="Discotek, Aniplex",
         built_in=True,
         title_strategy="mega_preferred",
         audio_mode="primary_only",
@@ -188,9 +194,10 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
         pause_on_drift=True,
         always_manual_review=False,
     ),
-    "Individual Episodes — Standard (e.g. Crunchyroll, Funimation)": PublisherProfile(
-        name="Individual Episodes — Standard (e.g. Crunchyroll, Funimation)",
+    "Individual Episodes — Standard": PublisherProfile(
+        name="Individual Episodes — Standard",
         description="18-35 min episode titles; Japanese lossless audio + largest English subtitle as Full Dialogue.",
+        examples="Crunchyroll, Funimation",
         built_in=True,
         title_strategy="episodes_preferred",
         audio_mode="primary_only",
@@ -206,9 +213,10 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
         pause_on_drift=True,
         always_manual_review=False,
     ),
-    "Individual Episodes — Drop CC (e.g. Sentai)": PublisherProfile(
-        name="Individual Episodes — Drop CC (e.g. Sentai)",
+    "Individual Episodes — Drop CC": PublisherProfile(
+        name="Individual Episodes — Drop CC",
         description="18-35 min episode titles; Japanese lossless audio + Sentai 3-stream English sub CC drop.",
+        examples="Sentai",
         built_in=True,
         title_strategy="episodes_preferred",
         audio_mode="primary_only",
@@ -227,6 +235,7 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
     "Feature Film / Movie": PublisherProfile(
         name="Feature Film / Movie",
         description="Longest feature film title; English lossless (Default) + Japanese audio + English Forced/Full & all Japanese subs.",
+        examples="Anime & Live-Action Movies",
         built_in=True,
         title_strategy="feature_preferred",
         audio_mode="dual",
@@ -242,9 +251,10 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
         pause_on_drift=True,
         always_manual_review=False,
     ),
-    "General TV — Dual Audio (Starter)": PublisherProfile(
-        name="General TV — Dual Audio (Starter)",
+    "General TV — Dual Audio": PublisherProfile(
+        name="General TV — Dual Audio",
         description="Safe out-of-the-box starter keeping both English (Default) and Japanese audio + English subtitles.",
+        examples="Starter Default — Both Languages",
         built_in=True,
         title_strategy="episodes_preferred",
         audio_mode="dual",
@@ -263,6 +273,7 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
     "Manual (Full Review)": PublisherProfile(
         name="Manual (Full Review)",
         description="Always pauses after inspection for interactive track & chapter review on commentary or unusual discs.",
+        examples="Commentary & Unusual Discs",
         built_in=True,
         title_strategy="episodes_preferred",
         audio_mode="primary_only",
@@ -280,12 +291,16 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
     ),
 }
 
-# Preserve backward compatibility for existing config.json files
+# Preserve backward compatibility for existing v2.1 & v2.2 config.json files
 LEGACY_PROFILE_NAME_MAP: dict[str, str] = {
-    "Discotek / Aniplex": "Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)",
-    "Crunchyroll / Funimation": "Individual Episodes — Standard (e.g. Crunchyroll, Funimation)",
-    "Sentai": "Individual Episodes — Drop CC (e.g. Sentai)",
+    "Discotek / Aniplex": "Play-All / Multi-Episode",
+    "Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)": "Play-All / Multi-Episode",
+    "Crunchyroll / Funimation": "Individual Episodes — Standard",
+    "Individual Episodes — Standard (e.g. Crunchyroll, Funimation)": "Individual Episodes — Standard",
+    "Sentai": "Individual Episodes — Drop CC",
+    "Individual Episodes — Drop CC (e.g. Sentai)": "Individual Episodes — Drop CC",
     "Movie (Standard)": "Feature Film / Movie",
+    "General TV — Dual Audio (Starter)": "General TV — Dual Audio",
 }
 
 # Keep PROFILES exported for backward compatibility
@@ -348,7 +363,7 @@ class ProfileManager:
             return self.custom_profiles[resolved]
         if resolved in BUILTIN_PROFILES:
             return BUILTIN_PROFILES[resolved]
-        return BUILTIN_PROFILES["General TV — Dual Audio (Starter)"]
+        return BUILTIN_PROFILES["General TV — Dual Audio"]
 
     def save_custom(self, profile: PublisherProfile) -> PublisherProfile:
         clean_name = profile.name.strip()
@@ -408,7 +423,7 @@ def get_profile(name: str, profile_manager: Optional[ProfileManager] = None) -> 
     resolved = LEGACY_PROFILE_NAME_MAP.get(name, name)
     if profile_manager is not None:
         return profile_manager.get(resolved)
-    return BUILTIN_PROFILES.get(resolved, BUILTIN_PROFILES["General TV — Dual Audio (Starter)"])
+    return BUILTIN_PROFILES.get(resolved, BUILTIN_PROFILES["General TV — Dual Audio"])
 
 
 def neutral_default_tv_root() -> str:
@@ -440,11 +455,15 @@ class AppConfig:
     keep_signs_and_songs: bool = True
     convert_pcm_to_flac: bool = False
     auto_eject_after_rip: bool = True
-    default_profile: str = "General TV — Dual Audio (Starter)"
-    active_profile: str = "General TV — Dual Audio (Starter)"
+    default_profile: str = "General TV — Dual Audio"
+    active_profile: str = "General TV — Dual Audio"
     last_library_mode: str = "Anime TV"
     force_manual_review: bool = False
     first_run_completed: bool = False
+    theme_mode: str = "System (Follow OS)"
+    theme_accent: str = "Ocean Blue"
+    theme_custom_accent: str = "#3b82f6"
+    rip_options_expanded: bool = False
     last_series_title: str = ""
     last_season: int = 1
     last_start_episode: int = 1
@@ -471,11 +490,15 @@ class AppConfig:
             keep_signs_and_songs=True,
             convert_pcm_to_flac=False,
             auto_eject_after_rip=True,
-            default_profile="General TV — Dual Audio (Starter)",
-            active_profile="General TV — Dual Audio (Starter)",
+            default_profile="General TV — Dual Audio",
+            active_profile="General TV — Dual Audio",
             last_library_mode="Anime TV",
             force_manual_review=False,
             first_run_completed=False,
+            theme_mode="System (Follow OS)",
+            theme_accent="Ocean Blue",
+            theme_custom_accent="#3b82f6",
+            rip_options_expanded=False,
             last_series_title="",
             last_season=1,
             last_start_episode=1,
@@ -596,6 +619,10 @@ class ConfigManager:
             last_library_mode=str(raw.get("last_library_mode", defaults.last_library_mode)),
             force_manual_review=bool(raw.get("force_manual_review", defaults.force_manual_review)),
             first_run_completed=first_run_done,
+            theme_mode=str(raw.get("theme_mode", defaults.theme_mode)),
+            theme_accent=str(raw.get("theme_accent", defaults.theme_accent)),
+            theme_custom_accent=normalize_hex_color(str(raw.get("theme_custom_accent", defaults.theme_custom_accent)), defaults.theme_custom_accent),
+            rip_options_expanded=bool(raw.get("rip_options_expanded", defaults.rip_options_expanded)),
             last_series_title=str(raw.get("last_series_title", defaults.last_series_title)),
             last_season=max(1, int(raw.get("last_season", defaults.last_season) or 1)),
             last_start_episode=max(1, int(raw.get("last_start_episode", defaults.last_start_episode) or 1)),
@@ -616,6 +643,10 @@ class ConfigManager:
             cfg.metadata_provider = "TMDB"
         if cfg.last_library_mode not in LIBRARY_MODES:
             cfg.last_library_mode = "Anime TV"
+        if cfg.theme_mode not in THEME_MODES:
+            cfg.theme_mode = "System (Follow OS)"
+        if cfg.theme_accent != "Custom" and cfg.theme_accent not in ACCENT_PRESETS:
+            cfg.theme_accent = "Ocean Blue"
 
         cfg.anime_tv_root = _normalize_root_str(cfg.anime_tv_root, defaults.anime_tv_root)
         cfg.movie_root = _normalize_root_str(cfg.movie_root, defaults.movie_root)

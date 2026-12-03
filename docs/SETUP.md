@@ -30,7 +30,7 @@ On a fresh install (when `config.json` does not exist yet), the **Welcome to Ani
 1. **Default Viewing Style:**
    - **Japanese Audio + English Subtitles (Subbed)** — creates a starter profile with `jpn` Default + `eng` secondary audio and English Full Dialogue + Signs subs.
    - **English Audio + Signs & Songs (Dubbed)** — creates a starter profile with `eng` Default + `jpn` secondary audio and Signs & Songs Forced/Default.
-   - **General TV Dual Audio (Keep Both, Decide Later)** — uses the neutral `General TV — Dual Audio (Starter)` template (`eng` Default + `jpn` secondary).
+   - **General TV Dual Audio (Keep Both, Decide Later)** — uses the neutral `General TV — Dual Audio` template (`eng` Default + `jpn` secondary).
 2. **Neutral Output Folders:** Pre-filled with `~/Videos/Anime` and `~/Videos/Movies` so single-drive local setups work out of the box without NAS configuration.
 
 ---

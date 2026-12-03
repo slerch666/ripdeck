@@ -1,4 +1,4 @@
-"""PySide6 dark-mode GUI for AnimeMKV Studio v2.2 (Per-Drive Cache, Dual Progress, Profile Builder, First-Run Wizard)."""
+"""PySide6 GUI for AnimeMKV Studio v2.3 (Theme Engine, Multi-Drive Progress Grid, Episode Overlap Guard, Beginner UX)."""
 
 from __future__ import annotations
 
@@ -10,11 +10,12 @@ import urllib.parse
 import webbrowser
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QPalette, QStandardItemModel
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -35,6 +36,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -74,8 +77,11 @@ from makemkv_backend import (
     select_recommended_titles,
 )
 from metadata_backend import (
+    EpisodeOverlapReport,
     MovieSearchResult,
+    QueuedEpisodeRange,
     ShowSearchResult,
+    detect_episode_overlap,
     detect_next_episode_number,
     extract_imdb_id,
     parse_disc_label,
@@ -93,6 +99,7 @@ from mkvmerge_backend import (
     parse_split_chapter_list,
     resolve_movie_output_dir,
     resolve_tv_output_dirs,
+    sanitize_filename,
     suggest_episode_splits,
     triage_tracks,
 )
@@ -111,188 +118,15 @@ from pipeline_worker import (
     QueueManager,
     TitleOutcome,
 )
-
-
-DARK_STYLESHEET = """
-QWidget {
-    background-color: #14171d;
-    color: #e6e9ef;
-    font-family: "Segoe UI", sans-serif;
-    font-size: 13px;
-}
-QMainWindow, QDialog {
-    background-color: #14171d;
-}
-QGroupBox {
-    background-color: #1b1f27;
-    border: 1px solid #2b3240;
-    border-radius: 6px;
-    margin-top: 8px;
-    padding: 8px;
-    font-weight: 600;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 10px;
-    padding: 0 6px;
-    color: #9bb4e8;
-}
-QTabWidget::pane {
-    border: 1px solid #2b3240;
-    background-color: #1b1f27;
-    border-radius: 6px;
-}
-QTabBar::tab {
-    background-color: #171a21;
-    color: #9ba3b4;
-    border: 1px solid #2b3240;
-    border-bottom: none;
-    padding: 7px 16px;
-    margin-right: 4px;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    font-weight: 600;
-}
-QTabBar::tab:selected {
-    background-color: #1b1f27;
-    color: #ffffff;
-    border-bottom: 2px solid #3b82f6;
-}
-QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QListWidget {
-    background-color: #11141a;
-    border: 1px solid #303746;
-    border-radius: 4px;
-    padding: 5px 8px;
-    color: #e6e9ef;
-    selection-background-color: #2563eb;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QListWidget:focus {
-    border: 1px solid #3b82f6;
-}
-QComboBox QAbstractItemView {
-    background-color: #1b1f27;
-    border: 1px solid #303746;
-    selection-background-color: #2563eb;
-}
-QPushButton, QToolButton {
-    background-color: #252b37;
-    border: 1px solid #363f52;
-    border-radius: 5px;
-    padding: 5px 11px;
-    color: #e6e9ef;
-    font-weight: 600;
-}
-QPushButton:hover, QToolButton:hover {
-    background-color: #2e3646;
-    border-color: #4b5873;
-}
-QPushButton:pressed, QToolButton:pressed {
-    background-color: #1f2430;
-}
-QPushButton:disabled {
-    background-color: #1a1d24;
-    color: #5f6778;
-    border-color: #262b36;
-}
-QPushButton#primaryBtn {
-    background-color: #2563eb;
-    border-color: #3b82f6;
-    color: #ffffff;
-}
-QPushButton#primaryBtn:hover {
-    background-color: #1d4ed8;
-}
-QPushButton#primaryBtn:disabled {
-    background-color: #1b2845;
-    border-color: #263a63;
-    color: #6b7aa1;
-}
-QPushButton#dangerBtn {
-    background-color: #7f1d1d;
-    border-color: #dc2626;
-    color: #ffffff;
-}
-QPushButton#dangerBtn:hover {
-    background-color: #991b1b;
-}
-QPushButton#approveBtn {
-    background-color: #15803d;
-    border-color: #22c55e;
-    color: #ffffff;
-}
-QPushButton#approveBtn:hover {
-    background-color: #166534;
-}
-QTableWidget {
-    background-color: #11141a;
-    alternate-background-color: #161a22;
-    border: 1px solid #2b3240;
-    gridline-color: #232936;
-    selection-background-color: #233c6e;
-    selection-color: #ffffff;
-}
-QHeaderView::section {
-    background-color: #1f2430;
-    color: #b7c2d6;
-    padding: 5px 8px;
-    border: none;
-    border-right: 1px solid #2b3240;
-    border-bottom: 1px solid #2b3240;
-    font-weight: 600;
-}
-QProgressBar {
-    background-color: #11141a;
-    border: 1px solid #2b3240;
-    border-radius: 5px;
-    text-align: center;
-    height: 19px;
-    color: #ffffff;
-    font-weight: 600;
-}
-QProgressBar::chunk {
-    background-color: #2563eb;
-    border-radius: 4px;
-}
-QProgressBar#processBar::chunk {
-    background-color: #10b981;
-    border-radius: 4px;
-}
-QFrame#scanBar {
-    background-color: #182030;
-    border: 1px solid #2b4166;
-    border-radius: 5px;
-}
-QFrame#scanBar QLabel {
-    background-color: transparent;
-    color: #bae6fd;
-    font-weight: 600;
-}
-QProgressBar#scanProgressBar {
-    background-color: #11141a;
-    border: 1px solid #2b4166;
-    border-radius: 4px;
-    height: 16px;
-    font-size: 11px;
-}
-QProgressBar#scanProgressBar::chunk {
-    background-color: #0284c7;
-    border-radius: 3px;
-}
-QFrame#reviewBanner {
-    background-color: #36260b;
-    border: 1px solid #d97706;
-    border-radius: 6px;
-}
-QFrame#dropZone {
-    background-color: #12161d;
-    border: 2px dashed #3b465c;
-    border-radius: 8px;
-}
-QFrame#dropZone:hover {
-    border-color: #3b82f6;
-}
-"""
+from theme_manager import (
+    ACCENT_PRESETS,
+    THEME_MODES,
+    apply_theme,
+    contrast_text_color,
+    detect_os_is_light,
+    normalize_hex_color,
+    resolve_accent_hex,
+)
 
 
 def _safe_is_file(path_str: str) -> bool:
@@ -304,33 +138,36 @@ def _safe_is_file(path_str: str) -> bool:
         return False
 
 
-def _pair(label_text: str, widget: QWidget) -> tuple[QLabel, QWidget]:
-    """Create a tight label + widget horizontal container so unrelated groups stay visually separated."""
+def _pair(label_text: str, widget: QWidget, expand_widget: bool = False) -> tuple[QLabel, QWidget]:
+    """Create a tight label + widget horizontal container with fixed-width label and optional field stretch."""
     w = QWidget()
+    w.setObjectName("pairWrap")
     h = QHBoxLayout(w)
     h.setContentsMargins(0, 0, 0, 0)
-    h.setSpacing(5)
+    h.setSpacing(8)
     lbl = QLabel(label_text)
-    h.addWidget(lbl)
-    h.addWidget(widget)
+    lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+    h.addWidget(lbl, 0)
+    if expand_widget:
+        widget.setSizePolicy(QSizePolicy.Policy.Expanding, widget.sizePolicy().verticalPolicy())
+        h.addWidget(widget, 1)
+    else:
+        h.addWidget(widget, 0)
     return lbl, w
 
 
+def _set_style_role(widget: QWidget, role_name: str) -> None:
+    """Assign a semantic QSS objectName and re-polish immediately so theme rules update live."""
+    widget.setObjectName(role_name)
+    st = widget.style()
+    if st is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+
+
 def apply_dark_theme(app: QApplication) -> None:
-    """Apply dark palette and global stylesheet to the QApplication."""
-    app.setStyle("Fusion")
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor("#14171d"))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor("#e6e9ef"))
-    palette.setColor(QPalette.ColorRole.Base, QColor("#11141a"))
-    palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#161a22"))
-    palette.setColor(QPalette.ColorRole.Text, QColor("#e6e9ef"))
-    palette.setColor(QPalette.ColorRole.Button, QColor("#252b37"))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor("#e6e9ef"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#2563eb"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    app.setPalette(palette)
-    app.setStyleSheet(DARK_STYLESHEET)
+    """Apply default Dark / Ocean Blue theme via theme_manager."""
+    apply_theme(app, "Dark", "Ocean Blue")
 
 
 @dataclass
@@ -352,9 +189,54 @@ class DriveScanState:
     episode_titles: dict[int, str] = field(default_factory=dict)
     output_override: str = ""
     library_mode: str = "Anime TV"
-    profile_name: str = "General TV — Dual Audio (Starter)"
+    profile_name: str = "General TV — Dual Audio"
     pause_chapters: bool = True
     badge_text: str = ""
+
+
+class DriveProgressCard(QFrame):
+    """Compact per-drive rip progress card displayed inside the auto-growing 2-column footer grid."""
+
+    cancel_requested = Signal(str)
+
+    def __init__(self, disc_spec: str, parent=None) -> None:
+        super().__init__(parent)
+        self.disc_spec = disc_spec
+        self.setObjectName("driveCard")
+        self.setMaximumHeight(36)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 3, 6, 3)
+        layout.setSpacing(8)
+
+        self.title_label = QLabel(disc_spec)
+        self.title_label.setMinimumWidth(115)
+        self.title_label.setMaximumWidth(210)
+        layout.addWidget(self.title_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFixedHeight(15)
+        self.progress_bar.setMinimumWidth(95)
+        self.progress_bar.setMaximumWidth(150)
+        layout.addWidget(self.progress_bar)
+
+        self.status_label = QLabel("Starting...")
+        self.status_label.setObjectName("mutedText")
+        layout.addWidget(self.status_label, 1)
+
+        self.cancel_btn = QToolButton()
+        self.cancel_btn.setText("✕")
+        self.cancel_btn.setObjectName("driveCancelBtn")
+        self.cancel_btn.setToolTip(f"Cancel active rip on {disc_spec}")
+        self.cancel_btn.clicked.connect(lambda: self.cancel_requested.emit(self.disc_spec))
+        layout.addWidget(self.cancel_btn)
+
+    def update_status(self, title_text: str, pct: int, status_text: str) -> None:
+        self.title_label.setText(title_text)
+        self.progress_bar.setValue(max(0, min(100, pct)))
+        self.status_label.setText(status_text)
 
 
 # ------------------------------------------------------------------ Reusable Track & Chapter Widgets
@@ -687,7 +569,7 @@ class DropZoneWidget(QFrame):
 
         self.info_label = QLabel("Drag and drop an existing .mkv file here, or click Browse...")
         self.info_label.setWordWrap(True)
-        self.info_label.setStyleSheet("background: transparent; color: #b7c2d6;")
+        _set_style_role(self.info_label, "dropZoneLabel")
 
         self.browse_btn = QPushButton("Browse MKV...")
         self.browse_btn.clicked.connect(self._browse_file)
@@ -698,10 +580,10 @@ class DropZoneWidget(QFrame):
     def set_selected_file(self, file_path: str) -> None:
         if file_path:
             self.info_label.setText(f"Loaded MKV: {file_path}")
-            self.info_label.setStyleSheet("background: transparent; color: #e6e9ef; font-weight: 600;")
+            _set_style_role(self.info_label, "dropZoneLabelActive")
         else:
             self.info_label.setText("Drag and drop an existing .mkv file here, or click Browse...")
-            self.info_label.setStyleSheet("background: transparent; color: #b7c2d6;")
+            _set_style_role(self.info_label, "dropZoneLabel")
 
     def _browse_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select Existing MKV File", "", "Matroska Video (*.mkv);;All Files (*.*)")
@@ -740,14 +622,14 @@ class FirstRunDialog(QDialog):
         layout.setSpacing(12)
 
         hdr = QLabel("Welcome to AnimeMKV Studio!")
-        hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #ffffff;")
+        hdr.setObjectName("dialogTitle")
         layout.addWidget(hdr)
 
         sub = QLabel(
             "Let's pick your default viewing style and local output folders. You can change everything later in Settings or the Profile Builder."
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet("color: #b7c2d6;")
+        sub.setObjectName("mutedText")
         layout.addWidget(sub)
 
         style_group = QGroupBox("1. How do you normally watch anime?")
@@ -784,7 +666,7 @@ class FirstRunDialog(QDialog):
         mm_ok = "Found" if _safe_is_file(config.mkvmerge_path) else "Not detected (configure in Settings)"
         ff_ok = "Found" if _safe_is_file(config.ffmpeg_path) else "Optional (not set)"
         tools_lbl = QLabel(f"Detected Tools — MakeMKV: {mk_ok}  |  MKVToolNix: {mm_ok}  |  FFmpeg: {ff_ok}")
-        tools_lbl.setStyleSheet("color: #93c5fd; font-size: 12px;")
+        tools_lbl.setObjectName("accentText")
         layout.addWidget(tools_lbl)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
@@ -837,8 +719,8 @@ class FirstRunDialog(QDialog):
             self.config.default_profile = prof.name
             self.config.active_profile = prof.name
         else:
-            self.config.default_profile = "General TV — Dual Audio (Starter)"
-            self.config.active_profile = "General TV — Dual Audio (Starter)"
+            self.config.default_profile = "General TV — Dual Audio"
+            self.config.active_profile = "General TV — Dual Audio"
         return self.config
 
 
@@ -890,7 +772,7 @@ class ProfileBuilderDialog(QDialog):
         right = QVBoxLayout()
         self.readonly_banner = QLabel("Built-in profiles are read-only templates. Click 'Duplicate & Customize' to create an editable copy.")
         self.readonly_banner.setWordWrap(True)
-        self.readonly_banner.setStyleSheet("color: #fde68a; background-color: #36260b; padding: 6px; border-radius: 4px;")
+        self.readonly_banner.setObjectName("warningBanner")
         right.addWidget(self.readonly_banner)
 
         form = QFormLayout()
@@ -1102,7 +984,7 @@ class ProfileBuilderDialog(QDialog):
         ans = QMessageBox.question(self, "Delete Profile", f"Delete custom profile '{self._current_name}'?")
         if ans == QMessageBox.StandardButton.Yes:
             self.profile_manager.delete_custom(self._current_name)
-            fallback = "General TV — Dual Audio (Starter)"
+            fallback = "General TV — Dual Audio"
             self._reload_list(fallback)
             self.profiles_changed.emit(fallback)
 
@@ -1178,11 +1060,11 @@ class NetworkShareDialog(QDialog):
         win_btn_row.addWidget(self.map_btn)
 
         self.status_lbl = QLabel("")
-        self.status_lbl.setStyleSheet("color: #9ba3b4;")
+        _set_style_role(self.status_lbl, "mutedText")
         win_btn_row.addWidget(self.status_lbl, 1)
         layout.addLayout(win_btn_row)
 
-        linux_group = QGroupBox("Linux Host & Docker CIFS Snippets (Copy-Paste — avoids Docker SYS_ADMIN)")
+        linux_group = QGroupBox("Linux Host && Docker CIFS Snippets (Copy-Paste — avoids Docker SYS_ADMIN)")
         lg_layout = QVBoxLayout(linux_group)
         self.snippets_edit = QPlainTextEdit()
         self.snippets_edit.setReadOnly(True)
@@ -1242,11 +1124,11 @@ class NetworkShareDialog(QDialog):
         )
         if ok:
             self.status_lbl.setText(f"Mapped {drive} successfully!")
-            self.status_lbl.setStyleSheet("color: #22c55e; font-weight: 600;")
+            _set_style_role(self.status_lbl, "successText")
             self.drive_mapped.emit(f"{drive}\\")
         else:
             self.status_lbl.setText(f"Failed: {msg}")
-            self.status_lbl.setStyleSheet("color: #ef4444; font-weight: 600;")
+            _set_style_role(self.status_lbl, "errorText")
 
 
 class SettingsDialog(QDialog):
@@ -1297,7 +1179,7 @@ class SettingsDialog(QDialog):
             "Bypasses Windows filesystem handles to reduce drive fights with background apps (e.g. JRiver/Explorer). Off by default."
         )
         directio_desc.setWordWrap(True)
-        directio_desc.setStyleSheet("color: #9ba3b4; font-size: 11px;")
+        directio_desc.setObjectName("mutedSmall")
         directio_layout.addWidget(directio_desc)
         form.addRow("Optical Drive I/O:", directio_wrap)
 
@@ -1397,9 +1279,8 @@ class SettingsDialog(QDialog):
         return w
 
     def _set_badge(self, label: QLabel, ok: bool, text: str) -> None:
-        color = "#22c55e" if ok else "#ef4444"
         label.setText(text)
-        label.setStyleSheet(f"color: {color}; font-weight: 700;")
+        _set_style_role(label, "successText" if ok else "errorText")
 
     def _refresh_badges(self) -> None:
         mk_ok = _safe_is_file(self.makemkv_edit.text())
@@ -1410,7 +1291,7 @@ class SettingsDialog(QDialog):
             val = edit.text().strip()
             if not val:
                 badge.setText("Optional")
-                badge.setStyleSheet("color: #9ba3b4;")
+                _set_style_role(badge, "mutedText")
             else:
                 ok = _safe_is_file(val)
                 self._set_badge(badge, ok, "Found" if ok else "Missing")
@@ -1553,11 +1434,140 @@ class TriageReportDialog(QDialog):
         self.accept()
 
 
+class ThemeDialog(QDialog):
+    """Live theme & accent color configurator supporting System Follow-OS, Dark, Light, and High Contrast."""
+
+    def __init__(self, config: AppConfig, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Appearance & Theme")
+        self.setMinimumWidth(520)
+        self._orig_mode = config.theme_mode
+        self._orig_accent = config.theme_accent
+        self._orig_custom_hex = config.theme_custom_accent
+
+        self.selected_mode = config.theme_mode
+        self.selected_accent = config.theme_accent
+        self.selected_custom_hex = normalize_hex_color(config.theme_custom_accent)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        hdr = QLabel("Appearance && Accent Color")
+        hdr.setObjectName("dialogTitle")
+        layout.addWidget(hdr)
+
+        mode_group = QGroupBox("Color Mode")
+        mg_layout = QVBoxLayout(mode_group)
+        mg_layout.setSpacing(6)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(list(THEME_MODES))
+        self.mode_combo.setCurrentText(self.selected_mode)
+        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
+        _, mode_pair = _pair("Theme Mode:", self.mode_combo, expand_widget=True)
+        mg_layout.addWidget(mode_pair)
+
+        app = QApplication.instance()
+        os_state = "Light" if detect_os_is_light(app) else "Dark"
+        os_hint = QLabel(f"OS is currently reporting {os_state} mode. 'System (Follow OS)' switches automatically.")
+        os_hint.setObjectName("mutedSmall")
+        os_hint.setWordWrap(True)
+        mg_layout.addWidget(os_hint)
+        layout.addWidget(mode_group)
+
+        accent_group = QGroupBox("Accent Color Presets & Custom Picker")
+        ag_layout = QVBoxLayout(accent_group)
+        ag_layout.setSpacing(10)
+
+        swatch_grid = QGridLayout()
+        swatch_grid.setSpacing(8)
+        self._swatch_buttons: dict[str, QPushButton] = {}
+        for idx, (name, hex_val) in enumerate(ACCENT_PRESETS.items()):
+            btn = QPushButton(name)
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _chk=False, n=name: self._on_preset_clicked(n))
+            self._swatch_buttons[name] = btn
+            swatch_grid.addWidget(btn, idx // 4, idx % 4)
+
+        self.custom_btn = QPushButton("Custom Color...")
+        self.custom_btn.setCheckable(True)
+        self.custom_btn.clicked.connect(self._on_custom_clicked)
+        swatch_grid.addWidget(self.custom_btn, len(ACCENT_PRESETS) // 4, len(ACCENT_PRESETS) % 4)
+        ag_layout.addLayout(swatch_grid)
+
+        self.active_color_label = QLabel("")
+        self.active_color_label.setObjectName("mutedText")
+        ag_layout.addWidget(self.active_color_label)
+        layout.addWidget(accent_group)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._refresh_swatch_styles()
+
+    def _refresh_swatch_styles(self) -> None:
+        for name, btn in self._swatch_buttons.items():
+            hx = ACCENT_PRESETS[name]
+            fg = contrast_text_color(hx)
+            is_sel = self.selected_accent == name
+            btn.setChecked(is_sel)
+            border = "3px solid #ffffff" if is_sel else f"1px solid {hx}"
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {hx}; color: {fg}; border: {border}; font-weight: 700; padding: 6px 10px; border-radius: 5px; }}"
+            )
+        is_custom = self.selected_accent == "Custom"
+        self.custom_btn.setChecked(is_custom)
+        if is_custom:
+            fg = contrast_text_color(self.selected_custom_hex)
+            self.custom_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {self.selected_custom_hex}; color: {fg}; border: 3px solid #ffffff; font-weight: 700; padding: 6px 10px; border-radius: 5px; }}"
+            )
+        else:
+            self.custom_btn.setStyleSheet("")
+        active_hex = resolve_accent_hex(self.selected_accent, self.selected_custom_hex)
+        self.active_color_label.setText(f"Active Accent: {self.selected_accent} ({active_hex})")
+
+    def _preview_theme(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, self.selected_mode, self.selected_accent, self.selected_custom_hex)
+        self._refresh_swatch_styles()
+
+    def _on_mode_changed(self, mode: str) -> None:
+        self.selected_mode = mode
+        self._preview_theme()
+
+    def _on_preset_clicked(self, name: str) -> None:
+        self.selected_accent = name
+        self._preview_theme()
+
+    def _on_custom_clicked(self) -> None:
+        initial = QColor(resolve_accent_hex(self.selected_accent, self.selected_custom_hex))
+        chosen = QColorDialog.getColor(initial, self, "Choose Custom Accent Color")
+        if chosen.isValid():
+            self.selected_accent = "Custom"
+            self.selected_custom_hex = chosen.name().lower()
+        self._preview_theme()
+
+    def reject(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, self._orig_mode, self._orig_accent, self._orig_custom_hex)
+        super().reject()
+
+    def apply_to_config(self, cfg: AppConfig) -> AppConfig:
+        cfg.theme_mode = self.selected_mode
+        cfg.theme_accent = self.selected_accent
+        cfg.theme_custom_accent = self.selected_custom_hex
+        return cfg
+
+
 # ------------------------------------------------------------------ Main Window
 
 
 class MainWindow(QMainWindow):
-    """Main desktop window for AnimeMKV Studio v2.2."""
+    """Main desktop window for AnimeMKV Studio v2.3."""
 
     def __init__(
         self,
@@ -1581,6 +1591,7 @@ class MainWindow(QMainWindow):
         self.title_extra_names: dict[int, str] = {}
         self.episode_titles: dict[int, str] = {}
         self.queued_max_episodes: dict[tuple[str, int], int] = {}
+        self.queued_episode_ranges: dict[tuple[str, int], list[QueuedEpisodeRange]] = {}
 
         # Review Queue state (Tab 2)
         self._review_active = False
@@ -1596,6 +1607,8 @@ class MainWindow(QMainWindow):
         # Session & worker state
         self.session_outcomes: list[TitleOutcome] = []
         self._active_drive_statuses: dict[str, tuple[int, str]] = {}
+        self._drive_cards: dict[str, DriveProgressCard] = {}
+        self._drive_series_map: dict[str, str] = {}
         self._updating_tables = False
         self._switching_drive = False
         self._drive_worker: Optional[DriveScanWorker] = None
@@ -1620,12 +1633,21 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._load_config_into_ui()
+        self._apply_current_theme()
         self._apply_mode_a_visibility()
         self._apply_mode_b_visibility()
+        self._update_profile_tooltips()
         self._update_profile_summary()
+        self._update_empty_hint()
+        self._update_extra_columns_visibility()
+        self._sync_override_chip()
         self._update_mode_a_preview()
         self._update_mode_b_preview()
         self._refresh_tool_warnings()
+
+        app = QApplication.instance()
+        if app is not None and hasattr(app.styleHints(), "colorSchemeChanged"):
+            app.styleHints().colorSchemeChanged.connect(self._on_os_color_scheme_changed)
 
     def closeEvent(self, event) -> None:
         self.queue_manager.shutdown()
@@ -1640,52 +1662,44 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(6)
 
-        # 1. Global Header Bar + Profile Summary Strip
+        # 1. Decluttered Global Header Bar + Profile Summary + Collapsible Rip Options
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
         title_box = QVBoxLayout()
         title_box.setSpacing(0)
         app_title = QLabel("AnimeMKV Studio")
-        app_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #ffffff;")
+        app_title.setObjectName("appTitle")
         self.tool_badge = QLabel("")
-        self.tool_badge.setStyleSheet("font-size: 11px; color: #9ba3b4;")
+        self.tool_badge.setObjectName("mutedSmall")
         title_box.addWidget(app_title)
         title_box.addWidget(self.tool_badge)
         top_bar.addLayout(title_box)
         top_bar.addStretch(1)
 
         self.profile_combo = QComboBox()
-        self.profile_combo.setMinimumWidth(260)
+        self.profile_combo.setMinimumWidth(240)
         self.profile_combo.addItems(self.profile_manager.profile_names())
         self.profile_combo.currentTextChanged.connect(self._on_profile_changed)
         _, prof_pair = _pair("Profile:", self.profile_combo)
         top_bar.addWidget(prof_pair)
 
         self.profiles_btn = QPushButton("Profiles...")
+        self.profiles_btn.setToolTip("Open the Profile Builder to clone, edit, import, or export disc automation rules.")
         self.profiles_btn.clicked.connect(self._open_profile_builder)
         top_bar.addWidget(self.profiles_btn)
 
-        self.save_profile_btn = QPushButton("Save to Profile")
-        self.save_profile_btn.setToolTip("Save current toggles back to active custom profile, or fork a built-in into a new custom profile.")
-        self.save_profile_btn.clicked.connect(self._quick_save_to_profile)
-        top_bar.addWidget(self.save_profile_btn)
+        self.rip_options_toggle_btn = QToolButton()
+        self.rip_options_toggle_btn.setCheckable(True)
+        self.rip_options_toggle_btn.setChecked(False)
+        self.rip_options_toggle_btn.setText("Rip Options ▸")
+        self.rip_options_toggle_btn.setToolTip("Show or hide advanced per-rip toggles (Manual Review, Signs & Songs, PCM -> FLAC, Auto-Eject).")
+        self.rip_options_toggle_btn.toggled.connect(self._on_rip_options_toggled)
+        top_bar.addWidget(self.rip_options_toggle_btn)
 
-        self.manual_review_cb = QCheckBox("Manual Review")
-        self.manual_review_cb.toggled.connect(self._save_ui_prefs)
-        top_bar.addWidget(self.manual_review_cb)
-
-        self.keep_signs_cb = QCheckBox("Keep Signs & Songs")
-        self.keep_signs_cb.toggled.connect(self._on_signs_toggle_changed)
-        top_bar.addWidget(self.keep_signs_cb)
-
-        self.pcm_to_flac_cb = QCheckBox("PCM -> FLAC")
-        self.pcm_to_flac_cb.setToolTip("Losslessly convert kept PCM/LPCM audio to FLAC (requires ffmpeg.exe).")
-        self.pcm_to_flac_cb.toggled.connect(self._save_ui_prefs)
-        top_bar.addWidget(self.pcm_to_flac_cb)
-
-        self.auto_eject_cb = QCheckBox("Auto-Eject")
-        self.auto_eject_cb.toggled.connect(self._save_ui_prefs)
-        top_bar.addWidget(self.auto_eject_cb)
+        self.theme_btn = QPushButton("Theme...")
+        self.theme_btn.setToolTip("Switch between System, Dark, Light, High Contrast, and preset or custom accent colors.")
+        self.theme_btn.clicked.connect(self._open_theme_dialog)
+        top_bar.addWidget(self.theme_btn)
 
         self.settings_btn = QPushButton("Settings...")
         self.settings_btn.clicked.connect(self._open_settings)
@@ -1693,13 +1707,49 @@ class MainWindow(QMainWindow):
         root.addLayout(top_bar)
 
         self.profile_summary_label = QLabel("")
-        self.profile_summary_label.setStyleSheet("color: #a5b4fc; font-size: 12px; padding-left: 2px;")
+        self.profile_summary_label.setObjectName("accentText")
+        self.profile_summary_label.setWordWrap(True)
         root.addWidget(self.profile_summary_label)
+
+        self.rip_options_frame = QFrame()
+        self.rip_options_frame.setObjectName("ripOptionsBar")
+        self.rip_options_frame.setVisible(False)
+        ro_layout = QHBoxLayout(self.rip_options_frame)
+        ro_layout.setContentsMargins(10, 5, 10, 5)
+        ro_layout.setSpacing(14)
+
+        self.manual_review_cb = QCheckBox("Manual Review")
+        self.manual_review_cb.setToolTip("Always pause in Tab 2 after ripping to manually confirm audio/subtitle tracks and chapters.")
+        self.manual_review_cb.toggled.connect(self._save_ui_prefs)
+        ro_layout.addWidget(self.manual_review_cb)
+
+        self.keep_signs_cb = QCheckBox("Keep Signs & Songs")
+        self.keep_signs_cb.setToolTip("Keep the smaller Forced/Signs & Songs subtitle track alongside Full Dialogue subtitles.")
+        self.keep_signs_cb.toggled.connect(self._on_signs_toggle_changed)
+        ro_layout.addWidget(self.keep_signs_cb)
+
+        self.pcm_to_flac_cb = QCheckBox("PCM -> FLAC")
+        self.pcm_to_flac_cb.setToolTip("Losslessly convert kept uncompressed PCM/LPCM audio tracks to smaller FLAC (requires ffmpeg.exe).")
+        self.pcm_to_flac_cb.toggled.connect(self._save_ui_prefs)
+        ro_layout.addWidget(self.pcm_to_flac_cb)
+
+        self.auto_eject_cb = QCheckBox("Auto-Eject")
+        self.auto_eject_cb.setToolTip("Automatically eject the optical drive tray as soon as all selected titles finish ripping.")
+        self.auto_eject_cb.toggled.connect(self._save_ui_prefs)
+        ro_layout.addWidget(self.auto_eject_cb)
+
+        ro_layout.addStretch(1)
+
+        self.save_profile_btn = QPushButton("Save to Profile")
+        self.save_profile_btn.setToolTip("Save current toggles back to active custom profile, or fork a built-in into a new custom profile.")
+        self.save_profile_btn.clicked.connect(self._quick_save_to_profile)
+        ro_layout.addWidget(self.save_profile_btn)
+        root.addWidget(self.rip_options_frame)
 
         # 2. Clean 3-Tab Full-Height Workspace
         self.mode_tabs = QTabWidget()
 
-        # ---------------- TAB 1: Rip Discs (Mode A) ----------------
+        # ---------------- TAB 1: Rip Optical Disc ----------------
         tab_a = QWidget()
         tab_a_layout = QVBoxLayout(tab_a)
         tab_a_layout.setContentsMargins(10, 10, 10, 10)
@@ -1712,7 +1762,7 @@ class MainWindow(QMainWindow):
         self.drive_combo.addItem("disc:1", "disc:1")
         self.drive_combo.setMinimumWidth(340)
         self.drive_combo.currentIndexChanged.connect(self._on_drive_selection_changed)
-        _, drv_pair = _pair("Drive:", self.drive_combo)
+        _, drv_pair = _pair("Drive:", self.drive_combo, expand_widget=True)
         drive_row.addWidget(drv_pair, 1)
 
         self.detect_drives_btn = QPushButton("Detect Drives")
@@ -1723,12 +1773,6 @@ class MainWindow(QMainWindow):
         self.scan_disc_btn.setObjectName("primaryBtn")
         self.scan_disc_btn.clicked.connect(self._start_disc_scan)
         drive_row.addWidget(self.scan_disc_btn)
-
-        self.start_btn = QPushButton("Queue Rip")
-        self.start_btn.setObjectName("approveBtn")
-        self.start_btn.setMinimumWidth(115)
-        self.start_btn.clicked.connect(self._queue_mode_a_rip)
-        drive_row.addWidget(self.start_btn)
         tab_a_layout.addLayout(drive_row)
 
         self.scan_bar_frame = QFrame()
@@ -1756,9 +1800,21 @@ class MainWindow(QMainWindow):
         tab_a_layout.addWidget(self.scan_bar_frame)
 
         self.disc_badge_label = QLabel("")
-        self.disc_badge_label.setStyleSheet("color: #93c5fd; font-size: 12px; font-weight: 600;")
+        self.disc_badge_label.setObjectName("accentText")
         self.disc_badge_label.setVisible(False)
         tab_a_layout.addWidget(self.disc_badge_label)
+
+        self.empty_hint_frame = QFrame()
+        self.empty_hint_frame.setObjectName("emptyHintFrame")
+        eh_layout = QHBoxLayout(self.empty_hint_frame)
+        eh_layout.setContentsMargins(12, 8, 12, 8)
+        eh_lbl = QLabel(
+            "Quick Start:   1. Click Detect Drives & Scan Disc   →   2. Verify Series Title & Start Ep # below   →   3. Click Queue Rip"
+        )
+        eh_lbl.setObjectName("mutedText")
+        eh_lbl.setWordWrap(True)
+        eh_layout.addWidget(eh_lbl)
+        tab_a_layout.addWidget(self.empty_hint_frame)
 
         self.titles_table = QTableWidget(0, 11)
         self.titles_table.setHorizontalHeaderLabels(
@@ -1806,19 +1862,25 @@ class MainWindow(QMainWindow):
         title_actions.addWidget(self.clear_titles_btn)
         title_actions.addStretch(1)
 
+        self.show_extras_cols_cb = QCheckBox("Show Extra Columns")
+        self.show_extras_cols_cb.setToolTip("Show Extra Type and Extra Name columns even when no Extras are currently checked.")
+        self.show_extras_cols_cb.toggled.connect(self._update_extra_columns_visibility)
+        title_actions.addWidget(self.show_extras_cols_cb)
+
         self.pause_chapters_cb = QCheckBox("Pause to Review Chapters Before Splitting")
         self.pause_chapters_cb.setChecked(True)
+        self.pause_chapters_cb.setToolTip("Pause Multi-Episode (>60m) titles in Tab 2 so you can verify or adjust episode chapter splits.")
         title_actions.addWidget(self.pause_chapters_cb)
         tab_a_layout.addLayout(title_actions)
 
-        # Mode A Breathable Two-Row Output & Metadata Group
-        out_a = QGroupBox("Disc Output Naming & Metadata")
+        # Mode A Breathable Output & Metadata Group
+        out_a = QGroupBox("Disc Output Naming && Metadata")
         oa_layout = QVBoxLayout(out_a)
         oa_layout.setSpacing(8)
 
         # Row 0: Library | wide Series/Movie Title | Fetch Ep Titles (or Year)
         oa_row0 = QHBoxLayout()
-        oa_row0.setSpacing(16)
+        oa_row0.setSpacing(14)
         self.library_mode_combo = QComboBox()
         self.library_mode_combo.addItems(list(LIBRARY_MODES))
         self.library_mode_combo.currentTextChanged.connect(self._on_library_mode_changed)
@@ -1828,7 +1890,7 @@ class MainWindow(QMainWindow):
         self.series_edit = QLineEdit()
         self.series_edit.setPlaceholderText("e.g. The Apothecary Diaries")
         self.series_edit.textChanged.connect(self._on_mode_a_naming_changed)
-        self.title_field_label, series_pair_a = _pair("Series Title:", self.series_edit)
+        self.title_field_label, series_pair_a = _pair("Series Title:", self.series_edit, expand_widget=True)
         oa_row0.addWidget(series_pair_a, 1)
 
         self.fetch_eps_btn = QPushButton("Fetch Ep Titles")
@@ -1843,9 +1905,9 @@ class MainWindow(QMainWindow):
         oa_row0.addWidget(self.year_pair_a)
         oa_layout.addLayout(oa_row0)
 
-        # Row 1: Season + Start Ep (or IMDb lookup) | Output Override + Browse + Reset
+        # Row 1: Season + Start Ep (or IMDb lookup) | compact Custom Folder Override
         oa_row1 = QHBoxLayout()
-        oa_row1.setSpacing(16)
+        oa_row1.setSpacing(14)
         self.season_spin = QSpinBox()
         self.season_spin.setRange(1, 99)
         self.season_spin.setValue(1)
@@ -1874,30 +1936,47 @@ class MainWindow(QMainWindow):
         oa_row1.addWidget(self.lookup_imdb_btn)
         oa_row1.addWidget(self.open_imdb_btn)
 
-        self.output_dir_edit = QLineEdit()
-        self.output_dir_edit.setPlaceholderText("Blank = Default folder from Settings")
-        self.output_dir_edit.textChanged.connect(self._on_mode_a_naming_changed)
-        _, ov_pair_a = _pair("Output Override:", self.output_dir_edit)
-        oa_row1.addWidget(ov_pair_a, 1)
+        oa_row1.addStretch(1)
 
-        ov_btns_a = QHBoxLayout()
-        ov_btns_a.setSpacing(6)
-        self.output_browse_btn = QPushButton("Browse...")
+        # Hidden backing field keeps state-save/restore compatible while UI shows a compact chip + button
+        self.output_dir_edit = QLineEdit(out_a)
+        self.output_dir_edit.setVisible(False)
+        self.output_dir_edit.textChanged.connect(self._on_mode_a_override_text_changed)
+
+        self.override_chip_label = QLabel("")
+        self.override_chip_label.setObjectName("overrideChip")
+        self.override_chip_label.setVisible(False)
+        oa_row1.addWidget(self.override_chip_label)
+
+        self.output_browse_btn = QPushButton("Custom Folder...")
+        self.output_browse_btn.setToolTip("Optional: pick a one-off destination folder for this disc instead of the default library root.")
         self.output_browse_btn.clicked.connect(self._browse_mode_a_override)
-        self.clear_override_btn = QPushButton("Use Default Root")
+        oa_row1.addWidget(self.output_browse_btn)
+
+        self.clear_override_btn = QPushButton("Reset")
+        self.clear_override_btn.setToolTip("Clear custom folder override and return to Default Root from Settings.")
         self.clear_override_btn.clicked.connect(lambda: self.output_dir_edit.clear())
-        ov_btns_a.addWidget(self.output_browse_btn)
-        ov_btns_a.addWidget(self.clear_override_btn)
-        oa_row1.addLayout(ov_btns_a)
+        self.clear_override_btn.setVisible(False)
+        oa_row1.addWidget(self.clear_override_btn)
         oa_layout.addLayout(oa_row1)
 
+        # Row 2: Live Output Preview right beside Queue Rip action button
+        oa_row2 = QHBoxLayout()
+        oa_row2.setSpacing(12)
         self.preview_label = QLabel("")
-        self.preview_label.setStyleSheet("color: #93c5fd; font-weight: 600;")
+        self.preview_label.setObjectName("previewText")
         self.preview_label.setWordWrap(True)
-        oa_layout.addWidget(self.preview_label)
+        oa_row2.addWidget(self.preview_label, 1)
+
+        self.start_btn = QPushButton("Queue Rip")
+        self.start_btn.setObjectName("approveBtn")
+        self.start_btn.setMinimumWidth(135)
+        self.start_btn.clicked.connect(self._queue_mode_a_rip)
+        oa_row2.addWidget(self.start_btn)
+        oa_layout.addLayout(oa_row2)
         tab_a_layout.addWidget(out_a)
 
-        self.mode_tabs.addTab(tab_a, "1. Rip Discs (Mode A)")
+        self.mode_tabs.addTab(tab_a, "1. Rip Optical Disc")
 
         # ---------------- TAB 2: Review Queue ----------------
         tab_rev = QWidget()
@@ -1908,7 +1987,7 @@ class MainWindow(QMainWindow):
         self.review_idle_label = QLabel(
             "No ripped titles currently paused for review. Multi-Episode blocks, Manual Track Review, or Drift detections will appear here."
         )
-        self.review_idle_label.setStyleSheet("color: #9ba3b4; padding: 6px;")
+        self.review_idle_label.setObjectName("mutedText")
         rev_layout.addWidget(self.review_idle_label)
 
         self.review_banner = QFrame()
@@ -1917,13 +1996,23 @@ class MainWindow(QMainWindow):
         rb_layout = QHBoxLayout(self.review_banner)
         rb_layout.setContentsMargins(12, 8, 12, 8)
         rb_layout.setSpacing(10)
+
+        rb_text_col = QVBoxLayout()
+        rb_text_col.setSpacing(2)
         self.review_banner_label = QLabel("")
         self.review_banner_label.setWordWrap(True)
-        self.review_banner_label.setStyleSheet("background: transparent; color: #fde68a; font-weight: 600;")
-        rb_layout.addWidget(self.review_banner_label, 1)
+        self.review_banner_label.setObjectName("reviewBannerText")
+        rb_text_col.addWidget(self.review_banner_label)
+        self.review_tip_label = QLabel(
+            "Tip: Pick tracks to keep & set Default/Forced on the left, adjust chapter split points on the right, then click Approve & Continue."
+        )
+        self.review_tip_label.setWordWrap(True)
+        self.review_tip_label.setObjectName("reviewBannerText")
+        rb_text_col.addWidget(self.review_tip_label)
+        rb_layout.addLayout(rb_text_col, 1)
 
         self.apply_review_to_disc_cb = QCheckBox("Apply track choices to remaining matching titles on this disc")
-        self.apply_review_to_disc_cb.setStyleSheet("background: transparent; color: #fde68a; font-weight: 600;")
+        self.apply_review_to_disc_cb.setObjectName("reviewBannerCheck")
         rb_layout.addWidget(self.apply_review_to_disc_cb)
 
         self.approve_review_btn = QPushButton("Approve & Continue")
@@ -1959,16 +2048,16 @@ class MainWindow(QMainWindow):
         tab_b_layout.addWidget(self.drop_zone)
 
         self.mode_b_summary_label = QLabel("No MKV loaded yet. Drop an .mkv file above to inspect tracks and chapters.")
-        self.mode_b_summary_label.setStyleSheet("color: #9ba3b4;")
+        self.mode_b_summary_label.setObjectName("mutedText")
         tab_b_layout.addWidget(self.mode_b_summary_label)
 
-        out_b = QGroupBox("Mode B Output Naming & Metadata (Independent of Disc Ripper)")
+        out_b = QGroupBox("Output Naming && Metadata (Independent of Disc Ripper)")
         ob_layout = QVBoxLayout(out_b)
         ob_layout.setSpacing(8)
 
         # Row 0: Library | Profile | Series/Movie Title | Fetch Ep Titles (or Year)
         ob_row0 = QHBoxLayout()
-        ob_row0.setSpacing(16)
+        ob_row0.setSpacing(14)
         self.mode_b_library_combo = QComboBox()
         self.mode_b_library_combo.addItems(list(LIBRARY_MODES))
         self.mode_b_library_combo.currentTextChanged.connect(self._on_mode_b_library_changed)
@@ -1984,7 +2073,7 @@ class MainWindow(QMainWindow):
         self.mode_b_series_edit = QLineEdit()
         self.mode_b_series_edit.setPlaceholderText("e.g. Toradora!")
         self.mode_b_series_edit.textChanged.connect(self._on_mode_b_naming_changed)
-        self.mode_b_title_label, series_pair_b = _pair("Series Title:", self.mode_b_series_edit)
+        self.mode_b_title_label, series_pair_b = _pair("Series Title:", self.mode_b_series_edit, expand_widget=True)
         ob_row0.addWidget(series_pair_b, 1)
 
         self.mode_b_fetch_btn = QPushButton("Fetch Ep Titles")
@@ -2001,7 +2090,7 @@ class MainWindow(QMainWindow):
 
         # Row 1: Season + Start Ep (or IMDb) | Output Override + Browse + Reset
         ob_row1 = QHBoxLayout()
-        ob_row1.setSpacing(16)
+        ob_row1.setSpacing(14)
         self.mode_b_season_spin = QSpinBox()
         self.mode_b_season_spin.setRange(1, 99)
         self.mode_b_season_spin.setValue(1)
@@ -2033,14 +2122,14 @@ class MainWindow(QMainWindow):
         self.mode_b_override_edit = QLineEdit()
         self.mode_b_override_edit.setPlaceholderText("Blank = Default folder from Settings")
         self.mode_b_override_edit.textChanged.connect(self._on_mode_b_naming_changed)
-        _, ov_pair_b = _pair("Output Override:", self.mode_b_override_edit)
+        _, ov_pair_b = _pair("Output Override:", self.mode_b_override_edit, expand_widget=True)
         ob_row1.addWidget(ov_pair_b, 1)
 
         ov_btns_b = QHBoxLayout()
         ov_btns_b.setSpacing(6)
         b_browse_btn = QPushButton("Browse...")
         b_browse_btn.clicked.connect(self._browse_mode_b_override)
-        b_clear_btn = QPushButton("Use Default Root")
+        b_clear_btn = QPushButton("Reset")
         b_clear_btn.clicked.connect(lambda: self.mode_b_override_edit.clear())
         ov_btns_b.addWidget(b_browse_btn)
         ov_btns_b.addWidget(b_clear_btn)
@@ -2065,7 +2154,7 @@ class MainWindow(QMainWindow):
         self.mode_b_extra_name_edit.setPlaceholderText("Extra Name (e.g. Clean Opening 1)")
         self.mode_b_extra_name_edit.setEnabled(False)
         self.mode_b_extra_name_edit.textChanged.connect(self._update_mode_b_preview)
-        _, ex_name_pair = _pair("Extra Name:", self.mode_b_extra_name_edit)
+        _, ex_name_pair = _pair("Extra Name:", self.mode_b_extra_name_edit, expand_widget=True)
         ob_row2.addWidget(ex_name_pair, 1)
 
         self.mode_b_queue_btn = QPushButton("Queue MKV")
@@ -2076,7 +2165,7 @@ class MainWindow(QMainWindow):
         ob_layout.addLayout(ob_row2)
 
         self.mode_b_preview_label = QLabel("")
-        self.mode_b_preview_label.setStyleSheet("color: #93c5fd; font-weight: 600;")
+        self.mode_b_preview_label.setObjectName("previewText")
         self.mode_b_preview_label.setWordWrap(True)
         ob_layout.addWidget(self.mode_b_preview_label)
         tab_b_layout.addWidget(out_b)
@@ -2092,25 +2181,43 @@ class MainWindow(QMainWindow):
         b_splitter.setStretchFactor(1, 1)
         tab_b_layout.addWidget(b_splitter, 1)
 
-        self.mode_tabs.addTab(tab_b, "3. Existing MKV (Mode B)")
+        self.mode_tabs.addTab(tab_b, "3. Process Existing MKV")
         root.addWidget(self.mode_tabs, 1)
 
-        # 3. Dual Progress Footer (Active Rips vs. Post-Processing Queue)
+        # 3. Auto-Growing 2-Column Active Rips Grid + Post-Process Footer
         footer_frame = QFrame()
         fl = QGridLayout(footer_frame)
         fl.setContentsMargins(0, 4, 0, 0)
         fl.setSpacing(6)
+        fl.setColumnStretch(2, 1)
+        fl.setColumnStretch(3, 1)
 
-        # Row 0: Optical Drive Rip Progress
+        # Row 0: Optical Drive Rip Progress (idle label OR auto-growing 2-column DriveProgressCard grid)
         fl.addWidget(QLabel("Active Rips:"), 0, 0)
-        self.rip_progress_bar = QProgressBar()
-        self.rip_progress_bar.setRange(0, 100)
-        self.rip_progress_bar.setValue(0)
-        fl.addWidget(self.rip_progress_bar, 0, 1)
+        rips_holder = QWidget()
+        rips_holder.setObjectName("pairWrap")
+        rips_holder_layout = QVBoxLayout(rips_holder)
+        rips_holder_layout.setContentsMargins(0, 0, 0, 0)
+        rips_holder_layout.setSpacing(2)
 
-        self.rip_status_label = QLabel("Idle — no optical drives ripping.")
-        self.rip_status_label.setStyleSheet("color: #93c5fd;")
-        fl.addWidget(self.rip_status_label, 0, 2, 1, 2)
+        self.rip_idle_label = QLabel("Idle — no optical drives ripping.")
+        self.rip_idle_label.setObjectName("mutedText")
+        rips_holder_layout.addWidget(self.rip_idle_label)
+
+        self.active_drives_scroll = QScrollArea()
+        self.active_drives_scroll.setWidgetResizable(True)
+        self.active_drives_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.active_drives_scroll.setVisible(False)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("scrollContent")
+        self.active_drives_grid = QGridLayout(scroll_content)
+        self.active_drives_grid.setContentsMargins(0, 0, 0, 0)
+        self.active_drives_grid.setSpacing(6)
+        self.active_drives_grid.setColumnStretch(0, 1)
+        self.active_drives_grid.setColumnStretch(1, 1)
+        self.active_drives_scroll.setWidget(scroll_content)
+        rips_holder_layout.addWidget(self.active_drives_scroll)
+        fl.addWidget(rips_holder, 0, 1, 1, 3)
 
         self.report_btn = QPushButton("Session Report (0)")
         self.report_btn.setEnabled(False)
@@ -2129,10 +2236,11 @@ class MainWindow(QMainWindow):
         self.process_progress_bar.setObjectName("processBar")
         self.process_progress_bar.setRange(0, 100)
         self.process_progress_bar.setValue(0)
+        self.process_progress_bar.setMinimumWidth(200)
         fl.addWidget(self.process_progress_bar, 1, 1)
 
         self.process_status_label = QLabel("Queue idle (0 pending).")
-        self.process_status_label.setStyleSheet("color: #86efac;")
+        self.process_status_label.setObjectName("successText")
         fl.addWidget(self.process_status_label, 1, 2, 1, 2)
 
         log_btns = QHBoxLayout()
@@ -2166,6 +2274,7 @@ class MainWindow(QMainWindow):
         widgets = (
             self.library_mode_combo,
             self.profile_combo,
+            self.rip_options_toggle_btn,
             self.manual_review_cb,
             self.keep_signs_cb,
             self.pcm_to_flac_cb,
@@ -2185,6 +2294,10 @@ class MainWindow(QMainWindow):
             self.library_mode_combo.setCurrentText(self.config.last_library_mode)
             prof_name = self.profile_manager.get(self.config.active_profile).name
             self.profile_combo.setCurrentText(prof_name)
+            expanded = bool(self.config.rip_options_expanded)
+            self.rip_options_toggle_btn.setChecked(expanded)
+            self.rip_options_toggle_btn.setText("Rip Options ▾" if expanded else "Rip Options ▸")
+            self.rip_options_frame.setVisible(expanded)
             self.manual_review_cb.setChecked(self.config.force_manual_review)
             self.keep_signs_cb.setChecked(self.config.keep_signs_and_songs)
             self.pcm_to_flac_cb.setChecked(self.config.convert_pcm_to_flac)
@@ -2204,6 +2317,7 @@ class MainWindow(QMainWindow):
     def _save_ui_prefs(self) -> None:
         self.config.last_library_mode = self.library_mode_combo.currentText()
         self.config.active_profile = self.profile_combo.currentText()
+        self.config.rip_options_expanded = self.rip_options_toggle_btn.isChecked()
         self.config.force_manual_review = self.manual_review_cb.isChecked()
         self.config.keep_signs_and_songs = self.keep_signs_cb.isChecked()
         self.config.convert_pcm_to_flac = self.pcm_to_flac_cb.isChecked()
@@ -2216,6 +2330,36 @@ class MainWindow(QMainWindow):
         self.config.output_dir = self.output_dir_edit.text().strip()
         self.config_manager.save(self.config)
 
+    def _on_rip_options_toggled(self, checked: bool) -> None:
+        self.rip_options_frame.setVisible(checked)
+        self.rip_options_toggle_btn.setText("Rip Options ▾" if checked else "Rip Options ▸")
+        self._save_ui_prefs()
+
+    def _apply_current_theme(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app, self.config.theme_mode, self.config.theme_accent, self.config.theme_custom_accent)
+
+    def _on_os_color_scheme_changed(self, _scheme) -> None:
+        if self.config.theme_mode == "System (Follow OS)":
+            self._apply_current_theme()
+
+    def _open_theme_dialog(self) -> None:
+        dlg = ThemeDialog(self.config, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.config = dlg.apply_to_config(self.config)
+            self.config_manager.save(self.config)
+        self._apply_current_theme()
+
+    def _update_profile_tooltips(self) -> None:
+        for combo in (self.profile_combo, self.mode_b_profile_combo):
+            for idx in range(combo.count()):
+                prof = self.profile_manager.get(combo.itemText(idx))
+                tip = f"{prof.description}"
+                if prof.examples:
+                    tip = f"Best for: {prof.examples}\n{tip}"
+                combo.setItemData(idx, tip, Qt.ItemDataRole.ToolTipRole)
+
     def _refresh_profile_combos(self, select_name: str) -> None:
         names = self.profile_manager.profile_names()
         b_cur = self.mode_b_profile_combo.currentText()
@@ -2225,6 +2369,7 @@ class MainWindow(QMainWindow):
             combo.addItems(names)
             combo.setCurrentText(self.profile_manager.get(target).name)
             combo.blockSignals(False)
+        self._update_profile_tooltips()
         self._update_profile_summary()
 
     def _update_profile_summary(self) -> None:
@@ -2338,22 +2483,67 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(self.log_console.toPlainText())
 
     def _refresh_rip_footer(self) -> None:
-        busy = self.queue_manager.busy_drives()
+        busy = sorted(self.queue_manager.busy_drives())
+        active_set = set(busy)
+
+        # Remove finished drive cards cleanly
+        for spec in list(self._drive_cards.keys()):
+            if spec not in active_set:
+                card = self._drive_cards.pop(spec)
+                self.active_drives_grid.removeWidget(card)
+                card.deleteLater()
+
         if busy:
-            parts = []
-            pcts = []
-            for d in sorted(busy):
-                pct, st = self._active_drive_statuses.get(d, (0, "Ripping..."))
-                pcts.append(pct)
-                parts.append(f"{d}: {st} ({pct}%)")
-            avg = int(sum(pcts) / len(pcts)) if pcts else 0
-            self.rip_progress_bar.setValue(avg)
-            self.rip_status_label.setText("  |  ".join(parts))
+            self.rip_idle_label.setVisible(False)
+            for idx, spec in enumerate(busy):
+                card = self._drive_cards.get(spec)
+                if card is None:
+                    card = DriveProgressCard(spec, self.active_drives_scroll.widget())
+                    card.cancel_requested.connect(self._cancel_single_drive)
+                    self._drive_cards[spec] = card
+                else:
+                    self.active_drives_grid.removeWidget(card)
+
+                pct, st = self._active_drive_statuses.get(spec, (0, "Ripping..."))
+                series = self._drive_series_map.get(spec, "")
+                title_txt = f"{spec} • {series}" if series else spec
+                if len(title_txt) > 32:
+                    title_txt = title_txt[:29] + "..."
+                card.update_status(title_txt, pct, st)
+
+                if len(busy) == 1:
+                    self.active_drives_grid.addWidget(card, 0, 0, 1, 2)
+                else:
+                    self.active_drives_grid.addWidget(card, idx // 2, idx % 2)
+
+            rows = (len(busy) + 1) // 2 if len(busy) > 1 else 1
+            target_h = min(88, rows * 38 + max(0, (rows - 1) * 6))
+            self.active_drives_scroll.setMinimumHeight(target_h)
+            self.active_drives_scroll.setMaximumHeight(target_h)
+            self.active_drives_scroll.setVisible(True)
         else:
-            self.rip_progress_bar.setValue(0)
-            self.rip_status_label.setText("Idle — no optical drives ripping.")
+            self.active_drives_scroll.setVisible(False)
+            self.rip_idle_label.setVisible(True)
+
         q_count = self.queue_manager._process_worker.pending_count()
         self.cancel_btn.setEnabled(bool(busy) or q_count > 0 or self._review_active)
+
+    def _cancel_single_drive(self, disc_spec: str) -> None:
+        if self.queue_manager.cancel_drive(disc_spec):
+            for key, ranges in list(self.queued_episode_ranges.items()):
+                kept = [r for r in ranges if r.disc_spec != disc_spec]
+                if kept:
+                    self.queued_episode_ranges[key] = kept
+                else:
+                    self.queued_episode_ranges.pop(key, None)
+                self._recompute_queued_max(key)
+
+    def _recompute_queued_max(self, key: tuple[str, int]) -> None:
+        ranges = self.queued_episode_ranges.get(key, [])
+        if ranges:
+            self.queued_max_episodes[key] = max(max(r.start_ep, r.end_ep) for r in ranges)
+        else:
+            self.queued_max_episodes.pop(key, None)
 
     def _on_busy_drives_changed(self, busy_drives: set[str]) -> None:
         model = self.drive_combo.model()
@@ -2383,6 +2573,7 @@ class MainWindow(QMainWindow):
 
     def _on_drive_cleared(self, disc_spec: str) -> None:
         self.drive_states.pop(disc_spec, None)
+        self._drive_series_map.pop(disc_spec, None)
         if self._active_drive_spec == disc_spec:
             self._clear_mode_a_view()
 
@@ -2430,6 +2621,8 @@ class MainWindow(QMainWindow):
             self._drive_worker.cancel()
         if self._disc_worker and self._disc_worker.isRunning():
             self._disc_worker.cancel()
+        self.queued_episode_ranges.clear()
+        self.queued_max_episodes.clear()
         self.queue_manager.cancel_all()
         self._clear_review_banner()
 
@@ -2473,6 +2666,9 @@ class MainWindow(QMainWindow):
             w.blockSignals(True)
             w.clear()
             w.blockSignals(False)
+        self._sync_override_chip()
+        self._update_empty_hint()
+        self._update_extra_columns_visibility()
         self._update_mode_a_preview()
 
     def _restore_drive_state(self, state: DriveScanState) -> None:
@@ -2511,9 +2707,25 @@ class MainWindow(QMainWindow):
                 w.blockSignals(False)
 
         self._apply_mode_a_visibility()
+        self._sync_override_chip()
         self._update_profile_summary()
-        if state.badge_text:
-            self.disc_badge_label.setText(f"{state.badge_text}  [Cached]")
+        badge = f"{state.badge_text}  [Cached]" if state.badge_text else ""
+
+        if state.library_mode == "Anime TV" and state.series_title:
+            inflight = self._inflight_ranges_for(state.series_title, state.season, exclude_disc_spec=state.disc_spec)
+            ep_count = sum(1 for t in self.disc_titles if t.title_id in self.title_checked_ids and self._get_title_role(t) == "Episode")
+            main_dir, _ = self._mode_a_output_dirs()
+            _, existing = detect_next_episode_number(main_dir, state.season)
+            report = detect_episode_overlap(self.start_ep_spin.value(), max(1, ep_count), existing, inflight)
+            if report.has_overlap:
+                self.start_ep_spin.blockSignals(True)
+                self.start_ep_spin.setValue(report.suggested_next_ep)
+                self.start_ep_spin.blockSignals(False)
+                bump_note = f"Auto-set Start Ep to E{report.suggested_next_ep:02d}"
+                badge = f"{badge}  •  {bump_note}" if badge else bump_note
+
+        if badge:
+            self.disc_badge_label.setText(badge)
             self.disc_badge_label.setVisible(True)
         else:
             self.disc_badge_label.setVisible(False)
@@ -2583,10 +2795,39 @@ class MainWindow(QMainWindow):
             self._populate_titles_table()
         self._update_mode_a_preview()
 
+    def _on_mode_a_override_text_changed(self) -> None:
+        self._sync_override_chip()
+        self._on_mode_a_naming_changed()
+
+    def _sync_override_chip(self) -> None:
+        raw = self.output_dir_edit.text().strip()
+        if raw:
+            short = Path(raw).name or raw
+            self.override_chip_label.setText(f"Folder: {short}")
+            self.override_chip_label.setToolTip(raw)
+            self.override_chip_label.setVisible(True)
+            self.clear_override_btn.setVisible(True)
+        else:
+            self.override_chip_label.setVisible(False)
+            self.clear_override_btn.setVisible(False)
+
     def _browse_mode_a_override(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Select Custom Output Override (Mode A)", self.output_dir_edit.text())
+        path = QFileDialog.getExistingDirectory(self, "Select Custom Output Folder", self.output_dir_edit.text())
         if path:
             self.output_dir_edit.setText(path)
+
+    def _series_season_key(self, series: str, season: int) -> tuple[str, int]:
+        return (sanitize_filename(series).lower(), season)
+
+    def _inflight_ranges_for(
+        self,
+        series: str,
+        season: int,
+        exclude_disc_spec: str = "",
+    ) -> list[QueuedEpisodeRange]:
+        key = self._series_season_key(series, season)
+        ranges = self.queued_episode_ranges.get(key, [])
+        return [r for r in ranges if not exclude_disc_spec or r.disc_spec != exclude_disc_spec]
 
     def _mode_a_output_dirs(self) -> tuple[Path, Path]:
         override = self.output_dir_edit.text().strip()
@@ -2616,14 +2857,21 @@ class MainWindow(QMainWindow):
             return
         season = self.season_spin.value()
         season_dir, _ = self._mode_a_output_dirs()
-        queued_max = self.queued_max_episodes.get((series.lower(), season), 0)
+        key = self._series_season_key(series, season)
+        queued_max = self.queued_max_episodes.get(key, 0)
+        inflight = self._inflight_ranges_for(series, season, exclude_disc_spec=self._active_drive_spec)
+        if inflight:
+            queued_max = max(queued_max, max(max(r.start_ep, r.end_ep) for r in inflight))
         next_ep, existing = detect_next_episode_number(season_dir, season, queued_max_episode=queued_max)
         if existing or queued_max > 0:
             self.start_ep_spin.blockSignals(True)
             self.start_ep_spin.setValue(next_ep)
             self.start_ep_spin.blockSignals(False)
             note = f"Auto-set Start Ep to E{next_ep:02d}"
-            if existing:
+            if inflight:
+                last_r = inflight[-1]
+                note += f" ({last_r.disc_spec} queued E{last_r.start_ep:02d}-E{last_r.end_ep:02d})"
+            elif existing:
                 note += f" (found E{existing[0]:02d}-E{existing[-1]:02d} in {season_dir})"
             cur = self.disc_badge_label.text()
             self.disc_badge_label.setText(f"{cur}  •  {note}" if cur else note)
@@ -3073,10 +3321,24 @@ class MainWindow(QMainWindow):
         elif non_extras:
             self.pause_chapters_cb.setChecked(False)
 
+    def _update_empty_hint(self) -> None:
+        self.empty_hint_frame.setVisible(len(self.disc_titles) == 0)
+
+    def _update_extra_columns_visibility(self) -> None:
+        has_checked_extra = any(
+            t.title_id in self.title_checked_ids and self._get_title_role(t) == "Extra"
+            for t in self.disc_titles
+        )
+        show = self.show_extras_cols_cb.isChecked() or has_checked_extra
+        self.titles_table.setColumnHidden(3, not show)
+        self.titles_table.setColumnHidden(4, not show)
+
     def _on_title_role_changed(self, title_id: int, new_role: str) -> None:
         if self._updating_tables:
             return
         self.title_roles[title_id] = new_role
+        if new_role == "Extra":
+            self.title_checked_ids.add(title_id)
         self._update_pause_checkbox_from_selection()
         self._populate_titles_table()
 
@@ -3176,6 +3438,8 @@ class MainWindow(QMainWindow):
             self.titles_table.horizontalHeader().setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         finally:
             self._updating_tables = False
+        self._update_empty_hint()
+        self._update_extra_columns_visibility()
         self._update_mode_a_preview()
 
     def _on_title_item_changed(self, item: QTableWidgetItem) -> None:
@@ -3241,6 +3505,40 @@ class MainWindow(QMainWindow):
         start_ep = self.start_ep_spin.value()
         main_out_dir, extras_out_dir = self._mode_a_output_dirs()
 
+        ep_count = sum(1 for t in checked_titles if self._get_title_role(t) == "Episode")
+        has_multi = any(self._get_title_role(t) == "Multi-Episode" for t in checked_titles)
+        if lib_mode == "Anime TV" and series and (ep_count > 0 or has_multi):
+            _, existing_eps = detect_next_episode_number(main_out_dir, season)
+            inflight = self._inflight_ranges_for(series, season, exclude_disc_spec=disc_spec)
+            overlap = detect_episode_overlap(start_ep, max(1, ep_count), existing_eps, inflight)
+            if overlap.has_overlap:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Episode Number Overlap Detected")
+                box.setText(
+                    f"<b>{series} — Season {season:02d}</b> starting at <b>E{start_ep:02d}</b> may overwrite episodes:\n"
+                    f"{overlap.reason}."
+                )
+                box.setInformativeText(f"Recommended next available episode: E{overlap.suggested_next_ep:02d}")
+                use_next_btn = box.addButton(
+                    f"Use Next Available (E{overlap.suggested_next_ep:02d})",
+                    QMessageBox.ButtonRole.AcceptRole,
+                )
+                overwrite_btn = box.addButton("Queue Anyway (Overwrite)", QMessageBox.ButtonRole.DestructiveRole)
+                cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(use_next_btn)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked == cancel_btn or clicked not in (use_next_btn, overwrite_btn):
+                    return
+                if clicked == use_next_btn:
+                    start_ep = overlap.suggested_next_ep
+                    self.start_ep_spin.blockSignals(True)
+                    self.start_ep_spin.setValue(start_ep)
+                    self.start_ep_spin.blockSignals(False)
+                    self._populate_titles_table()
+                    self._save_ui_prefs()
+
         jobs: list[ModeAJob] = []
         ep_cursor = start_ep
         for t in checked_titles:
@@ -3257,9 +3555,22 @@ class MainWindow(QMainWindow):
             if role == "Episode":
                 ep_cursor += 1
 
-        if lib_mode == "Anime TV" and series and ep_cursor > start_ep:
-            key = (series.lower(), season)
-            self.queued_max_episodes[key] = max(self.queued_max_episodes.get(key, 0), ep_cursor - 1)
+        if lib_mode == "Anime TV" and series and (ep_cursor > start_ep or has_multi):
+            key = self._series_season_key(series, season)
+            end_ep = max(start_ep, ep_cursor - 1)
+            existing_ranges = [r for r in self.queued_episode_ranges.get(key, []) if r.disc_spec != disc_spec]
+            existing_ranges.append(
+                QueuedEpisodeRange(
+                    disc_spec=disc_spec,
+                    start_ep=start_ep,
+                    end_ep=end_ep,
+                    is_multi_ep=has_multi,
+                )
+            )
+            self.queued_episode_ranges[key] = existing_ranges
+            self.queued_max_episodes[key] = max(self.queued_max_episodes.get(key, 0), end_ep)
+
+        self._drive_series_map[disc_spec] = series or "Untitled"
 
         device_path = ""
         for drv in self.discovered_drives:

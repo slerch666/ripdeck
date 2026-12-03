@@ -33,20 +33,20 @@ flowchart LR
 1. **Install prerequisites:** [MakeMKV](https://www.makemkv.com/) (`makemkvcon64.exe`), [MKVToolNix](https://mkvtoolnix.download/) (`mkvmerge.exe` + `mkvextract.exe`), Python 3.10+, and optionally [FFmpeg](https://ffmpeg.org/) (`ffmpeg.exe`).
 2. **Launch:** Double-click `Run.bat` — it creates `.venv`, installs `PySide6`, and launches the **First-Run Setup Wizard**.
 3. **Pick your starter style** (Subbed, Dubbed, or Dual Audio) and confirm your local `Videos\Anime` and `Videos\Movies` folders.
-4. **Rip & Mux:** On **Tab 1 (`1. Rip Discs`)**, click **Detect Drives** → **Scan Disc** → **Queue Rip**.
+4. **Rip & Mux:** On **Tab 1 (`1. Rip Optical Disc`)**, click **Detect Drives** → **Scan Disc** → verify title & **Start Ep #** → **Queue Rip**.
 
 ---
 
 ## Built-In Profiles at a Glance
 
-| Profile | Disc Layout | Default Audio | Subtitle Handling | Review Pause |
-| :--- | :--- | :--- | :--- | :--- |
-| **General TV — Dual Audio (Starter)** | 18–35 min episodes | ENG (Default) + JPN (Lossless) | Full Dialogue (Default) + Signs (Forced) | Multi-Ep & Drift |
-| **Play-All / Multi-Episode Discs** *(e.g. Discotek, Aniplex)* | Single >60 min play-all | JPN only (Lossless) | Full Dialogue (Default) + Signs (Forced) | Multi-Ep & Drift |
-| **Individual Episodes — Standard** *(e.g. Crunchyroll, Funimation)* | 18–35 min episodes | JPN only (Lossless) | Full Dialogue (Default) + Signs (Forced) | Drift |
-| **Individual Episodes — Drop CC** *(e.g. Sentai)* | 18–35 min episodes | JPN only (Lossless) | Sentai 3-Stream: Signs, Full, **Drop CC** | Drift |
-| **Feature Film / Movie** | Longest feature title | ENG (Default) + JPN (Lossless) | ENG Forced + Full & **all JPN (non-forced)** | Drift |
-| **Manual (Full Review)** | 18–35 min episodes | JPN only (Lossless) | Full Dialogue + Signs | **Always Pause** |
+| Profile | Best For *(examples)* | Disc Layout | Default Audio | Subtitle Handling | Review Pause |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **General TV — Dual Audio** | Mixed / Starter Default | 18–35 min episodes | ENG (Default) + JPN (Lossless) | Full Dialogue (Default) + Signs (Forced) | Multi-Ep & Drift |
+| **Play-All / Multi-Episode** | Discotek, Aniplex | Single >60 min play-all | JPN only (Lossless) | Full Dialogue (Default) + Signs (Forced) | Multi-Ep & Drift |
+| **Individual Episodes — Standard** | Crunchyroll, Funimation | 18–35 min episodes | JPN only (Lossless) | Full Dialogue (Default) + Signs (Forced) | Drift |
+| **Individual Episodes — Drop CC** | Sentai | 18–35 min episodes | JPN only (Lossless) | Sentai 3-Stream: Signs, Full, **Drop CC** | Drift |
+| **Feature Film / Movie** | Movies | Longest feature title | ENG (Default) + JPN (Lossless) | ENG Forced + Full & **all JPN (non-forced)** | Drift |
+| **Manual (Full Review)** | Unusual / Commentary Discs | 18–35 min episodes | JPN only (Lossless) | Full Dialogue + Signs | **Always Pause** |
 
 > Built-in profiles are read-only templates. Click **Profiles...** to clone & customize any profile into `profiles.json` or share via JSON Import/Export.
 

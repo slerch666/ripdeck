@@ -970,6 +970,15 @@ class QueueManager(QObject):
     def skip_current_review(self) -> None:
         self._process_worker.skip_current()
 
+    def cancel_drive(self, disc_spec: str) -> bool:
+        """Cancel the active rip worker for a single optical drive without touching other drives."""
+        worker = self._rip_workers.get(disc_spec)
+        if not worker:
+            return False
+        self.log_line.emit(f"[ui] Cancelling active rip on {disc_spec}...")
+        worker.cancel()
+        return True
+
     def cancel_all(self) -> None:
         for worker in list(self._rip_workers.values()):
             worker.cancel()

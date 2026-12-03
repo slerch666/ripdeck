@@ -8,13 +8,13 @@ Profiles control three things automatically: **which disc titles are pre-checked
 
 All 6 built-in profiles are read-only templates so you always have reliable baselines:
 
-1. **General TV — Dual Audio (Starter)** *(Default)*
+1. **General TV — Dual Audio** *(Default Starter)*
    - Keeps **English (Default) + Japanese** lossless audio and English subtitles on 18–35 min episodes. Safe starting point for mixed collections.
-2. **Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)**
+2. **Play-All / Multi-Episode** *(e.g. Discotek, Aniplex)*
    - Targets single `>60 min` play-all titles, enables **Pause to Review Chapters**, keeps **Japanese lossless/PCM** audio, and orders **Full Dialogue** (`Default`) before **Signs & Songs** (`Forced`).
-3. **Individual Episodes — Standard (e.g. Crunchyroll, Funimation)**
+3. **Individual Episodes — Standard** *(e.g. Crunchyroll, Funimation)*
    - Targets 18–35 min episode titles, keeps **Japanese lossless** audio, and selects the largest English subtitle track as **Full Dialogue** (+ optional Signs & Songs).
-4. **Individual Episodes — Drop CC (e.g. Sentai)**
+4. **Individual Episodes — Drop CC** *(e.g. Sentai)*
    - Targets 18–35 min episode titles, keeps **Japanese lossless** audio, and handles Sentai's 3-stream English subtitle layout:
      - Stream 1: **Signs & Songs** (`Forced`, verified `< 65%` of Streams 2 & 3)
      - Stream 2: **Full Dialogue** (`Default`, ordered first)

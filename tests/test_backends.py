@@ -25,6 +25,7 @@ from config_manager import (
 )
 from makemkv_backend import (
     DiscTitle,
+    OpticalDrive,
     build_rip_cmd,
     build_scan_disc_cmd,
     build_scan_drives_cmd,
@@ -35,10 +36,21 @@ from makemkv_backend import (
     select_recommended_titles,
 )
 from metadata_backend import (
+    QueuedEpisodeRange,
+    detect_episode_overlap,
     detect_next_episode_number,
     extract_imdb_id,
     fetch_season_episodes,
     parse_disc_label,
+)
+from theme_manager import (
+    ACCENT_PRESETS,
+    THEME_MODES,
+    build_stylesheet,
+    contrast_text_color,
+    normalize_hex_color,
+    resolve_accent_hex,
+    resolve_theme_mode,
 )
 from mkvmerge_backend import (
     ChapterInfo,
@@ -95,8 +107,12 @@ class TestConfigManager(unittest.TestCase):
                 output_dir=r"E:\Anime",
                 keep_signs_and_songs=False,
                 convert_pcm_to_flac=True,
-                active_profile="Individual Episodes — Drop CC (e.g. Sentai)",
+                active_profile="Individual Episodes — Drop CC",
                 force_manual_review=True,
+                theme_mode="High Contrast Dark",
+                theme_accent="Sakura",
+                theme_custom_accent="#d946ef",
+                rip_options_expanded=True,
                 last_series_title="Cowboy Bebop",
                 last_season=2,
                 last_start_episode=5,
@@ -112,8 +128,12 @@ class TestConfigManager(unittest.TestCase):
             self.assertEqual(loaded.output_dir, cfg.output_dir)
             self.assertFalse(loaded.keep_signs_and_songs)
             self.assertTrue(loaded.convert_pcm_to_flac)
-            self.assertEqual(loaded.active_profile, "Individual Episodes — Drop CC (e.g. Sentai)")
+            self.assertEqual(loaded.active_profile, "Individual Episodes — Drop CC")
             self.assertTrue(loaded.force_manual_review)
+            self.assertEqual(loaded.theme_mode, "High Contrast Dark")
+            self.assertEqual(loaded.theme_accent, "Sakura")
+            self.assertEqual(loaded.theme_custom_accent, "#d946ef")
+            self.assertTrue(loaded.rip_options_expanded)
             self.assertEqual(loaded.last_series_title, "Cowboy Bebop")
             self.assertEqual(loaded.last_season, 2)
             self.assertEqual(loaded.last_start_episode, 5)
@@ -724,10 +744,10 @@ class TestMkvmergeBackend(unittest.TestCase):
             fresh_cfg = ConfigManager(tmp_path / "missing_config.json", profile_manager=prof_mgr).load()
             self.assertEqual(fresh_cfg.anime_tv_root, neutral_default_tv_root())
             self.assertEqual(fresh_cfg.movie_root, neutral_default_movie_root())
-            self.assertEqual(fresh_cfg.active_profile, "General TV — Dual Audio (Starter)")
+            self.assertEqual(fresh_cfg.active_profile, "General TV — Dual Audio")
             self.assertFalse(fresh_cfg.first_run_completed)
 
-            # Existing config.json preserves Z:\ / Y:\ and migrates legacy profile names automatically
+            # Existing config.json preserves Z:\ / Y:\ and migrates v2.1 & v2.2 legacy profile names
             legacy_cfg_path = tmp_path / "config.json"
             legacy_cfg_path.write_text(
                 json.dumps(
@@ -735,6 +755,7 @@ class TestMkvmergeBackend(unittest.TestCase):
                         "anime_tv_root": "Z:\\",
                         "movie_root": "Y:\\",
                         "active_profile": "Sentai",
+                        "default_profile": "Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)",
                     }
                 ),
                 encoding="utf-8",
@@ -742,8 +763,17 @@ class TestMkvmergeBackend(unittest.TestCase):
             migrated = ConfigManager(legacy_cfg_path, profile_manager=prof_mgr).load()
             self.assertEqual(migrated.anime_tv_root, "Z:\\")
             self.assertEqual(migrated.movie_root, "Y:\\")
-            self.assertEqual(migrated.active_profile, "Individual Episodes — Drop CC (e.g. Sentai)")
+            self.assertEqual(migrated.active_profile, "Individual Episodes — Drop CC")
+            self.assertEqual(migrated.default_profile, "Play-All / Multi-Episode")
             self.assertTrue(migrated.first_run_completed)
+
+            legacy_v22_path = tmp_path / "config_v22.json"
+            legacy_v22_path.write_text(
+                json.dumps({"active_profile": "General TV — Dual Audio (Starter)"}),
+                encoding="utf-8",
+            )
+            migrated_v22 = ConfigManager(legacy_v22_path, profile_manager=prof_mgr).load()
+            self.assertEqual(migrated_v22.active_profile, "General TV — Dual Audio")
 
             # Custom profile save / reload / export / import / delete
             custom = PublisherProfile(
@@ -844,6 +874,81 @@ class TestMkvmergeBackend(unittest.TestCase):
         kept_ids = [t.track_id for t in applied if t.keep]
         self.assertEqual(kept_ids, [10, 13, 16])
         self.assertEqual(next(t for t in applied if t.track_id == 16).track_name, "Dialogue")
+
+    def test_v23_theme_engine_overlap_guard_and_drive_labels(self) -> None:
+        # 5 theme modes + 7 accent presets including Sakura
+        self.assertEqual(
+            THEME_MODES,
+            ("System (Follow OS)", "Dark", "Light", "High Contrast Dark", "High Contrast Light"),
+        )
+        for key in ("Ocean Blue", "Indigo", "Sakura", "Emerald", "Amber", "Teal", "Crimson"):
+            self.assertIn(key, ACCENT_PRESETS)
+
+        self.assertEqual(resolve_theme_mode("System (Follow OS)", os_is_light=True), "light")
+        self.assertEqual(resolve_theme_mode("System (Follow OS)", os_is_light=False), "dark")
+        self.assertEqual(resolve_theme_mode("High Contrast Dark", os_is_light=True), "hc_dark")
+        self.assertEqual(resolve_theme_mode("High Contrast Light", os_is_light=False), "hc_light")
+
+        self.assertEqual(normalize_hex_color("f472b6"), "#f472b6")
+        self.assertEqual(normalize_hex_color("bad-hex", "#123456"), "#123456")
+        self.assertEqual(resolve_accent_hex("Custom", "F59E0B"), "#f59e0b")
+        self.assertEqual(contrast_text_color("#f472b6"), "#090d16")
+        self.assertEqual(contrast_text_color("#1d4ed8"), "#ffffff")
+
+        for mode in ("dark", "light", "hc_dark", "hc_light"):
+            qss = build_stylesheet(mode, "#f472b6")
+            self.assertNotIn("QWidget {", qss)
+            self.assertIn("QLabel, QCheckBox, QRadioButton, QWidget#pairWrap", qss)
+            self.assertIn("QSpinBox::up-arrow", qss)
+
+        # Disc-first OpticalDrive display label
+        drv = OpticalDrive(
+            index=0,
+            visible=2,
+            flags=12,
+            drive_name="BD-RE HL-DT-ST BD-RE  WH14NS40 1.02 M40211G3616",
+            disc_name="DUSK_BEYOND_THE_END",
+            device_path="A:",
+        )
+        self.assertEqual(drv.display_label, "disc:0 (A:) — [DUSK_BEYOND_THE_END]  •  WH14NS40")
+
+        # Episode Overlap Guard against in-flight drives, Play-All discs, and disk files
+        rep_inflight = detect_episode_overlap(
+            start_ep=1,
+            episode_count=6,
+            existing_disk_eps=[],
+            inflight_ranges=[QueuedEpisodeRange(disc_spec="disc:1", start_ep=1, end_ep=6)],
+        )
+        self.assertTrue(rep_inflight.has_overlap)
+        self.assertEqual(rep_inflight.suggested_next_ep, 7)
+        self.assertIn("disc:1", rep_inflight.reason)
+
+        rep_mega = detect_episode_overlap(
+            start_ep=3,
+            episode_count=6,
+            existing_disk_eps=[],
+            inflight_ranges=[QueuedEpisodeRange(disc_spec="disc:0", start_ep=1, end_ep=1, is_multi_ep=True)],
+        )
+        self.assertTrue(rep_mega.has_overlap)
+        self.assertTrue(rep_mega.has_inflight_multi_ep)
+
+        rep_disk = detect_episode_overlap(
+            start_ep=5,
+            episode_count=4,
+            existing_disk_eps=[1, 2, 3, 4, 5, 6],
+            inflight_ranges=[],
+        )
+        self.assertTrue(rep_disk.has_overlap)
+        self.assertEqual(rep_disk.existing_disk_conflicts, [5, 6])
+        self.assertEqual(rep_disk.suggested_next_ep, 7)
+
+        rep_clean = detect_episode_overlap(
+            start_ep=7,
+            episode_count=6,
+            existing_disk_eps=[1, 2, 3],
+            inflight_ranges=[QueuedEpisodeRange(disc_spec="disc:1", start_ep=4, end_ep=6)],
+        )
+        self.assertFalse(rep_clean.has_overlap)
 
 
 if __name__ == "__main__":
