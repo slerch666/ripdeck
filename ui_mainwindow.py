@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import shutil
 import time
 from typing import Optional
 import urllib.parse
@@ -76,6 +77,7 @@ from config_manager import (
     detect_makemkv_path,
     detect_mkvmerge_path,
     detect_system_language,
+    find_orphaned_staged_rips,
     get_profile,
     init_file_logger,
     language_display_name,
@@ -87,8 +89,10 @@ from config_manager import (
 from handbrake_backend import (
     BUILTIN_COMPRESSION_PRESETS,
     COMPRESSION_AUDIO_MODES,
+    COMPRESSION_ENCODERS,
     CUSTOM_JSON_PRESET_KEY,
     CUSTOM_JSON_PRESET_LABEL,
+    detect_handbrake_gui_presets_json,
     get_compression_preset,
     parse_handbrake_preset_json,
 )
@@ -1982,12 +1986,17 @@ class NetworkShareDialog(QDialog):
 
 
 class _LibraryEditDialog(QDialog):
-    """Add or edit a named output Library destination (TV or Movie)."""
+    """Add or edit a named output Library destination (TV or Movie) with optional default profile."""
 
-    def __init__(self, initial: Optional[LibraryDestination] = None, parent=None) -> None:
+    def __init__(
+        self,
+        initial: Optional[LibraryDestination] = None,
+        profile_names: Optional[list[str]] = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit Library Destination" if initial else "Add Library Destination")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(540)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -2005,13 +2014,28 @@ class _LibraryEditDialog(QDialog):
         form.addRow("Naming Format:", self.kind_combo)
 
         self.root_edit = QLineEdit(initial.root_dir if initial else "")
-        self.root_edit.setPlaceholderText("e.g. Z:\\  or  T:\\  or  Y:\\")
+        self.root_edit.setPlaceholderText("e.g. Z:\\  or  V:\\  or  Y:\\")
         root_row = QHBoxLayout()
         root_row.addWidget(self.root_edit, 1)
         browse_btn = QPushButton("Browse...")
         browse_btn.clicked.connect(self._browse_root)
         root_row.addWidget(browse_btn)
         form.addRow("Root Folder:", root_row)
+
+        self.default_profile_combo = QComboBox()
+        self.default_profile_combo.addItem("(Keep Current Profile)", "")
+        for pname in profile_names or []:
+            self.default_profile_combo.addItem(pname, pname)
+        if initial and initial.default_profile:
+            idx = self.default_profile_combo.findData(initial.default_profile)
+            if idx < 0:
+                self.default_profile_combo.addItem(initial.default_profile, initial.default_profile)
+                idx = self.default_profile_combo.count() - 1
+            self.default_profile_combo.setCurrentIndex(idx)
+        self.default_profile_combo.setToolTip(
+            "Optional: automatically switch the active Profile when you pick this Library."
+        )
+        form.addRow("Default Profile:", self.default_profile_combo)
 
         layout.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -2038,6 +2062,7 @@ class _LibraryEditDialog(QDialog):
             name=self.name_edit.text().strip(),
             kind=str(self.kind_combo.currentData() or "TV"),
             root_dir=self.root_edit.text().strip(),
+            default_profile=str(self.default_profile_combo.currentData() or ""),
         )
 
 
@@ -2118,8 +2143,8 @@ class SettingsDialog(QDialog):
         lib_layout.setContentsMargins(0, 0, 0, 0)
         lib_layout.setSpacing(4)
 
-        self.libs_table = QTableWidget(0, 3)
-        self.libs_table.setHorizontalHeaderLabels(["Library Name", "Type", "Root Folder"])
+        self.libs_table = QTableWidget(0, 4)
+        self.libs_table.setHorizontalHeaderLabels(["Library Name", "Type", "Root Folder", "Default Profile"])
         self.libs_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.libs_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.libs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -2131,6 +2156,7 @@ class SettingsDialog(QDialog):
         lh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         lh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         lh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        lh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         lib_layout.addWidget(self.libs_table)
 
         lib_btns = QHBoxLayout()
@@ -2240,11 +2266,12 @@ class SettingsDialog(QDialog):
             self.libs_table.setItem(r_idx, 0, QTableWidgetItem(lib.name))
             self.libs_table.setItem(r_idx, 1, QTableWidgetItem(lib.kind))
             self.libs_table.setItem(r_idx, 2, QTableWidgetItem(lib.root_dir))
+            self.libs_table.setItem(r_idx, 3, QTableWidgetItem(lib.default_profile or "—"))
         if self._libraries:
             self.libs_table.selectRow(max(0, min(select_row, len(self._libraries) - 1)))
 
     def _add_library(self) -> None:
-        dlg = _LibraryEditDialog(None, self)
+        dlg = _LibraryEditDialog(None, self.profile_manager.profile_names(), self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         dest = dlg.destination()
@@ -2259,7 +2286,7 @@ class SettingsDialog(QDialog):
         if row < 0 or row >= len(self._libraries):
             return
         cur = self._libraries[row]
-        dlg = _LibraryEditDialog(cur, self)
+        dlg = _LibraryEditDialog(cur, self.profile_manager.profile_names(), self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         updated = dlg.destination()
@@ -2276,7 +2303,12 @@ class SettingsDialog(QDialog):
         cur = self._libraries[row]
         path = QFileDialog.getExistingDirectory(self, f"Select Root Folder for {cur.name}", cur.root_dir)
         if path:
-            self._libraries[row] = LibraryDestination(name=cur.name, kind=cur.kind, root_dir=path)
+            self._libraries[row] = LibraryDestination(
+                name=cur.name,
+                kind=cur.kind,
+                root_dir=path,
+                default_profile=cur.default_profile,
+            )
             self._refresh_libraries_table(row)
 
     def _remove_library(self) -> None:
@@ -2389,7 +2421,12 @@ class SettingsDialog(QDialog):
         cfg.makemkv_directio = self.directio_cb.isChecked()
         cfg.staging_dir = self.staging_edit.text().strip() or cfg.staging_dir
         cfg.libraries = [
-            {"name": lib.name, "kind": lib.kind, "root_dir": lib.root_dir}
+            {
+                "name": lib.name,
+                "kind": lib.kind,
+                "root_dir": lib.root_dir,
+                "default_profile": lib.default_profile,
+            }
             for lib in self._libraries
         ]
         cfg.sync_legacy_roots_from_libraries()
@@ -2465,6 +2502,10 @@ class JobsDialog(QDialog):
         self.load_btn = QPushButton("Load Selected Staging MKV into Mode B")
         self.load_btn.clicked.connect(self._on_load_selected)
         btn_row.addWidget(self.load_btn)
+        self.del_staging_btn = QPushButton("Delete Selected Staging MKV")
+        self.del_staging_btn.setObjectName("dangerBtn")
+        self.del_staging_btn.clicked.connect(self._on_delete_staging_selected)
+        btn_row.addWidget(self.del_staging_btn)
         btn_row.addStretch(1)
 
         close_btn = QPushButton("Close")
@@ -2566,6 +2607,146 @@ class JobsDialog(QDialog):
             return
         self.load_in_mode_b_requested.emit(path)
         self.accept()
+
+    def _on_delete_staging_selected(self) -> None:
+        row = self.done_table.currentRow()
+        if row < 0 or row >= len(self.outcomes):
+            return
+        path_str = self.outcomes[row].staging_mkv_path
+        if not path_str or not Path(path_str).is_file():
+            QMessageBox.information(self, "No Staging MKV", "The selected row has no preserved staging .mkv file.")
+            return
+        p = Path(path_str)
+        ans = QMessageBox.question(
+            self,
+            "Delete Staged Rip",
+            f"Permanently delete staged rip?\n\n{p.name}\n({p.parent})",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            run_dir = p.parent.parent if p.parent.name.lower() == "rip" else None
+            if run_dir and run_dir.name.startswith("run_"):
+                shutil.rmtree(run_dir, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+            self.outcomes[row].staging_mkv_path = ""
+            self.refresh()
+        except OSError as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+
+
+class StagedRipsDialog(QDialog):
+    """Prompt shown when orphaned staging MKV files remain from a prior failed/cancelled session."""
+
+    load_in_mode_b_requested = Signal(str)
+
+    def __init__(self, staged_files: list[Path], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Unfinished Staged Rips Found")
+        self.setMinimumSize(780, 360)
+        self._files: list[Path] = list(staged_files)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        intro = QLabel(
+            "Found leftover ripped MKV file(s) in your staging folder from a previous failed, skipped, or cancelled run.\n"
+            "You can load one into Tab 3 (Process Existing MKV) to finish splitting/muxing without re-ripping, or delete them to free disk space."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Staged MKV", "Size", "Run Folder"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        h.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+
+        btns = QHBoxLayout()
+        self.load_btn = QPushButton("Load into Tab 3 (Process Existing)")
+        self.load_btn.setObjectName("primaryBtn")
+        self.load_btn.clicked.connect(self._load_selected)
+        btns.addWidget(self.load_btn)
+
+        self.del_btn = QPushButton("Delete Selected")
+        self.del_btn.setObjectName("dangerBtn")
+        self.del_btn.clicked.connect(self._delete_selected)
+        btns.addWidget(self.del_btn)
+
+        self.del_all_btn = QPushButton("Delete All")
+        self.del_all_btn.clicked.connect(self._delete_all)
+        btns.addWidget(self.del_all_btn)
+
+        btns.addStretch(1)
+        keep_btn = QPushButton("Keep for Later")
+        keep_btn.clicked.connect(self.accept)
+        btns.addWidget(keep_btn)
+        layout.addLayout(btns)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        self.table.setRowCount(len(self._files))
+        for row, p in enumerate(self._files):
+            try:
+                sz = p.stat().st_size
+                sz_str = f"{sz / (1024**3):.2f} GB" if sz >= 1024**3 else f"{sz / (1024**2):.1f} MB"
+            except OSError:
+                sz_str = "—"
+            self.table.setItem(row, 0, QTableWidgetItem(p.name))
+            self.table.setItem(row, 1, QTableWidgetItem(sz_str))
+            self.table.setItem(row, 2, QTableWidgetItem(str(p.parent.parent)))
+        if self._files:
+            self.table.selectRow(0)
+        has_any = bool(self._files)
+        self.load_btn.setEnabled(has_any)
+        self.del_btn.setEnabled(has_any)
+        self.del_all_btn.setEnabled(has_any)
+
+    def _remove_file(self, p: Path) -> None:
+        run_dir = p.parent.parent if p.parent.name.lower() == "rip" else None
+        if run_dir and run_dir.name.startswith("run_"):
+            shutil.rmtree(run_dir, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+
+    def _load_selected(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._files) and self._files[row].is_file():
+            self.load_in_mode_b_requested.emit(str(self._files[row]))
+            self.accept()
+
+    def _delete_selected(self) -> None:
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self._files):
+            return
+        p = self._files[row]
+        ans = QMessageBox.question(self, "Delete Staged Rip", f"Permanently delete {p.name}?")
+        if ans == QMessageBox.StandardButton.Yes:
+            self._remove_file(p)
+            del self._files[row]
+            self._refresh()
+
+    def _delete_all(self) -> None:
+        if not self._files:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete All Staged Rips",
+            f"Permanently delete all {len(self._files)} staged MKV file(s)?",
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            for p in list(self._files):
+                self._remove_file(p)
+            self._files.clear()
+            self._refresh()
 
 
 TriageReportDialog = JobsDialog
@@ -3067,6 +3248,8 @@ class MainWindow(QMainWindow):
 
         if auto_detect_drives and _safe_is_file(self.config.makemkv_path):
             QTimer.singleShot(400, self._start_drive_scan)
+        if auto_detect_drives:
+            QTimer.singleShot(1100, self._check_orphaned_staged_rips)
 
     def closeEvent(self, event) -> None:
         if self._drive_worker and self._drive_worker.isRunning():
@@ -3155,6 +3338,16 @@ class MainWindow(QMainWindow):
         self.auto_eject_cb.setToolTip("Automatically eject the optical drive tray as soon as all selected titles finish ripping.")
         self.auto_eject_cb.toggled.connect(self._save_ui_prefs)
         ro_layout.addWidget(self.auto_eject_cb)
+
+        self.top_compress_extras_cb = QCheckBox("Compress Extras")
+        self.top_compress_extras_cb.setToolTip("Auto-compress newly ripped Extras in the background using Tab 4 (Compress Video) settings.")
+        self.top_compress_extras_cb.toggled.connect(lambda checked: self._on_auto_compress_toggled("extras", checked, from_top=True))
+        ro_layout.addWidget(self.top_compress_extras_cb)
+
+        self.top_compress_all_cb = QCheckBox("Compress All")
+        self.top_compress_all_cb.setToolTip("Auto-compress ALL newly ripped episodes, movies, and extras in the background using Tab 4 settings.")
+        self.top_compress_all_cb.toggled.connect(lambda checked: self._on_auto_compress_toggled("all", checked, from_top=True))
+        ro_layout.addWidget(self.top_compress_all_cb)
 
         ro_layout.addStretch(1)
 
@@ -3653,12 +3846,12 @@ class MainWindow(QMainWindow):
         ag_layout.setSpacing(4)
         self.auto_compress_extras_cb = QCheckBox("Auto-compress Extras after ripping (save space on bonus features)")
         self.auto_compress_extras_cb.setToolTip("Automatically shrinks newly ripped Extra files using the preset below and safely replaces each file only after verified encode.")
-        self.auto_compress_extras_cb.toggled.connect(self._save_ui_prefs)
+        self.auto_compress_extras_cb.toggled.connect(lambda checked: self._on_auto_compress_toggled("extras", checked, from_top=False))
         ag_layout.addWidget(self.auto_compress_extras_cb)
 
         self.auto_compress_all_cb = QCheckBox("Auto-compress all ripped episodes && movies after muxing")
         self.auto_compress_all_cb.setToolTip("Automatically shrinks every newly ripped episode, movie, and extra in the background without slowing down optical disc ripping.")
-        self.auto_compress_all_cb.toggled.connect(self._save_ui_prefs)
+        self.auto_compress_all_cb.toggled.connect(lambda checked: self._on_auto_compress_toggled("all", checked, from_top=False))
         ag_layout.addWidget(self.auto_compress_all_cb)
 
         ag_note = QLabel(
@@ -3686,15 +3879,40 @@ class MainWindow(QMainWindow):
         self.compress_preset_desc.setWordWrap(True)
         cf.addRow("", self.compress_preset_desc)
 
+        self.compress_enc_row = QWidget()
+        self.compress_enc_row.setObjectName("pairWrap")
+        enc_h = QHBoxLayout(self.compress_enc_row)
+        enc_h.setContentsMargins(0, 0, 0, 0)
+        enc_h.setSpacing(12)
+        self.compress_encoder_combo = QComboBox()
+        for key, label in COMPRESSION_ENCODERS:
+            self.compress_encoder_combo.addItem(label, key)
+        self.compress_encoder_combo.setToolTip("Choose CPU software encoding for smallest files, or AMD / NVIDIA / Intel GPU hardware encoding for much faster speed.")
+        self.compress_encoder_combo.currentIndexChanged.connect(self._save_ui_prefs)
+        enc_h.addWidget(self.compress_encoder_combo, 1)
+
+        self.compress_rf_spin = QSpinBox()
+        self.compress_rf_spin.setRange(14, 30)
+        self.compress_rf_spin.setValue(20)
+        self.compress_rf_spin.setToolTip("Constant Quality (RF): lower = higher quality & larger file (e.g. 18 archival, 20 balanced, 24 compact extras).")
+        self.compress_rf_spin.valueChanged.connect(self._save_ui_prefs)
+        _, rf_pair = _pair("Quality (RF):", self.compress_rf_spin)
+        enc_h.addWidget(rf_pair)
+        cf.addRow("Video Encoder:", self.compress_enc_row)
+
         self.compress_custom_row = QWidget()
         self.compress_custom_row.setObjectName("pairWrap")
         cc_layout = QHBoxLayout(self.compress_custom_row)
         cc_layout.setContentsMargins(0, 0, 0, 0)
         cc_layout.setSpacing(6)
         self.compress_json_edit = QLineEdit()
-        self.compress_json_edit.setPlaceholderText("Path to exported HandBrake .json preset file...")
+        self.compress_json_edit.setPlaceholderText("Path to HandBrake presets.json (auto-detects HandBrake GUI presets)")
         self.compress_json_edit.textChanged.connect(self._on_compress_json_path_changed)
         cc_layout.addWidget(self.compress_json_edit, 1)
+        cc_gui_btn = QPushButton("Load HandBrake GUI")
+        cc_gui_btn.setToolTip("Auto-load your saved custom presets from HandBrake GUI (%APPDATA%\\HandBrake\\presets.json)")
+        cc_gui_btn.clicked.connect(self._load_handbrake_gui_presets)
+        cc_layout.addWidget(cc_gui_btn)
         cc_browse_btn = QPushButton("Browse .json...")
         cc_browse_btn.clicked.connect(self._browse_compress_json)
         cc_layout.addWidget(cc_browse_btn)
@@ -3953,6 +4171,8 @@ class MainWindow(QMainWindow):
             self.keep_signs_cb,
             self.pcm_to_flac_cb,
             self.auto_eject_cb,
+            self.top_compress_extras_cb,
+            self.top_compress_all_cb,
             self.series_edit,
             self.season_spin,
             self.start_ep_spin,
@@ -3964,6 +4184,8 @@ class MainWindow(QMainWindow):
             self.auto_compress_extras_cb,
             self.auto_compress_all_cb,
             self.compress_preset_combo,
+            self.compress_encoder_combo,
+            self.compress_rf_spin,
             self.compress_json_edit,
             self.compress_json_preset_combo,
             self.compress_audio_combo,
@@ -4004,12 +4226,22 @@ class MainWindow(QMainWindow):
 
             self.auto_compress_extras_cb.setChecked(self.config.auto_compress_extras)
             self.auto_compress_all_cb.setChecked(self.config.auto_compress_all_rips)
+            self.top_compress_extras_cb.setChecked(self.config.auto_compress_extras)
+            self.top_compress_all_cb.setChecked(self.config.auto_compress_all_rips)
             p_idx = self.compress_preset_combo.findData(self.config.compress_preset)
             self.compress_preset_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+            e_idx = self.compress_encoder_combo.findData(self.config.compress_encoder)
+            self.compress_encoder_combo.setCurrentIndex(e_idx if e_idx >= 0 else 0)
+            self.compress_rf_spin.setValue(max(14, min(30, int(self.config.compress_quality_rf or 20))))
             a_idx = self.compress_audio_combo.findData(self.config.compress_audio_mode)
             self.compress_audio_combo.setCurrentIndex(a_idx if a_idx >= 0 else 0)
             self.compress_keep_subs_cb.setChecked(self.config.compress_keep_all_subs)
-            self.compress_json_edit.setText(self.config.compress_custom_json_path)
+            json_path = self.config.compress_custom_json_path
+            if not json_path:
+                gui_json = detect_handbrake_gui_presets_json()
+                if gui_json is not None:
+                    json_path = str(gui_json)
+            self.compress_json_edit.setText(json_path)
             self._reload_compress_json_presets(self.config.compress_custom_preset_name)
             self.compress_output_edit.setText(self.config.compress_output_dir)
             self.compress_replace_cb.setChecked(self.config.compress_replace_original)
@@ -4035,6 +4267,8 @@ class MainWindow(QMainWindow):
         self.config.auto_compress_extras = self.auto_compress_extras_cb.isChecked()
         self.config.auto_compress_all_rips = self.auto_compress_all_cb.isChecked()
         self.config.compress_preset = str(self.compress_preset_combo.currentData() or "balanced_1080p_hevc")
+        self.config.compress_encoder = str(self.compress_encoder_combo.currentData() or "")
+        self.config.compress_quality_rf = self.compress_rf_spin.value()
         self.config.compress_audio_mode = str(self.compress_audio_combo.currentData() or "copy_all")
         self.config.compress_keep_all_subs = self.compress_keep_subs_cb.isChecked()
         self.config.compress_custom_json_path = self.compress_json_edit.text().strip()
@@ -4498,6 +4732,8 @@ class MainWindow(QMainWindow):
                 if _safe_is_file(self.config.handbrake_path):
                     preset_key = str(self.compress_preset_combo.currentData() or self.config.compress_preset)
                     audio_mode = str(self.compress_audio_combo.currentData() or self.config.compress_audio_mode)
+                    enc_ov = str(self.compress_encoder_combo.currentData() or self.config.compress_encoder)
+                    rf_val = self.compress_rf_spin.value()
                     origin = "Auto (Extra)" if outcome.is_extra else "Auto (Rip)"
                     for out_file in outcome.output_files:
                         job = EncodeJob(
@@ -4509,6 +4745,8 @@ class MainWindow(QMainWindow):
                             keep_all_subtitles=self.compress_keep_subs_cb.isChecked(),
                             custom_json_path=self.compress_json_edit.text().strip(),
                             custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
+                            encoder_override=enc_ov,
+                            quality_rf=rf_val,
                             output_dir="",
                             replace_original=True,
                             origin_label=origin,
@@ -4696,7 +4934,12 @@ class MainWindow(QMainWindow):
         if not self._syncing_profile_lib:
             self._syncing_profile_lib = True
             try:
-                if self._is_movie_library(mode):
+                lib = self._get_library(mode)
+                if lib.default_profile and lib.default_profile in [
+                    self.profile_combo.itemText(i) for i in range(self.profile_combo.count())
+                ]:
+                    self.profile_combo.setCurrentText(lib.default_profile)
+                elif lib.kind == "Movie":
                     self.profile_combo.setCurrentText("Feature Film / Movie")
                 elif self.profile_combo.currentText() == "Feature Film / Movie":
                     default_prof = self.profile_manager.get(self.config.default_profile).name
@@ -5862,6 +6105,38 @@ class MainWindow(QMainWindow):
         has_multi = any(self._get_title_role(t) == "Multi-Episode" for t in checked_titles)
         if not self._confirm_missing_metadata_before_queue(lib_mode, series, checked_titles):
             return
+
+        # Pre-rip audio language sanity check (zero false positives: checks actual scanned disc streams)
+        non_extra_with_audio = [
+            t for t in checked_titles
+            if self._get_title_role(t) != "Extra" and any(s.stream_type == "Audio" for s in t.streams)
+        ]
+        prim_lang = (profile.audio_primary_lang or "").strip().lower()
+        if non_extra_with_audio and prim_lang and profile.audio_mode != "all_non_commentary":
+            disc_langs = sorted({
+                (s.lang_code or "").strip().lower()
+                for t in non_extra_with_audio
+                for s in t.streams
+                if s.stream_type == "Audio" and (s.lang_code or "").strip()
+            })
+            if disc_langs and prim_lang not in disc_langs:
+                langs_txt = ", ".join(c.upper() for c in disc_langs)
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Profile Audio Language Not Found on Disc")
+                box.setText(
+                    f"Active profile <b>{profile.name}</b> expects <b>{prim_lang.upper()}</b> primary audio, "
+                    f"but the selected title(s) on this disc only report: <b>{langs_txt}</b>."
+                )
+                box.setInformativeText(
+                    "Did you forget to switch your Profile for this disc (e.g. from Anime to Movies or Live-Action TV)?"
+                )
+                cancel_btn = box.addButton("Cancel & Switch Profile", QMessageBox.ButtonRole.RejectRole)
+                proceed_btn = box.addButton("Queue Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
+                box.setDefaultButton(cancel_btn)
+                box.exec()
+                if box.clickedButton() != proceed_btn:
+                    return
         est_span = sum(
             1
             if self._get_title_role(t) == "Episode"
@@ -6223,7 +6498,12 @@ class MainWindow(QMainWindow):
         if not self._syncing_profile_lib:
             self._syncing_profile_lib = True
             try:
-                if self._is_movie_library(mode):
+                lib = self._get_library(mode)
+                if lib.default_profile and lib.default_profile in [
+                    self.mode_b_profile_combo.itemText(i) for i in range(self.mode_b_profile_combo.count())
+                ]:
+                    self.mode_b_profile_combo.setCurrentText(lib.default_profile)
+                elif lib.kind == "Movie":
                     self.mode_b_profile_combo.setCurrentText("Feature Film / Movie")
                 elif self.mode_b_profile_combo.currentText() == "Feature Film / Movie":
                     self.mode_b_profile_combo.setCurrentText(self.profile_combo.currentText())
@@ -6392,16 +6672,88 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Tab 4: Compress Video (HandBrakeCLI)
 
+    def _check_orphaned_staged_rips(self) -> None:
+        if self.queue_manager.has_active_work():
+            return
+        orphans = find_orphaned_staged_rips(self.config.staging_dir)
+        if not orphans:
+            return
+        dlg = StagedRipsDialog(orphans, self)
+        dlg.load_in_mode_b_requested.connect(self.load_existing_mkv)
+        dlg.exec()
+
+    def _on_auto_compress_toggled(self, which: str, checked: bool, from_top: bool = False) -> None:
+        pairs = (
+            (self.top_compress_extras_cb, self.auto_compress_extras_cb)
+            if which == "extras"
+            else (self.top_compress_all_cb, self.auto_compress_all_cb)
+        )
+        for cb in pairs:
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+        self._save_ui_prefs()
+
+        if checked and from_top:
+            if not _safe_is_file(self.config.handbrake_path):
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("HandBrakeCLI.exe Not Configured")
+                box.setText("Auto-compression is enabled, but HandBrakeCLI.exe is not configured yet.")
+                box.setInformativeText("Open Settings to point to HandBrakeCLI.exe (or click Auto-Detect Tools).")
+                open_btn = box.addButton("Open Settings...", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton(QMessageBox.StandardButton.Ok)
+                box.exec()
+                if box.clickedButton() == open_btn:
+                    self._open_settings()
+                return
+
+            if self.config.remind_compress_settings:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Information)
+                box.setWindowTitle("Check Compression Settings")
+                preset_name = self.compress_preset_combo.currentText()
+                enc_name = self.compress_encoder_combo.currentText()
+                box.setText(
+                    f"Auto-compression is enabled.\n\nCurrent settings: {preset_name}\nEncoder: {enc_name} (RF {self.compress_rf_spin.value()})"
+                )
+                box.setInformativeText("Make sure your compression preset, GPU encoder, and audio settings in Tab 4 look right before starting a rip.")
+                dont_cb = QCheckBox("Don't show this reminder again")
+                box.setCheckBox(dont_cb)
+                tab_btn = box.addButton("Open Compress Video Tab", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("OK, Keep Current", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if dont_cb.isChecked():
+                    self.config.remind_compress_settings = False
+                    self.config_manager.save(self.config)
+                if box.clickedButton() == tab_btn:
+                    self.mode_tabs.setCurrentIndex(3)
+
     def _sync_compress_preset_ui(self) -> None:
         key = str(self.compress_preset_combo.currentData() or "balanced_1080p_hevc")
         is_custom = key == CUSTOM_JSON_PRESET_KEY
         self.compress_custom_row.setVisible(is_custom)
+        self.compress_enc_row.setVisible(not is_custom)
         if is_custom:
             self.compress_preset_desc.setText(
-                "Uses an exported HandBrake .json preset file (plus any Audio Handling override selected below)."
+                "Uses an exported HandBrake .json preset file (or HandBrake GUI's saved presets.json)."
             )
         else:
             self.compress_preset_desc.setText(get_compression_preset(key).description)
+
+    def _load_handbrake_gui_presets(self) -> None:
+        gui_json = detect_handbrake_gui_presets_json()
+        if gui_json is None:
+            QMessageBox.information(
+                self,
+                "HandBrake GUI Presets Not Found",
+                "Could not find HandBrake GUI's presets.json in %APPDATA%\\HandBrake\\presets.json.\n"
+                "Export your preset from HandBrake GUI (Presets -> Export to File) and click Browse .json...",
+            )
+            return
+        self.compress_json_edit.setText(str(gui_json))
+        self._reload_compress_json_presets()
+        self._save_ui_prefs()
 
     def _on_compress_preset_changed(self) -> None:
         self._sync_compress_preset_ui()
@@ -6508,6 +6860,8 @@ class MainWindow(QMainWindow):
 
         self._save_ui_prefs()
         audio_mode = str(self.compress_audio_combo.currentData() or "copy_all")
+        enc_ov = str(self.compress_encoder_combo.currentData() or "")
+        rf_val = self.compress_rf_spin.value()
         keep_subs = self.compress_keep_subs_cb.isChecked()
         json_path = self.compress_json_edit.text().strip()
         json_preset = self.compress_json_preset_combo.currentText().strip()
@@ -6527,6 +6881,8 @@ class MainWindow(QMainWindow):
                 keep_all_subtitles=keep_subs,
                 custom_json_path=json_path,
                 custom_preset_name=json_preset,
+                encoder_override=enc_ov,
+                quality_rf=rf_val,
                 output_dir=out_dir,
                 replace_original=replace_orig,
                 origin_label="Batch",

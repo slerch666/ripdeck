@@ -713,7 +713,7 @@ class PostProcessQueueWorker(QThread):
             if self._cancel_current_event.is_set():
                 return None
             audio_ord = get_audio_ordinal(all_tracks, tr.track_id)
-            out_flac = flac_dir / f"track_{tr.track_id}.flac"
+            out_flac = flac_dir / f"track_{tr.track_id}.mka"
             self._set_stage(item, f"Converting PCM track {tr.track_id} -> FLAC ({i}/{len(pcm_tracks)})...")
             self.progress_changed.emit(0)
             ff_cmd = build_ffmpeg_pcm_to_flac_cmd(item.ffmpeg_exe, item.source_mkv, out_flac, audio_ord)
@@ -1040,6 +1040,8 @@ class EncodeJob:
     keep_all_subtitles: bool = True
     custom_json_path: str = ""
     custom_preset_name: str = ""
+    encoder_override: str = ""
+    quality_rf: Optional[int] = None
     output_dir: str = ""
     replace_original: bool = False
     origin_label: str = "Batch"  # "Batch" | "Auto (Extra)" | "Auto (Rip)"
@@ -1206,6 +1208,8 @@ class EncodeQueueWorker(QThread):
                 keep_all_subtitles=job.keep_all_subtitles,
                 custom_json_path=job.custom_json_path,
                 custom_preset_name=job.custom_preset_name,
+                encoder_override=job.encoder_override,
+                quality_rf=job.quality_rf,
             )
             self.log_line.emit(f"[{job.short_tag}] {' '.join(cmd)}")
             with self._cond:

@@ -1331,6 +1331,43 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertIsNone(parse_handbrake_progress("Muxing: this may take awhile..."))
         self.assertIn("75.0% smaller", format_size_savings(4 * 1024**3, 1 * 1024**3))
 
+        # v3.1: AMD GPU hardware encoder strips software --encoder-preset and applies RF 18
+        cmd_amd = build_handbrake_cmd(
+            "HandBrakeCLI.exe",
+            "in.mkv",
+            "out.mkv",
+            preset_key="balanced_1080p_hevc",
+            audio_mode="flac_all",
+            encoder_override="vce_h265",
+            quality_rf=18,
+        )
+        self.assertEqual(cmd_amd[cmd_amd.index("-e") + 1], "vce_h265")
+        self.assertEqual(cmd_amd[cmd_amd.index("-q") + 1], "18")
+        self.assertNotIn("--encoder-preset", cmd_amd)
+        self.assertEqual(cmd_amd[cmd_amd.index("-E") + 1], "flac24")
+
+        # v3.1: LibraryDestination.default_profile + find_orphaned_staged_rips
+        from config_manager import find_orphaned_staged_rips
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_mgr = ConfigManager(base / "config.json")
+            cfg = AppConfig(
+                libraries=[{"name": "TV Shows", "kind": "TV", "root_dir": r"V:\\", "default_profile": "General TV — Dual Audio"}],
+                compress_encoder="vce_h265",
+                compress_quality_rf=18,
+            )
+            cfg_mgr.save(cfg)
+            loaded = cfg_mgr.load()
+            self.assertEqual(loaded.get_library("TV Shows").default_profile, "General TV — Dual Audio")
+            self.assertEqual(loaded.compress_encoder, "vce_h265")
+            self.assertEqual(loaded.compress_quality_rf, 18)
+
+            staged_mkv = base / "staging" / "run_12345_disc_0_t0" / "rip" / "Disc_t00.mkv"
+            staged_mkv.parent.mkdir(parents=True)
+            staged_mkv.write_bytes(b"mkv")
+            self.assertEqual(find_orphaned_staged_rips(base / "staging"), [staged_mkv])
+
 
 if __name__ == "__main__":
     unittest.main()

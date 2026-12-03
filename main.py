@@ -78,10 +78,14 @@ def main(argv: list[str] | None = None) -> int:
         assert window.apply_review_to_disc_cb is not None
         assert bool(window.profile_summary_label.text())
 
-        # Tab 4 (Compress Video) smoke guards
+        # Tab 4 (Compress Video) & Top Options Bar v3.1 smoke guards
+        assert window.top_compress_extras_cb is not None
+        assert window.top_compress_all_cb is not None
         assert window.auto_compress_extras_cb is not None
         assert window.auto_compress_all_cb is not None
         assert window.compress_preset_combo.count() >= 6
+        assert window.compress_encoder_combo.count() >= 7
+        assert window.compress_rf_spin.value() == 20
         assert window.compress_audio_combo.count() >= 4
         assert window.compress_keep_subs_cb.isChecked()
         assert not window.compress_replace_cb.isChecked()
@@ -89,12 +93,15 @@ def main(argv: list[str] | None = None) -> int:
         assert window.compress_queue_table is not None
         assert window.queue_manager.snapshot_encode_queue() == (None, [], "")
         assert window.compress_custom_row.isHidden()
+        assert not window.compress_enc_row.isHidden()
         custom_idx = window.compress_preset_combo.findData("custom_json")
         assert custom_idx >= 0
         window.compress_preset_combo.setCurrentIndex(custom_idx)
         assert not window.compress_custom_row.isHidden()
+        assert window.compress_enc_row.isHidden()
         window.compress_preset_combo.setCurrentIndex(0)
         assert window.compress_custom_row.isHidden()
+        assert not window.compress_enc_row.isHidden()
 
         # Exercise SettingsDialog HandBrakeCLI field without mutating disk files
         sdlg = SettingsDialog(cfg, profile_mgr, parent=window)

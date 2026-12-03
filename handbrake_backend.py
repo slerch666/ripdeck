@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -68,6 +69,34 @@ COMPRESSION_AUDIO_MODES: tuple[tuple[str, str], ...] = (
     ("preset_default", "Use Preset's Built-In Audio Settings"),
 )
 
+COMPRESSION_ENCODERS: tuple[tuple[str, str], ...] = (
+    ("", "Preset Default (Software CPU)"),
+    ("vce_h265", "AMD GPU — H.265 (VCE, Very Fast)"),
+    ("vce_h265_10bit", "AMD GPU — H.265 10-bit (VCE)"),
+    ("nvenc_h265", "NVIDIA GPU — H.265 (NVENC, Very Fast)"),
+    ("qsv_h265", "Intel GPU — H.265 (QuickSync, Very Fast)"),
+    ("x265", "Software CPU — H.265 (Smallest Size)"),
+    ("x265_10bit", "Software CPU — H.265 10-bit (Archival)"),
+    ("x264", "Software CPU — H.264 (Max Compatibility)"),
+)
+
+
+def detect_handbrake_gui_presets_json() -> Optional[Path]:
+    """Return HandBrake GUI's saved custom presets.json path if present (%APPDATA%\\HandBrake\\presets.json)."""
+    candidates: list[Path] = []
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "HandBrake" / "presets.json")
+    candidates.append(Path.home() / "AppData" / "Roaming" / "HandBrake" / "presets.json")
+    candidates.append(Path.home() / ".config" / "ghb" / "presets.json")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
 
 def get_compression_preset(key: str) -> CompressionPreset:
     """Return the matching built-in CompressionPreset or fallback to balanced_1080p_hevc."""
@@ -117,6 +146,35 @@ def parse_handbrake_preset_json(json_path: str | Path) -> list[str]:
     return names
 
 
+def _apply_encoder_and_rf(
+    base_args: tuple[str, ...],
+    encoder_override: str = "",
+    quality_rf: Optional[int] = None,
+) -> list[str]:
+    args = list(base_args)
+    enc = (encoder_override or "").strip()
+    is_hw = enc.startswith(("vce_", "nvenc_", "qsv_"))
+    if enc:
+        if "-e" in args:
+            idx = args.index("-e")
+            if idx + 1 < len(args):
+                args[idx + 1] = enc
+        else:
+            args.extend(["-e", enc])
+        if is_hw and "--encoder-preset" in args:
+            idx = args.index("--encoder-preset")
+            del args[idx : idx + 2]
+    if quality_rf is not None and 0 <= int(quality_rf) <= 51:
+        rf_str = str(int(quality_rf))
+        if "-q" in args:
+            idx = args.index("-q")
+            if idx + 1 < len(args):
+                args[idx + 1] = rf_str
+        else:
+            args.extend(["-q", rf_str])
+    return args
+
+
 def build_handbrake_cmd(
     handbrake_exe: str,
     input_path: str | Path,
@@ -126,8 +184,10 @@ def build_handbrake_cmd(
     keep_all_subtitles: bool = True,
     custom_json_path: str = "",
     custom_preset_name: str = "",
+    encoder_override: str = "",
+    quality_rf: Optional[int] = None,
 ) -> list[str]:
-    """Build a complete HandBrakeCLI command honoring preset, audio mode, subtitles, and chapters."""
+    """Build a complete HandBrakeCLI command honoring preset, GPU encoder, RF, audio mode, subtitles, and chapters."""
     cmd: list[str] = [handbrake_exe, "-i", str(input_path), "-o", str(output_path)]
 
     if preset_key == CUSTOM_JSON_PRESET_KEY and custom_json_path.strip():
@@ -136,7 +196,7 @@ def build_handbrake_cmd(
             cmd.extend(["-Z", custom_preset_name.strip()])
     else:
         preset = get_compression_preset(preset_key)
-        cmd.extend(preset.extra_args)
+        cmd.extend(_apply_encoder_and_rf(preset.extra_args, encoder_override=encoder_override, quality_rf=quality_rf))
         cmd.append("--markers")
 
     if audio_mode == "copy_all":

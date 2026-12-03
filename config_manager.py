@@ -62,11 +62,12 @@ LIBRARY_MODES: tuple[str, ...] = ("Anime TV", "Movie")
 
 @dataclass(frozen=True)
 class LibraryDestination:
-    """Named output library destination with TV or Movie naming semantics."""
+    """Named output library destination with TV or Movie naming semantics and optional default profile."""
 
     name: str
     kind: str = "TV"  # "TV" | "Movie"
     root_dir: str = ""
+    default_profile: str = ""
 
 # Primary user-friendly languages shown first in pickers (Display Name, ISO-639-2 code)
 COMMON_LANGUAGES: tuple[tuple[str, str], ...] = (
@@ -652,6 +653,8 @@ class AppConfig:
     last_movie_year: str = ""
     last_imdb_id: str = ""
     compress_preset: str = "balanced_1080p_hevc"
+    compress_encoder: str = ""
+    compress_quality_rf: int = 20
     compress_audio_mode: str = "copy_all"
     compress_keep_all_subs: bool = True
     compress_custom_json_path: str = ""
@@ -660,6 +663,7 @@ class AppConfig:
     compress_replace_original: bool = False
     auto_compress_extras: bool = False
     auto_compress_all_rips: bool = False
+    remind_compress_settings: bool = True
 
     def __post_init__(self) -> None:
         if not self.libraries:
@@ -701,7 +705,8 @@ class AppConfig:
                 kind = "Movie" if kind.lower() == "movie" else "TV"
             fallback_root = neutral_default_movie_root() if kind == "Movie" else neutral_default_tv_root()
             root_dir = _normalize_root_str(str(entry.get("root_dir") or ""), fallback_root)
-            out.append(LibraryDestination(name=name, kind=kind, root_dir=root_dir))
+            def_prof = str(entry.get("default_profile") or "").strip()
+            out.append(LibraryDestination(name=name, kind=kind, root_dir=root_dir, default_profile=def_prof))
         if not out:
             for entry in self._default_library_dicts():
                 out.append(LibraryDestination(name=entry["name"], kind=entry["kind"], root_dir=entry["root_dir"]))
@@ -815,6 +820,8 @@ class AppConfig:
             last_movie_year="",
             last_imdb_id="",
             compress_preset="balanced_1080p_hevc",
+            compress_encoder="",
+            compress_quality_rf=20,
             compress_audio_mode="copy_all",
             compress_keep_all_subs=True,
             compress_custom_json_path="",
@@ -823,6 +830,7 @@ class AppConfig:
             compress_replace_original=False,
             auto_compress_extras=False,
             auto_compress_all_rips=False,
+            remind_compress_settings=True,
         )
 
 
@@ -938,7 +946,8 @@ class ConfigManager:
                     str(entry.get("root_dir") or ""),
                     defaults.movie_root if lkind == "Movie" else defaults.anime_tv_root,
                 )
-                parsed_libs.append({"name": lname, "kind": lkind, "root_dir": lroot})
+                lprof = str(entry.get("default_profile") or "").strip()
+                parsed_libs.append({"name": lname, "kind": lkind, "root_dir": lroot, "default_profile": lprof})
 
         anime_root = _normalize_root_str(str(raw.get("anime_tv_root", defaults.anime_tv_root) or ""), defaults.anime_tv_root)
         tv_shows_root = _normalize_root_str(str(raw.get("tv_shows_root", defaults.tv_shows_root) or ""), defaults.tv_shows_root)
@@ -989,6 +998,8 @@ class ConfigManager:
             last_movie_year=str(raw.get("last_movie_year", defaults.last_movie_year)),
             last_imdb_id=str(raw.get("last_imdb_id", defaults.last_imdb_id)),
             compress_preset=str(raw.get("compress_preset", defaults.compress_preset) or defaults.compress_preset),
+            compress_encoder=str(raw.get("compress_encoder", defaults.compress_encoder) or ""),
+            compress_quality_rf=max(0, min(51, int(raw.get("compress_quality_rf", defaults.compress_quality_rf) or 20))),
             compress_audio_mode=str(raw.get("compress_audio_mode", defaults.compress_audio_mode) or defaults.compress_audio_mode),
             compress_keep_all_subs=bool(raw.get("compress_keep_all_subs", defaults.compress_keep_all_subs)),
             compress_custom_json_path=str(raw.get("compress_custom_json_path", defaults.compress_custom_json_path)),
@@ -997,6 +1008,7 @@ class ConfigManager:
             compress_replace_original=bool(raw.get("compress_replace_original", defaults.compress_replace_original)),
             auto_compress_extras=bool(raw.get("auto_compress_extras", defaults.auto_compress_extras)),
             auto_compress_all_rips=bool(raw.get("auto_compress_all_rips", defaults.auto_compress_all_rips)),
+            remind_compress_settings=bool(raw.get("remind_compress_settings", defaults.remind_compress_settings)),
         )
 
         valid_profiles = (
@@ -1203,3 +1215,17 @@ def init_file_logger(base_dir: Path) -> tuple[logging.Logger, Path]:
         handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
         logger.addHandler(handler)
     return logger, log_path
+
+
+def find_orphaned_staged_rips(staging_dir: str | Path) -> list[Path]:
+    """Return any leftover staged .mkv files inside <staging_dir>/run_*/rip/."""
+    root = Path(staging_dir) if staging_dir else None
+    if root is None:
+        return []
+    try:
+        if not root.is_dir():
+            return []
+        found = [p for p in sorted(root.glob("run_*/rip/*.mkv")) if p.is_file()]
+        return found
+    except OSError:
+        return []
