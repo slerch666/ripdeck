@@ -135,8 +135,8 @@ class AppConfig:
     makemkv_profile_path: str = ""
     staging_dir: str = ""
     output_dir: str = ""
-    anime_tv_root: str = r"Z:\\"
-    movie_root: str = r"Y:\\"
+    anime_tv_root: str = "Z:\\"
+    movie_root: str = "Y:\\"
     media_server_format: str = "Plex"
     metadata_provider: str = "TMDB"
     tmdb_api_key: str = ""
@@ -163,8 +163,8 @@ class AppConfig:
             makemkv_profile_path="",
             staging_dir=str(base_dir / "staging"),
             output_dir="",
-            anime_tv_root=r"Z:\\",
-            movie_root=r"Y:\\",
+            anime_tv_root="Z:\\",
+            movie_root="Y:\\",
             media_server_format="Plex",
             metadata_provider="TMDB",
             tmdb_api_key="",
@@ -226,6 +226,23 @@ def find_mkvextract_path(mkvmerge_path: str) -> Optional[str]:
     return shutil.which("mkvextract.exe") or shutil.which("mkvextract")
 
 
+def _normalize_root_str(path_str: str, fallback: str) -> str:
+    raw = (path_str or "").strip()
+    if not raw:
+        return fallback
+    while "\\\\" in raw[1:]:
+        raw = raw[0] + raw[1:].replace("\\\\", "\\")
+    return str(Path(raw))
+
+
+def _same_dir_str(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    norm_a = a.strip().replace("/", "\\").rstrip("\\").lower()
+    norm_b = b.strip().replace("/", "\\").rstrip("\\").lower()
+    return bool(norm_a and norm_a == norm_b)
+
+
 class ConfigManager:
     """Loads and saves AppConfig to config.json."""
 
@@ -280,6 +297,12 @@ class ConfigManager:
             cfg.metadata_provider = "TMDB"
         if cfg.last_library_mode not in LIBRARY_MODES:
             cfg.last_library_mode = "Anime TV"
+
+        # Normalize roots (clean up older raw double-backslash strings) and clear stale root-only overrides
+        cfg.anime_tv_root = _normalize_root_str(cfg.anime_tv_root, "Z:\\")
+        cfg.movie_root = _normalize_root_str(cfg.movie_root, "Y:\\")
+        if _same_dir_str(cfg.output_dir, cfg.anime_tv_root) or _same_dir_str(cfg.output_dir, cfg.movie_root):
+            cfg.output_dir = ""
         return cfg
 
     def save(self, config: AppConfig) -> None:

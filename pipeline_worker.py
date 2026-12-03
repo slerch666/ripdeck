@@ -24,6 +24,7 @@ from makemkv_backend import (
     eject_optical_drive,
     parse_disc_info,
     parse_drives,
+    parse_mpls_playitem_durations_ns,
     run_makemkv_command,
 )
 from metadata_backend import (
@@ -143,6 +144,7 @@ class PostProcessItem:
     pre_all_tracks: Optional[list[TrackInfo]] = None
     pre_duration_ns: int = 0
     pre_splits: Optional[list[int]] = None
+    playitem_durations_ns: list[int] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------ Scan & Lookup Workers
@@ -430,6 +432,16 @@ class DriveRipWorker(QThread):
                     raise FileNotFoundError(f"No .mkv produced in {rip_dir}")
                 ripped_mkv = ripped_files[0]
 
+                playitem_durs: list[int] = []
+                if b.device_path and t.source_file.lower().endswith(".mpls"):
+                    drv_root = b.device_path[:2] if (len(b.device_path) >= 2 and b.device_path[1] == ":") else b.device_path
+                    mpls_file = Path(f"{drv_root}\\") / "BDMV" / "PLAYLIST" / t.source_file
+                    playitem_durs = parse_mpls_playitem_durations_ns(mpls_file)
+                    if playitem_durs:
+                        self.log_line.emit(
+                            f"[mpls:{b.disc_spec}] Read {len(playitem_durs)} PlayItem timings from {t.source_file}."
+                        )
+
                 self.drive_progress.emit(b.disc_spec, 100, f"Queued Title {t.title_id} for post-processing.")
                 item = PostProcessItem(
                     item_id=f"{b.batch_id}_t{t.title_id}",
@@ -458,6 +470,7 @@ class DriveRipWorker(QThread):
                     convert_pcm_to_flac=b.convert_pcm_to_flac,
                     mkvmerge_exe=b.mkvmerge_exe,
                     ffmpeg_exe=b.ffmpeg_exe,
+                    playitem_durations_ns=playitem_durs,
                 )
                 self.item_ready.emit(item)
             except Exception as exc:
@@ -643,8 +656,8 @@ class PostProcessQueueWorker(QThread):
             dest_dir = item.main_output_dir
 
         dest_dir.mkdir(parents=True, exist_ok=True)
-        temp_base_stem = f"._tmp_part_{int(time.time())}"
-        flac_dir = (item.staging_dir_to_clean / "flac") if item.staging_dir_to_clean else (item.source_mkv.parent / f"._tmp_flac_{int(time.time())}")
+        temp_base_stem = f"_animemkv_tmp_{int(time.time())}"
+        flac_dir = (item.staging_dir_to_clean / "flac") if item.staging_dir_to_clean else (item.source_mkv.parent / f"_animemkv_tmp_flac_{int(time.time())}")
 
         try:
             # 1. Inspect & Triage (Mode A) or use pre-configured (Mode B)
@@ -676,7 +689,14 @@ class PostProcessQueueWorker(QThread):
                     item.role == "Multi-Episode"
                     or (inspection.duration_ns > MEGA_TITLE_MIN_SECONDS * 1_000_000_000)
                 )
-                suggested_splits = suggest_episode_splits(inspection.chapters) if is_multi else []
+                suggested_splits = (
+                    suggest_episode_splits(
+                        inspection.chapters,
+                        playitem_durations_ns=item.playitem_durations_ns or None,
+                    )
+                    if is_multi
+                    else []
+                )
 
                 review_reasons: list[str] = []
                 if is_multi and item.pause_chapters_on_multi:

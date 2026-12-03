@@ -144,7 +144,7 @@ def detect_next_episode_number(
                     continue
                 if entry.suffix.lower() not in (".mkv", ".mp4", ".m4v", ".avi", ".ts"):
                     continue
-                if entry.name.startswith("._tmp_"):
+                if entry.name.startswith("._tmp_") or entry.name.startswith("_animemkv_tmp_"):
                     continue
                 for m in s_re.finditer(entry.stem):
                     ep_str = m.group(1) or m.group(2)
@@ -376,6 +376,68 @@ def search_tv_shows(
     return out
 
 
+def _fetch_tmdb_episode_group_season(
+    show_id: str,
+    season: int,
+    headers: dict[str, str],
+    key_param: str,
+) -> dict[int, str]:
+    """Fallback for anime where TMDB puts all episodes in Season 1 and splits seasons in Episode Groups."""
+    sep = f"?{key_param}" if key_param else ""
+    groups_resp = _http_json(
+        f"https://api.themoviedb.org/3/tv/{show_id}/episode_groups{sep}",
+        headers=headers,
+    )
+    candidates = groups_resp.get("results", []) if isinstance(groups_resp, dict) else []
+    if not candidates:
+        return {}
+
+    # Prefer groups named 'Season...' or TV/DVD/Digital groupings that have enough groups for `season`
+    def _group_rank(g: dict) -> tuple[int, int, int]:
+        name = str(g.get("name") or "").lower()
+        g_count = int(g.get("group_count") or 0)
+        g_type = int(g.get("type") or 0)
+        has_enough = 0 if g_count >= season else 1
+        name_pref = 0 if ("season" in name or "tv" in name or "cour" in name) else 1
+        type_pref = 0 if g_type in (6, 3, 4) else 1  # 6=TV, 3=DVD, 4=Digital
+        return (has_enough, name_pref, type_pref)
+
+    for cand in sorted(candidates, key=_group_rank):
+        gid = str(cand.get("id") or "")
+        if not gid:
+            continue
+        detail = _http_json(
+            f"https://api.themoviedb.org/3/tv/episode_group/{gid}{sep}",
+            headers=headers,
+        )
+        subgroups = detail.get("groups", []) if isinstance(detail, dict) else []
+        target_group = None
+        for sg in subgroups:
+            sg_name = str(sg.get("name") or "").strip().lower()
+            if sg_name in (f"season {season}", f"season {season:02d}", f"s{season}", f"s{season:02d}"):
+                target_group = sg
+                break
+        if target_group is None:
+            for sg in subgroups:
+                if sg.get("order") == season:
+                    target_group = sg
+                    break
+        if target_group is None:
+            continue
+
+        raw_eps = target_group.get("episodes", []) or []
+        raw_eps_sorted = sorted(raw_eps, key=lambda e: (e.get("order", 9999), e.get("episode_number", 9999)))
+        episodes: dict[int, str] = {}
+        for idx, ep in enumerate(raw_eps_sorted, start=1):
+            name = str(ep.get("name") or "").strip()
+            if name:
+                episodes[idx] = name
+        if episodes:
+            return episodes
+
+    return {}
+
+
 def fetch_season_episodes(
     provider: str,
     show_id: str,
@@ -390,16 +452,31 @@ def fetch_season_episodes(
     if provider == "TMDB":
         headers, key_param = _tmdb_headers_and_params(tmdb_api_key)
         sep = f"?{key_param}" if key_param else ""
-        data = _http_json(
-            f"https://api.themoviedb.org/3/tv/{show_id}/season/{season}{sep}",
-            headers=headers,
+        try:
+            data = _http_json(
+                f"https://api.themoviedb.org/3/tv/{show_id}/season/{season}{sep}",
+                headers=headers,
+            )
+            for ep in (data.get("episodes", []) if isinstance(data, dict) else []):
+                num = ep.get("episode_number")
+                name = str(ep.get("name") or "").strip()
+                if isinstance(num, int) and name:
+                    episodes[num] = name
+            if episodes:
+                return episodes
+        except RuntimeError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+
+        # TMDB frequently puts multi-season anime inside Episode Groups instead of /season/{N}
+        group_eps = _fetch_tmdb_episode_group_season(show_id, season, headers, key_param)
+        if group_eps:
+            return group_eps
+
+        raise RuntimeError(
+            f"TMDB does not have a Season {season} (or matching Episode Group) for show #{show_id}. "
+            "TMDB often bundles multi-season anime under Season 1 — try Season 1 or switch provider to TVDB/TVMaze in Settings."
         )
-        for ep in (data.get("episodes", []) if isinstance(data, dict) else []):
-            num = ep.get("episode_number")
-            name = str(ep.get("name") or "").strip()
-            if isinstance(num, int) and name:
-                episodes[num] = name
-        return episodes
 
     if provider == "TVDB":
         token = _tvdb_login(tvdb_api_key, tvdb_pin)

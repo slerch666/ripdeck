@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass, field
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import threading
@@ -499,3 +500,38 @@ def eject_optical_drive(device_path: str) -> bool:
         return rc == 0
     except Exception:
         return False
+
+
+def parse_mpls_playitem_durations_ns(mpls_path: str | Path) -> list[int]:
+    """Parse Blu-ray .mpls PlayItem durations (45 kHz clock) into nanoseconds. Returns [] on failure."""
+    try:
+        data = Path(mpls_path).read_bytes()
+    except OSError:
+        return []
+
+    if len(data) < 20:
+        return []
+    header = data[:8]
+    if header not in (b"MPLS0100", b"MPLS0200", b"MPLS0300"):
+        return []
+
+    try:
+        (playlist_start,) = struct.unpack_from(">I", data, 8)
+        if playlist_start + 10 > len(data):
+            return []
+        num_play_items = struct.unpack_from(">H", data, playlist_start + 6)[0]
+        offset = playlist_start + 10
+        durations_ns: list[int] = []
+        for _ in range(num_play_items):
+            if offset + 22 > len(data):
+                break
+            (item_len,) = struct.unpack_from(">H", data, offset)
+            if item_len < 20 or offset + 2 + item_len > len(data):
+                break
+            in_time, out_time = struct.unpack_from(">II", data, offset + 14)
+            if out_time > in_time:
+                durations_ns.append(((out_time - in_time) * 1_000_000_000) // 45_000)
+            offset += 2 + item_len
+        return durations_ns
+    except struct.error:
+        return []

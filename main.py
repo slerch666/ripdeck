@@ -25,10 +25,14 @@ def main(argv: list[str] | None = None) -> int:
         # Verify core widgets exist and process initial Qt event loop cleanly
         assert window.profile_combo.count() == 5
         assert window.library_mode_combo.count() == 2
-        assert window.mode_tabs.count() == 2
+        assert window.mode_tabs.count() == 3
         assert window.titles_table.columnCount() == 11
-        assert window.tracks_table.columnCount() == 10
-        assert window.chapters_table.columnCount() == 7
+        assert window.review_track_widget.table.columnCount() == 10
+        assert window.review_chapter_widget.table.columnCount() == 7
+        assert window.mode_b_track_widget.table.columnCount() == 10
+        assert window.mode_b_chapter_widget.table.columnCount() == 7
+        assert window.review_chapter_widget.pattern_start_spin.value() == 6
+        assert window.mode_b_chapter_widget.pattern_step_spin.value() == 5
 
         def _finish_smoke() -> None:
             window.close()

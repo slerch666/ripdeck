@@ -778,15 +778,115 @@ def triage_tracks(
     )
 
 
+def find_mpls_split_chapters(
+    chapters: list[ChapterInfo],
+    playitem_durations_ns: list[int],
+    tolerance_sec: float = 4.0,
+) -> list[int]:
+    """Match Blu-ray .mpls PlayItem episode boundaries to chapter start timestamps."""
+    if len(chapters) < 2 or len(playitem_durations_ns) < 2:
+        return []
+
+    ep_min_ns = 15 * 60 * 1_000_000_000
+    ep_max_ns = 35 * 60 * 1_000_000_000
+    ep_items = [d for d in playitem_durations_ns if ep_min_ns <= d <= ep_max_ns]
+    if len(ep_items) < 2:
+        return []
+
+    tolerance_ns = int(tolerance_sec * 1_000_000_000)
+    boundaries_ns: list[int] = []
+    cum_ns = 0
+    for idx, dur in enumerate(playitem_durations_ns[:-1]):
+        cum_ns += dur
+        if dur >= ep_min_ns:
+            boundaries_ns.append(cum_ns)
+
+    if not boundaries_ns:
+        return []
+
+    matched: list[int] = []
+    for target_ns in boundaries_ns:
+        best_ch = min(chapters[1:], key=lambda c: abs(c.start_ns - target_ns))
+        if abs(best_ch.start_ns - target_ns) <= tolerance_ns:
+            if not matched or best_ch.chapter_number > matched[-1]:
+                matched.append(best_ch.chapter_number)
+    return matched
+
+
+def _dp_best_fit_splits(
+    chapters: list[ChapterInfo],
+    target_min: float,
+    min_sec: float,
+    max_sec: float,
+) -> Optional[list[int]]:
+    n = len(chapters)
+    ch_sec = [ch.duration_ns / 1_000_000_000.0 for ch in chapters]
+    pref = [0.0] * (n + 1)
+    for i in range(n):
+        pref[i + 1] = pref[i] + ch_sec[i]
+
+    total_sec = pref[n]
+    k = max(2, round(total_sec / (target_min * 60.0)))
+    if k > n:
+        return None
+    ideal = total_sec / k
+
+    inf = float("inf")
+    dp = [[inf] * (n + 1) for _ in range(k + 1)]
+    parent = [[-1] * (n + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+
+    for ep in range(1, k + 1):
+        for j in range(ep, n - (k - ep) + 1):
+            best_cost = inf
+            best_i = -1
+            for i in range(ep - 1, j):
+                if dp[ep - 1][i] == inf:
+                    continue
+                seg = pref[j] - pref[i]
+                if seg < min_sec or seg > max_sec:
+                    continue
+                cost = dp[ep - 1][i] + (seg - ideal) ** 2
+                # Penalize leaving a short ED/preview chapter (<= 2.5 min) at the start of the next episode
+                # when the current episode would end short.
+                if ep < k and j < n and ch_sec[j] <= 150.0 and seg < ideal - 60.0:
+                    cost += 180.0 ** 2
+                if cost < best_cost:
+                    best_cost = cost
+                    best_i = i
+            dp[ep][j] = best_cost
+            parent[ep][j] = best_i
+
+    if dp[k][n] == inf:
+        return None
+
+    splits: list[int] = []
+    cur = n
+    for ep in range(k, 1, -1):
+        prev = parent[ep][cur]
+        if prev <= 0:
+            return None
+        splits.append(chapters[prev].chapter_number)
+        cur = prev
+    splits.reverse()
+    return splits
+
+
 def suggest_episode_splits(
     chapters: list[ChapterInfo],
     target_min: float = 24.0,
     min_min: float = 20.0,
     max_min: float = 27.0,
+    playitem_durations_ns: Optional[list[int]] = None,
 ) -> list[int]:
     """Return 1-indexed chapter numbers (>= 2) where a new episode should begin."""
     if len(chapters) < 2:
         return []
+
+    if playitem_durations_ns:
+        mpls_splits = find_mpls_split_chapters(chapters, playitem_durations_ns)
+        if mpls_splits:
+            return mpls_splits
 
     target_ns = int(target_min * 60 * 1_000_000_000)
     min_ns = int(min_min * 60 * 1_000_000_000)
@@ -798,6 +898,16 @@ def suggest_episode_splits(
     if total_ns <= max_ns + min_stub_ns:
         return []
 
+    # Global best-fit DP (strict window, then relaxed window)
+    dp_strict = _dp_best_fit_splits(chapters, target_min, min_min * 60.0, max_min * 60.0)
+    if dp_strict:
+        return dp_strict
+
+    dp_relaxed = _dp_best_fit_splits(chapters, target_min, 17.0 * 60.0, 30.0 * 60.0)
+    if dp_relaxed:
+        return dp_relaxed
+
+    # Greedy fallback
     splits: list[int] = []
     cum_ns = 0
     remaining_ns = total_ns
@@ -809,7 +919,6 @@ def suggest_episode_splits(
             break
 
         next_ch = chapters[idx + 1]
-        # Avoid creating a tiny < 5 min trailing stub at the very end
         if remaining_ns < min_stub_ns:
             continue
 
@@ -823,6 +932,31 @@ def suggest_episode_splits(
             cum_ns = 0
 
     return splits
+
+
+def generate_chapter_split_pattern(total_chapters: int, start_chapter: int, step: int) -> list[int]:
+    """Generate 1-indexed split chapter numbers starting at start_chapter every step chapters."""
+    if total_chapters < 2 or step < 1:
+        return []
+    first = max(2, int(start_chapter))
+    return list(range(first, total_chapters + 1, int(step)))
+
+
+def parse_split_chapter_list(text: str, total_chapters: int) -> list[int]:
+    """Parse comma/space-separated 1-indexed chapter split numbers in 2..total_chapters."""
+    if total_chapters < 2 or not text or not text.strip():
+        return []
+    nums: set[int] = set()
+    for token in re.split(r"[,\s;]+", text.strip()):
+        if not token:
+            continue
+        try:
+            val = int(token)
+        except ValueError:
+            continue
+        if 2 <= val <= total_chapters:
+            nums.add(val)
+    return sorted(nums)
 
 
 def sanitize_filename(name: str) -> str:
@@ -874,7 +1008,7 @@ def resolve_tv_output_dirs(
     if override:
         p = Path(override)
         return p, p
-    root = Path(anime_tv_root.strip() or r"Z:\\")
+    root = Path(anime_tv_root.strip() or "Z:\\")
     show_root = root / sanitize_filename(series_title)
     season_dir = show_root / f"Season {season:02d}"
     return season_dir, show_root
@@ -892,7 +1026,7 @@ def resolve_movie_output_dir(
     override = (custom_override or "").strip()
     if override:
         return Path(override)
-    root = Path(movie_root.strip() or r"Y:\\")
+    root = Path(movie_root.strip() or "Y:\\")
     folder_name, _ = format_movie_folder_and_filename(movie_title, year, imdb_id, media_server)
     return root / folder_name
 
@@ -1200,7 +1334,7 @@ def run_mkvmerge_command(
 
 
 def cleanup_temp_parts(target_dir: str | Path, base_stem: str) -> None:
-    """Remove any leftover temporary mux parts (e.g. ._tmp_part*.mkv) on error or cancel."""
+    """Remove any leftover temporary mux parts (e.g. _animemkv_tmp_*.mkv) on error or cancel."""
     d = Path(target_dir)
     if not d.is_dir():
         return
@@ -1268,7 +1402,10 @@ def _find_mux_sources(src_dir: Path, base_stem: str) -> list[Path]:
         return split_parts
     if single.is_file():
         return [single]
-    return sorted(p for p in src_dir.glob("*.mkv") if not p.name.startswith("._tmp_") or base_stem in p.name)
+    return sorted(
+        p for p in src_dir.glob("*.mkv")
+        if (not p.name.startswith("._tmp_") and not p.name.startswith("_animemkv_tmp_")) or base_stem in p.name
+    )
 
 
 def collect_and_rename_outputs(
@@ -1281,7 +1418,7 @@ def collect_and_rename_outputs(
     episode_titles: Optional[dict[int, str]] = None,
     progress_callback: Optional[Callable[[int, int, int], None]] = None,
 ) -> list[Path]:
-    """Rename/move temp muxed files (._tmp_part*.mkv) to final SxxExx names in output_dir."""
+    """Rename/move temp muxed files (_animemkv_tmp_*.mkv) to final SxxExx names in output_dir."""
     src_dir = Path(temp_mux_dir)
     dest_dir = Path(output_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -19,12 +20,14 @@ from makemkv_backend import (
     build_rip_cmd,
     parse_disc_info,
     parse_drives,
+    parse_mpls_playitem_durations_ns,
     parse_progress_line,
     select_recommended_titles,
 )
 from metadata_backend import (
     detect_next_episode_number,
     extract_imdb_id,
+    fetch_season_episodes,
     parse_disc_label,
 )
 from mkvmerge_backend import (
@@ -37,9 +40,11 @@ from mkvmerge_backend import (
     collect_and_rename_movie_output,
     collect_and_rename_outputs,
     compute_chapter_rows,
+    find_mpls_split_chapters,
     format_episode_filename,
     format_extra_relative_path,
     format_movie_folder_and_filename,
+    generate_chapter_split_pattern,
     get_audio_ordinal,
     is_pcm_audio,
     parse_chapters_simple,
@@ -47,11 +52,18 @@ from mkvmerge_backend import (
     parse_ffmpeg_time_progress,
     parse_mkvmerge_json,
     parse_mkvmerge_progress,
+    parse_split_chapter_list,
     resolve_movie_output_dir,
     resolve_tv_output_dirs,
     sanitize_filename,
     suggest_episode_splits,
     triage_tracks,
+)
+from network_helper import (
+    build_windows_net_use_cmd,
+    generate_linux_mount_snippets,
+    normalize_unc_path,
+    parse_network_share,
 )
 
 
@@ -476,7 +488,7 @@ class TestMkvmergeBackend(unittest.TestCase):
             # Mix of S02E## and legacy FileBot 2x## formats
             (s2 / "The Apothecary Diaries - S02E01 - Maomao.mkv").write_bytes(b"1")
             (s2 / "The Apothecary Diaries - 2x06 - Test.mkv").write_bytes(b"6")
-            (s2 / "._tmp_part_999.mkv").write_bytes(b"ignore")
+            (s2 / "_animemkv_tmp_999.mkv").write_bytes(b"ignore")
 
             next_ep, existing = detect_next_episode_number(s2, season=2)
             self.assertEqual(existing, [1, 6])
@@ -528,21 +540,21 @@ class TestMkvmergeBackend(unittest.TestCase):
             ("The Matrix (1999) [imdbid-tt0133093]", "The Matrix (1999) [imdbid-tt0133093].mkv"),
         )
 
-        s_dir, ex_dir = resolve_tv_output_dirs(r"Z:\\", "The Apothecary Diaries", 2)
-        self.assertEqual(s_dir, Path(r"Z:\\") / "The Apothecary Diaries" / "Season 02")
-        self.assertEqual(ex_dir, Path(r"Z:\\") / "The Apothecary Diaries")
+        s_dir, ex_dir = resolve_tv_output_dirs("Z:\\", "The Apothecary Diaries", 2)
+        self.assertEqual(s_dir, Path("Z:\\") / "The Apothecary Diaries" / "Season 02")
+        self.assertEqual(ex_dir, Path("Z:\\") / "The Apothecary Diaries")
 
-        m_dir = resolve_movie_output_dir(r"Y:\\", "The Matrix", "1999", "tt0133093", "Plex")
-        self.assertEqual(m_dir, Path(r"Y:\\") / "The Matrix (1999) {imdb-tt0133093}")
+        m_dir = resolve_movie_output_dir("Y:\\", "The Matrix", "1999", "tt0133093", "Plex")
+        self.assertEqual(m_dir, Path("Y:\\") / "The Matrix (1999) {imdb-tt0133093}")
 
     def test_v2_direct_to_destination_rename_and_temp_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "The Matrix (1999) {imdb-tt0133093}"
             dest.mkdir()
-            (dest / "._tmp_part_1.mkv").write_bytes(b"movie_bytes")
+            (dest / "_animemkv_tmp_1.mkv").write_bytes(b"movie_bytes")
             produced = collect_and_rename_movie_output(
                 temp_mux_dir=dest,
-                base_stem="._tmp_part_1",
+                base_stem="_animemkv_tmp_1",
                 output_dir=dest,
                 movie_title="The Matrix",
                 year="1999",
@@ -550,13 +562,120 @@ class TestMkvmergeBackend(unittest.TestCase):
                 media_server="Plex",
             )
             self.assertEqual(produced[0].name, "The Matrix (1999) {imdb-tt0133093}.mkv")
-            self.assertFalse((dest / "._tmp_part_1.mkv").exists())
+            self.assertFalse((dest / "_animemkv_tmp_1.mkv").exists())
 
             # Verify cleanup_temp_parts removes aborted temp splits without touching real outputs
-            (dest / "._tmp_part_2-001.mkv").write_bytes(b"junk")
-            cleanup_temp_parts(dest, "._tmp_part_2")
-            self.assertFalse((dest / "._tmp_part_2-001.mkv").exists())
+            (dest / "_animemkv_tmp_2-001.mkv").write_bytes(b"junk")
+            cleanup_temp_parts(dest, "_animemkv_tmp_2")
+            self.assertFalse((dest / "_animemkv_tmp_2-001.mkv").exists())
             self.assertTrue(produced[0].is_file())
+
+    def test_tmdb_season_404_falls_back_to_episode_groups(self) -> None:
+        def fake_http_json(url: str, headers=None, post_body=None, timeout=15):
+            if "/tv/220542/season/2" in url:
+                raise RuntimeError("HTTP 404 from https://api.themoviedb.org/3/tv/220542/season/2: not found")
+            if "/tv/220542/episode_groups" in url:
+                return {
+                    "results": [
+                        {"id": "grp_seasons", "name": "Seasons", "type": 6, "group_count": 2, "episode_count": 48}
+                    ]
+                }
+            if "/tv/episode_group/grp_seasons" in url:
+                return {
+                    "id": "grp_seasons",
+                    "name": "Seasons",
+                    "groups": [
+                        {"name": "Season 1", "order": 1, "episodes": [{"order": 0, "episode_number": 1, "name": "Maomao"}]},
+                        {
+                            "name": "Season 2",
+                            "order": 2,
+                            "episodes": [
+                                {"order": 0, "episode_number": 25, "name": "Maomao and Maomao"},
+                                {"order": 1, "episode_number": 26, "name": "Caravan"},
+                            ],
+                        },
+                    ],
+                }
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("metadata_backend._http_json", side_effect=fake_http_json):
+            eps = fetch_season_episodes("TMDB", "220542", season=2, tmdb_api_key="fake_key")
+        self.assertEqual(eps, {1: "Maomao and Maomao", 2: "Caravan"})
+
+    def test_v21_config_root_override_clearing_and_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "output_dir": "Z:/",
+                        "anime_tv_root": r"Z:\\",
+                        "movie_root": r"Y:\\",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = ConfigManager(cfg_path).load()
+            self.assertEqual(loaded.anime_tv_root, "Z:\\")
+            self.assertEqual(loaded.movie_root, "Y:\\")
+            self.assertEqual(loaded.output_dir, "")
+
+    def test_v21_mpls_parser_dp_splitter_and_pattern_generator(self) -> None:
+        # Build a synthetic MPLS0200 binary with 2 PlayItems of 24 min (1440s * 45000 ticks)
+        in_ticks = 600 * 45_000
+        out_ticks = in_ticks + 1440 * 45_000
+        play_item = bytearray(22)
+        struct.pack_into(">H", play_item, 0, 20)
+        play_item[2:7] = b"00001"
+        play_item[7:11] = b"M2TS"
+        struct.pack_into(">II", play_item, 14, in_ticks, out_ticks)
+
+        playlist_block = bytearray(10) + play_item + play_item
+        struct.pack_into(">IH", playlist_block, 0, len(playlist_block) - 4, 0)
+        struct.pack_into(">HH", playlist_block, 6, 2, 0)
+
+        header = bytearray(40)
+        header[0:8] = b"MPLS0200"
+        struct.pack_into(">I", header, 8, 40)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mpls = Path(tmp) / "00001.mpls"
+            mpls.write_bytes(bytes(header) + bytes(playlist_block))
+            durs = parse_mpls_playitem_durations_ns(mpls)
+            self.assertEqual(len(durs), 2)
+            self.assertAlmostEqual(durs[0] / 1_000_000_000, 1440.0, delta=0.1)
+
+        # Verify DP global best-fit does not mis-split a Toradora-like ED/Preview sequence
+        # 2 episodes: Ep1 = [3m OP, 19m Body, 1.5m ED, 0.5m Preview] (24m), Ep2 = [3m OP, 19m Body, 1.5m ED, 0.5m Preview] (24m)
+        sec = 1_000_000_000
+        durs_sec = [180, 1140, 90, 30, 180, 1140, 90, 30]
+        chapters = []
+        cur = 0
+        for idx, ds in enumerate(durs_sec, start=1):
+            chapters.append(ChapterInfo(chapter_number=idx, start_ns=cur, end_ns=cur + ds * sec, name=f"Ch {idx}"))
+            cur += ds * sec
+        splits = suggest_episode_splits(chapters)
+        self.assertEqual(splits, [5])
+
+        # Verify MPLS chapter matching overrides greedy/DP cleanly
+        self.assertEqual(find_mpls_split_chapters(chapters, [1440 * sec, 1440 * sec]), [5])
+
+        # Pattern generator & text parser for 300-chapter SD-on-BD Discotek discs
+        self.assertEqual(generate_chapter_split_pattern(25, 6, 5), [6, 11, 16, 21])
+        self.assertEqual(parse_split_chapter_list("1, 6, 11, 11, 999, 16", total_chapters=25), [6, 11, 16])
+
+    def test_v21_network_share_parser_and_linux_snippets(self) -> None:
+        self.assertEqual(parse_network_share(r"\\192.168.1.50\Media\Anime"), ("192.168.1.50", "Media/Anime"))
+        self.assertEqual(parse_network_share("smb://nas/Anime"), ("nas", "Anime"))
+        self.assertEqual(normalize_unc_path("smb://nas/Media/Anime"), r"\\nas\Media\Anime")
+
+        cmd = build_windows_net_use_cmd("z", "smb://nas/Anime", username="stephen", password="secret")
+        self.assertEqual(cmd, ["net", "use", "Z:", r"\\nas\Anime", "secret", "/user:stephen", "/persistent:yes"])
+
+        sn = generate_linux_mount_snippets(r"\\192.168.1.50\Anime", username="stephen", mount_point="/mnt/anime")
+        self.assertIn("//192.168.1.50/Anime", sn["docker_compose"])
+        self.assertIn("vers=3.0,uid=1000,gid=1000", sn["fstab"])
+        self.assertIn("sudo mount -t cifs", sn["mount_cmd"])
 
 
 if __name__ == "__main__":
