@@ -130,6 +130,23 @@ def main(argv: list[str] | None = None) -> int:
         assert len(window.disc_titles) == 3
         assert window.titles_table.rowCount() == 3
 
+        # Regression guard: checked extras number sequentially from Extra 1 (no gaps for unchecked extras)
+        extra_disc = [
+            DiscTitle(title_id=0, duration_seconds=60, duration_str="0:01:00", size_bytes=20_000_000, chapter_count=1),
+            DiscTitle(title_id=1, duration_seconds=60, duration_str="0:01:00", size_bytes=20_000_000, chapter_count=1),
+            DiscTitle(title_id=2, duration_seconds=90, duration_str="0:01:30", size_bytes=500_000_000, chapter_count=1),
+            DiscTitle(title_id=3, duration_seconds=90, duration_str="0:01:30", size_bytes=500_000_000, chapter_count=1),
+        ]
+        window._on_disc_scanned("disc:1", "TOJIMA_EXTRAS", extra_disc)
+        window.title_checked_ids = {2, 3}
+        window._populate_titles_table()
+        assert window.title_extra_names[2] == "Extra 1", f"Got {window.title_extra_names}"
+        assert window.title_extra_names[3] == "Extra 2", f"Got {window.title_extra_names}"
+        window.title_extra_names[2] = "Clean Opening"
+        window._populate_titles_table()
+        assert window.title_extra_names[2] == "Clean Opening"
+        assert window.title_extra_names[3] == "Extra 1"
+
         # Exercise all theme modes and Sakura / Custom accents without QSS warnings
         for mode in ("Dark", "Light", "High Contrast Dark", "High Contrast Light"):
             apply_theme(app, mode, "Sakura")

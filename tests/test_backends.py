@@ -73,12 +73,14 @@ from mkvmerge_backend import (
     collect_and_rename_movie_output,
     collect_and_rename_outputs,
     compute_chapter_rows,
+    detect_next_extra_number,
     find_mpls_split_chapters,
     format_episode_filename,
     format_extra_relative_path,
     format_movie_folder_and_filename,
     generate_chapter_split_pattern,
     get_audio_ordinal,
+    is_auto_extra_name,
     is_pcm_audio,
     parse_chapters_simple,
     parse_chapters_xml,
@@ -1091,6 +1093,24 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertIn("assets/check_", qss)
         self.assertTrue((PROJECT_ROOT / "assets" / "check_white.svg").is_file())
         self.assertTrue((PROJECT_ROOT / "assets" / "check_dark.svg").is_file())
+
+        # Sequential & collision-safe Extra auto-numbering
+        self.assertTrue(is_auto_extra_name(""))
+        self.assertTrue(is_auto_extra_name("Extra 1"))
+        self.assertTrue(is_auto_extra_name("Extra 4"))
+        self.assertTrue(is_auto_extra_name("Extra Title 12"))
+        self.assertFalse(is_auto_extra_name("Clean Opening"))
+        with tempfile.TemporaryDirectory() as tmp:
+            show_dir = Path(tmp)
+            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes"), 1)
+            feat = show_dir / "Featurettes"
+            feat.mkdir()
+            (feat / "Extra 1.mkv").write_bytes(b"")
+            (feat / "Extra 2.mkv").write_bytes(b"")
+            (feat / "Clean Opening.mkv").write_bytes(b"")
+            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes"), 3)
+            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes", queued_max=4), 5)
+            self.assertEqual(detect_next_extra_number(show_dir, "Trailers"), 1)
 
 
 if __name__ == "__main__":

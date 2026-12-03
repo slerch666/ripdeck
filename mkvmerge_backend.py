@@ -1295,6 +1295,37 @@ def resolve_movie_output_dir(
     return root / folder_name
 
 
+_AUTO_EXTRA_NAME_RE = re.compile(r"^\s*extra(?:\s+title)?\s+(\d+)\s*$", re.IGNORECASE)
+
+
+def is_auto_extra_name(name: str) -> bool:
+    """Return True if an Extra name is blank or an auto-generated placeholder ('Extra N' / 'Extra Title N')."""
+    cleaned = (name or "").strip()
+    return not cleaned or bool(_AUTO_EXTRA_NAME_RE.match(cleaned))
+
+
+def detect_next_extra_number(
+    extras_root: str | Path,
+    extra_type: str,
+    queued_max: int = 0,
+) -> int:
+    """Return the next unused sequential 'Extra N' number for '<extras_root>/<Extra Type>/'."""
+    folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"
+    target_dir = Path(extras_root) / folder
+    max_num = max(0, int(queued_max or 0))
+    try:
+        if target_dir.is_dir():
+            for p in target_dir.iterdir():
+                if not p.is_file() or p.suffix.lower() != ".mkv":
+                    continue
+                m = _AUTO_EXTRA_NAME_RE.match(p.stem)
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+    except OSError:
+        pass
+    return max_num + 1
+
+
 def format_extra_relative_path(extra_type: str, extra_name: str) -> Path:
     """Return Plex/Jellyfin-approved relative path '<Extra Type>/<Extra Name>.mkv'."""
     folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"

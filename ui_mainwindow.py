@@ -104,11 +104,13 @@ from mkvmerge_backend import (
     MkvInspection,
     TrackInfo,
     compute_chapter_rows,
+    detect_next_extra_number,
     format_episode_filename,
     format_extra_relative_path,
     format_movie_folder_and_filename,
     format_ns,
     generate_chapter_split_pattern,
+    is_auto_extra_name,
     parse_split_chapter_list,
     resolve_movie_output_dir,
     resolve_tv_output_dirs,
@@ -2540,6 +2542,7 @@ class MainWindow(QMainWindow):
         self.episode_titles: dict[int, str] = {}
         self.queued_max_episodes: dict[tuple[str, int], int] = {}
         self.queued_episode_ranges: dict[tuple[str, int], list[QueuedEpisodeRange]] = {}
+        self.queued_extra_max: dict[tuple[str, str], int] = {}
         self._inflight_series_meta: dict[tuple[str, int], tuple[str, dict[int, str]]] = {}
 
         # Review Queue state (Tab 2)
@@ -3741,6 +3744,7 @@ class MainWindow(QMainWindow):
                 worker.cancel()
         self.queued_episode_ranges.clear()
         self.queued_max_episodes.clear()
+        self.queued_extra_max.clear()
         self._inflight_series_meta.clear()
         self.queue_manager.cancel_all()
         self._clear_review_banner()
@@ -4767,7 +4771,31 @@ class MainWindow(QMainWindow):
         self.title_extra_types[title_id] = new_type
         self._populate_titles_table()
 
+    def _extras_queue_key(self, extras_dir: Path, extra_type: str) -> tuple[str, str]:
+        folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"
+        return (str(extras_dir).strip().replace("/", "\\").rstrip("\\").lower(), folder)
+
+    def _renumber_auto_extras(self) -> None:
+        _, extras_dir = self._mode_a_output_dirs()
+        cursors: dict[str, int] = {}
+        for t in self.disc_titles:
+            if self._get_title_role(t) != "Extra":
+                continue
+            cur_name = self.title_extra_names.get(t.title_id, "")
+            if not is_auto_extra_name(cur_name):
+                continue
+            if t.title_id in self.title_checked_ids:
+                etype = self.title_extra_types.get(t.title_id, "Featurettes")
+                if etype not in cursors:
+                    q_max = self.queued_extra_max.get(self._extras_queue_key(extras_dir, etype), 0)
+                    cursors[etype] = detect_next_extra_number(extras_dir, etype, queued_max=q_max)
+                self.title_extra_names[t.title_id] = f"Extra {cursors[etype]}"
+                cursors[etype] += 1
+            else:
+                self.title_extra_names[t.title_id] = ""
+
     def _populate_titles_table(self) -> None:
+        self._renumber_auto_extras()
         self._updating_tables = True
         try:
             self.titles_table.setRowCount(len(self.disc_titles))
@@ -4875,7 +4903,7 @@ class MainWindow(QMainWindow):
             self._update_pause_checkbox_from_selection()
             self._populate_titles_table()
         elif item.column() == 4:
-            self.title_extra_names[int(tid)] = item.text().strip() or f"Extra Title {tid}"
+            self.title_extra_names[int(tid)] = item.text().strip()
             self._populate_titles_table()
 
     def _move_title_row(self, delta: int) -> None:
@@ -5032,23 +5060,31 @@ class MainWindow(QMainWindow):
                     self._populate_titles_table()
                     self._save_ui_prefs()
 
+        self._renumber_auto_extras()
         jobs: list[ModeAJob] = []
         ep_cursor = start_ep
         for t in checked_titles:
             role = self._get_title_role(t)
+            etype = self.title_extra_types.get(t.title_id, "Featurettes")
+            ename = self.title_extra_names.get(t.title_id, "").strip() or f"Extra Title {t.title_id}"
             jobs.append(
                 ModeAJob(
                     title=t,
                     assigned_start_episode=ep_cursor,
                     role=role,
-                    extra_type=self.title_extra_types.get(t.title_id, "Featurettes"),
-                    extra_name=self.title_extra_names.get(t.title_id, f"Extra Title {t.title_id}"),
+                    extra_type=etype,
+                    extra_name=ename,
                 )
             )
             if role == "Episode":
                 ep_cursor += 1
             elif role == "Multi-Episode":
                 ep_cursor += max(1, round(t.duration_seconds / (24 * 60)))
+            elif role == "Extra" and is_auto_extra_name(ename):
+                parts = ename.split()
+                if parts and parts[-1].isdigit():
+                    ekey = self._extras_queue_key(extras_out_dir, etype)
+                    self.queued_extra_max[ekey] = max(self.queued_extra_max.get(ekey, 0), int(parts[-1]))
 
         if lib_mode == "Anime TV" and series and (ep_cursor > start_ep or has_multi):
             key = self._series_season_key(series, season)
