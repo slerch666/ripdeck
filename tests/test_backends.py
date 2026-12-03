@@ -990,7 +990,13 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertEqual(prof_mgr.visible_profile_names(hide_builtins=True), ["My Anime (English)"])
             self.assertIn("Individual Episodes — Drop CC", prof_mgr.visible_profile_names(hide_builtins=False))
 
-            cfg = AppConfig(active_profile="My Anime (English)", hide_builtin_profiles=True, last_start_episode=0)
+            self.assertTrue(AppConfig().remind_metadata_lookup)
+            cfg = AppConfig(
+                active_profile="My Anime (English)",
+                hide_builtin_profiles=True,
+                last_start_episode=0,
+                remind_metadata_lookup=False,
+            )
             cfg_mgr.save(cfg)
             snap_dir = create_settings_backup(base, cfg_mgr.config_path, prof_mgr.profiles_path, reason="pre_wizard")
             snaps = list_settings_backups(base)
@@ -1013,6 +1019,7 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertEqual(reloaded_cfg.active_profile, "My Anime (English)")
             self.assertTrue(reloaded_cfg.hide_builtin_profiles)
             self.assertEqual(reloaded_cfg.last_start_episode, 0)
+            self.assertFalse(reloaded_cfg.remind_metadata_lookup)
             self.assertIn("My Anime (English)", prof_mgr.profile_names())
 
         # Closed Captions: Sentai 3-stream & cc_only & SDH drop/keep

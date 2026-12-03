@@ -1888,6 +1888,16 @@ class SettingsDialog(QDialog):
         self.tvdb_pin_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
         form.addRow("TVDB Subscriber PIN:", self.tvdb_pin_edit)
 
+        self.remind_metadata_cb = QCheckBox(
+            "Remind me if I click Queue Rip without looking up series / episode titles (or IMDb ID)"
+        )
+        self.remind_metadata_cb.setChecked(config.remind_metadata_lookup)
+        self.remind_metadata_cb.setToolTip(
+            "Shows a confirmation prompt before queuing a rip if you haven't run Fetch Ep Titles (or Lookup IMDb) yet. "
+            "Check this box anytime to re-enable the reminder if you previously dismissed it."
+        )
+        form.addRow("Metadata Reminder:", self.remind_metadata_cb)
+
         layout.addLayout(form)
 
         bottom_row = QHBoxLayout()
@@ -2032,6 +2042,7 @@ class SettingsDialog(QDialog):
         cfg.tmdb_api_key = self.tmdb_key_edit.text().strip()
         cfg.tvdb_api_key = self.tvdb_key_edit.text().strip()
         cfg.tvdb_pin = self.tvdb_pin_edit.text().strip()
+        cfg.remind_metadata_lookup = self.remind_metadata_cb.isChecked()
         return cfg
 
 
@@ -4323,6 +4334,72 @@ class MainWindow(QMainWindow):
         self._populate_titles_table()
         self.titles_table.selectRow(target)
 
+    def _confirm_missing_metadata_before_queue(
+        self,
+        lib_mode: str,
+        series: str,
+        checked_titles: list[DiscTitle],
+    ) -> bool:
+        if not self.config.remind_metadata_lookup:
+            return True
+
+        needs_tv_lookup = (
+            lib_mode == "Anime TV"
+            and any(self._get_title_role(t) in ("Episode", "Multi-Episode") for t in checked_titles)
+            and not self.episode_titles
+        )
+        needs_movie_lookup = (
+            lib_mode == "Movie"
+            and any(self._get_title_role(t) == "Feature Film" for t in checked_titles)
+            and not extract_imdb_id(self.imdb_edit.text())
+        )
+        if not needs_tv_lookup and not needs_movie_lookup:
+            return True
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        if needs_tv_lookup:
+            box.setWindowTitle("Series / Episode Titles Not Looked Up")
+            box.setText(f"You haven't clicked <b>Fetch Ep Titles</b> for <b>{series or 'this disc'}</b> yet.")
+            box.setInformativeText(
+                "Looking up the series first confirms the exact show title, updates Start Ep #, and appends episode names.\n\n"
+                "Did you mean to skip lookup and queue the rip as-is?"
+            )
+            lookup_label = "Look Up Series Now"
+        else:
+            box.setWindowTitle("Movie IMDb Metadata Not Looked Up")
+            box.setText(f"You haven't clicked <b>Lookup IMDb</b> for <b>{series or 'this movie'}</b> yet.")
+            box.setInformativeText(
+                "Looking up IMDb first verifies the movie title, year, and {imdb-...} folder tag.\n\n"
+                "Did you mean to skip lookup and queue the rip as-is?"
+            )
+            lookup_label = "Look Up IMDb Now"
+
+        dont_ask_cb = QCheckBox("Don't show this reminder again (can be re-enabled in Settings)")
+        box.setCheckBox(dont_ask_cb)
+
+        lookup_btn = box.addButton(lookup_label, QMessageBox.ButtonRole.AcceptRole)
+        proceed_btn = box.addButton("Queue Rip Anyway", QMessageBox.ButtonRole.ActionRole)
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(lookup_btn)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == cancel_btn or clicked not in (lookup_btn, proceed_btn):
+            return False
+
+        if dont_ask_cb.isChecked():
+            self.config.remind_metadata_lookup = False
+            self.config_manager.save(self.config)
+
+        if clicked == lookup_btn:
+            if needs_tv_lookup:
+                self._start_tv_lookup("mode_a")
+            else:
+                self._start_movie_lookup("mode_a")
+            return False
+        return True
+
     def _queue_mode_a_rip(self) -> None:
         if not self._ensure_makemkv_exists() or not self._ensure_mkvmerge_exists():
             return
@@ -4360,6 +4437,8 @@ class MainWindow(QMainWindow):
 
         ep_count = sum(1 for t in checked_titles if self._get_title_role(t) == "Episode")
         has_multi = any(self._get_title_role(t) == "Multi-Episode" for t in checked_titles)
+        if not self._confirm_missing_metadata_before_queue(lib_mode, series, checked_titles):
+            return
         est_span = sum(
             1
             if self._get_title_role(t) == "Episode"

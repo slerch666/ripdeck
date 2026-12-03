@@ -602,6 +602,7 @@ class AppConfig:
     keep_signs_and_songs: bool = True
     convert_pcm_to_flac: bool = False
     auto_eject_after_rip: bool = True
+    remind_metadata_lookup: bool = True
     default_profile: str = "General TV — Dual Audio"
     active_profile: str = "General TV — Dual Audio"
     last_library_mode: str = "Anime TV"
@@ -638,6 +639,7 @@ class AppConfig:
             keep_signs_and_songs=True,
             convert_pcm_to_flac=False,
             auto_eject_after_rip=True,
+            remind_metadata_lookup=True,
             default_profile="General TV — Dual Audio",
             active_profile="General TV — Dual Audio",
             last_library_mode="Anime TV",
@@ -763,6 +765,7 @@ class ConfigManager:
             keep_signs_and_songs=bool(raw.get("keep_signs_and_songs", defaults.keep_signs_and_songs)),
             convert_pcm_to_flac=bool(raw.get("convert_pcm_to_flac", defaults.convert_pcm_to_flac)),
             auto_eject_after_rip=bool(raw.get("auto_eject_after_rip", defaults.auto_eject_after_rip)),
+            remind_metadata_lookup=bool(raw.get("remind_metadata_lookup", defaults.remind_metadata_lookup)),
             default_profile=migrated_default,
             active_profile=migrated_active,
             last_library_mode=str(raw.get("last_library_mode", defaults.last_library_mode)),
