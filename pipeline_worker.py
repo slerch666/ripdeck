@@ -37,8 +37,10 @@ from metadata_backend import (
 from mkvmerge_backend import (
     MkvInspection,
     TrackInfo,
+    apply_learned_track_override,
     build_ffmpeg_pcm_to_flac_cmd,
     build_mkvmerge_cmd,
+    build_track_override_template,
     cleanup_temp_parts,
     collect_and_rename_extra_output,
     collect_and_rename_movie_output,
@@ -527,9 +529,11 @@ class PostProcessQueueWorker(QThread):
         self._review_action: str = "approve"
         self._approved_tracks: list[TrackInfo] = []
         self._approved_splits: list[int] = []
+        self._apply_review_to_rest: bool = False
 
         self._batch_baselines: dict[str, tuple] = {}
         self._batch_ep_cursors: dict[str, int] = {}
+        self._batch_track_overrides: dict[str, tuple[tuple, list[dict]]] = {}
 
     def _set_active_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
         with self._proc_lock:
@@ -542,9 +546,15 @@ class PostProcessQueueWorker(QThread):
     def pending_count(self) -> int:
         return self._queue.qsize()
 
-    def submit_review(self, tracks: list[TrackInfo], split_chapters: list[int]) -> None:
+    def submit_review(
+        self,
+        tracks: list[TrackInfo],
+        split_chapters: list[int],
+        apply_to_rest_of_disc: bool = False,
+    ) -> None:
         self._approved_tracks = tracks
         self._approved_splits = split_chapters
+        self._apply_review_to_rest = bool(apply_to_rest_of_disc)
         self._review_action = "approve"
         self._review_event.set()
 
@@ -682,7 +692,18 @@ class PostProcessQueueWorker(QThread):
                     baseline_signature=baseline,
                     is_extra=is_extra,
                 )
-                if not is_extra and not is_movie and item.batch_id not in self._batch_baselines and not triage.drift_detected:
+
+                # Check if user previously chose "Apply track choices to remaining matching titles on this disc"
+                learned_applied = False
+                final_tracks = triage.tracks
+                if not is_extra and item.batch_id in self._batch_track_overrides:
+                    learned_sig, learned_tmpl = self._batch_track_overrides[item.batch_id]
+                    if triage.signature == learned_sig:
+                        final_tracks = apply_learned_track_override(inspection.tracks, learned_tmpl)
+                        learned_applied = True
+                        self.log_line.emit(f"[auto] Applied saved disc track selection to {item.title_label}.")
+
+                if not is_extra and not is_movie and item.batch_id not in self._batch_baselines and (not triage.drift_detected or learned_applied):
                     self._batch_baselines[item.batch_id] = triage.signature
 
                 is_multi = (not is_extra) and (not is_movie) and (
@@ -701,21 +722,22 @@ class PostProcessQueueWorker(QThread):
                 review_reasons: list[str] = []
                 if is_multi and item.pause_chapters_on_multi:
                     review_reasons.append("Multi-Episode title (>60 min) ready for chapter split review.")
-                if item.force_manual_review or item.profile.always_manual_review:
-                    review_reasons.append(f"Manual Track Review enabled ({item.profile.name}).")
-                if triage.drift_detected:
-                    review_reasons.extend(triage.drift_reasons)
+                if not learned_applied:
+                    if item.force_manual_review or item.profile.always_manual_review:
+                        review_reasons.append(f"Manual Track Review enabled ({item.profile.name}).")
+                    if triage.drift_detected and item.profile.pause_on_drift:
+                        review_reasons.extend(triage.drift_reasons)
 
-                final_tracks = triage.tracks
                 final_splits = suggested_splits
 
                 if review_reasons:
                     self.status_changed.emit(f"Waiting for review: {item.title_label}...")
                     self._review_event.clear()
                     self._review_action = "approve"
+                    self._apply_review_to_rest = False
                     self.review_requested.emit(
                         inspection,
-                        triage.tracks,
+                        final_tracks,
                         suggested_splits,
                         review_reasons,
                         item.title_label,
@@ -742,6 +764,11 @@ class PostProcessQueueWorker(QThread):
                         )
                     final_tracks = self._approved_tracks
                     final_splits = self._approved_splits
+                    if self._apply_review_to_rest and not is_extra:
+                        tmpl = build_track_override_template(inspection.tracks, final_tracks)
+                        self._batch_track_overrides[item.batch_id] = (triage.signature, tmpl)
+                        self._batch_baselines[item.batch_id] = triage.signature
+                        self.log_line.emit("[auto] Saved approved track layout for remaining matching titles on this disc.")
 
             # 2. Optional PCM -> FLAC conversion
             flac_replacements = self._convert_pcm_tracks(item, all_tracks, final_tracks, flac_dir, duration_ns)
@@ -867,6 +894,7 @@ class QueueManager(QObject):
 
     log_line = Signal(str)
     busy_drives_changed = Signal(set)  # set[str] of disc_specs currently ripping
+    drive_cleared = Signal(str)  # disc_spec finished ripping (ready to clear scan cache)
     drive_progress = Signal(str, int, str)  # disc_spec, pct, status_text
     process_status = Signal(str)
     process_progress = Signal(int)
@@ -919,9 +947,15 @@ class QueueManager(QObject):
             worker.wait(2000)
         self.drive_progress.emit(disc_spec, 100, "Drive idle (ready for next disc).")
         self.busy_drives_changed.emit(self.busy_drives())
+        self.drive_cleared.emit(disc_spec)
 
-    def submit_review(self, tracks: list[TrackInfo], splits: list[int]) -> None:
-        self._process_worker.submit_review(tracks, splits)
+    def submit_review(
+        self,
+        tracks: list[TrackInfo],
+        splits: list[int],
+        apply_to_rest_of_disc: bool = False,
+    ) -> None:
+        self._process_worker.submit_review(tracks, splits, apply_to_rest_of_disc=apply_to_rest_of_disc)
 
     def skip_current_review(self) -> None:
         self._process_worker.skip_current()

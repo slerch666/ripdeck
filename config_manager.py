@@ -1,4 +1,4 @@
-"""Configuration persistence, tool path detection, library roots, and publisher/movie profiles."""
+"""Configuration persistence, tool path detection, library roots, and unified built-in/custom profiles."""
 
 from __future__ import annotations
 
@@ -42,87 +42,381 @@ MEDIA_SERVER_FORMATS: tuple[str, ...] = ("Plex", "Jellyfin")
 METADATA_PROVIDERS: tuple[str, ...] = ("TMDB", "TVDB", "TVMaze", "Jikan")
 LIBRARY_MODES: tuple[str, ...] = ("Anime TV", "Movie")
 
+# Standard ISO-639-2 codes used by Plex, Jellyfin, VLC, and MPV
+ISO_639_2_LANGUAGES: tuple[str, ...] = (
+    "jpn",
+    "eng",
+    "spa",
+    "fre",
+    "ger",
+    "ita",
+    "por",
+    "kor",
+    "chi",
+    "rus",
+    "und",
+)
+
+AUDIO_MODES: tuple[tuple[str, str], ...] = (
+    ("primary_only", "Primary Language Only"),
+    ("dual", "Dual Audio (Primary + Secondary)"),
+    ("all_non_commentary", "Keep All Non-Commentary"),
+)
+
+AUDIO_QUALITY_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("lossless", "Prefer Lossless (TrueHD / DTS-HD / FLAC / PCM)"),
+    ("lossy", "Prefer Lossy / Smaller Size (AC3 / AAC / DTS)"),
+)
+
+SUBTITLE_MODES: tuple[tuple[str, str], ...] = (
+    ("anime_subbed", "Anime Subbed (Full=Default, Signs=Forced)"),
+    ("anime_dubbed", "Anime Dubbed (Signs=Default+Forced)"),
+    ("sentai_three_stream", "Drop Closed Captions (Sentai 3-Stream)"),
+    ("movie_standard", "Movie Standard (Forced + Full + Secondary Non-Forced)"),
+    ("keep_all_matching", "Keep All Matching Language Subs"),
+)
+
+TITLE_STRATEGIES: tuple[tuple[str, str], ...] = (
+    ("episodes_preferred", "Individual Episodes (18-35 min)"),
+    ("mega_preferred", "Play-All / Multi-Episode (>60 min)"),
+    ("feature_preferred", "Feature Film (Longest Title)"),
+)
+
 
 @dataclass(frozen=True)
 class PublisherProfile:
-    """Presets controlling disc title selection, audio/subtitle triage, and pause behavior."""
+    """Unified preset controlling disc title selection, audio/subtitle rules, and review behavior."""
 
     name: str
     description: str
-    title_strategy: str  # "mega_preferred" | "episodes_preferred" | "feature_preferred"
-    audio_strategy: str  # "jpn_lossless" | "eng_lossless_plus_jpn"
-    subtitle_strategy: str  # "standard" | "sentai_three_stream" | "movie_standard"
+    built_in: bool = True
+    title_strategy: str = "episodes_preferred"  # "mega_preferred" | "episodes_preferred" | "feature_preferred"
+    audio_mode: str = "primary_only"  # "primary_only" | "dual" | "all_non_commentary"
+    audio_primary_lang: str = "jpn"
+    audio_secondary_lang: str = "eng"
+    audio_quality: str = "lossless"  # "lossless" | "lossy"
+    exclude_commentary: bool = True
+    subtitle_primary_lang: str = "eng"
+    subtitle_secondary_lang: str = ""
+    subtitle_mode: str = "anime_subbed"  # "anime_subbed" | "anime_dubbed" | "sentai_three_stream" | "movie_standard" | "keep_all_matching"
+    keep_secondary_subs_non_forced: bool = False
     pause_chapters_for_mega: bool = True
+    pause_on_drift: bool = True
     always_manual_review: bool = False
 
+    def summary_text(self) -> str:
+        """Return a concise plain-English summary of what this profile keeps, drops, and pauses on."""
+        title_desc = {
+            "mega_preferred": "Multi-Episode (>60m)",
+            "episodes_preferred": "Individual Eps (18-35m)",
+            "feature_preferred": "Feature Film",
+        }.get(self.title_strategy, self.title_strategy)
 
-PROFILES: dict[str, PublisherProfile] = {
-    "Discotek / Aniplex": PublisherProfile(
-        name="Discotek / Aniplex",
-        description=(
-            "Prefers single Multi-Episode title (>60 min) with Pause to Review Chapters; "
-            "keeps Japanese lossless/PCM audio and auto-tags English Full Dialogue + Signs & Songs."
-        ),
+        qual = "lossless" if self.audio_quality == "lossless" else "smaller lossy"
+        p_lang = self.audio_primary_lang.upper()
+        s_lang = self.audio_secondary_lang.upper() if self.audio_secondary_lang else ""
+        if self.audio_mode == "dual" and s_lang:
+            audio_desc = f"{p_lang} (Default) + {s_lang} ({qual})"
+        elif self.audio_mode == "all_non_commentary":
+            audio_desc = f"All non-commentary ({p_lang} Default, {qual})"
+        else:
+            audio_desc = f"{p_lang} only ({qual})"
+
+        sub_p = self.subtitle_primary_lang.upper()
+        sub_s = self.subtitle_secondary_lang.upper() if self.subtitle_secondary_lang else ""
+        sub_map = {
+            "anime_subbed": f"{sub_p} Full (Default) + Signs (Forced)",
+            "anime_dubbed": f"{sub_p} Signs (Default+Forced)",
+            "sentai_three_stream": f"{sub_p} [Signs, Full, Drop CC]",
+            "movie_standard": f"{sub_p} Forced & Full" + (f" + All {sub_s} (non-forced)" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
+            "keep_all_matching": f"All {sub_p}" + (f"+{sub_s}" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
+        }
+        sub_desc = sub_map.get(self.subtitle_mode, self.subtitle_mode)
+
+        if self.always_manual_review:
+            rev_desc = "Always pause for review"
+        elif self.pause_on_drift and self.pause_chapters_for_mega:
+            rev_desc = "Pause on Multi-Ep or Drift"
+        elif self.pause_on_drift:
+            rev_desc = "Pause on Drift only"
+        elif self.pause_chapters_for_mega:
+            rev_desc = "Pause on Multi-Ep only"
+        else:
+            rev_desc = "Unattended"
+
+        tag = "Built-in" if self.built_in else "Custom"
+        return f"[{tag}] Titles: {title_desc}  |  Audio: {audio_desc}  |  Subs: {sub_desc}  |  Review: {rev_desc}"
+
+    @classmethod
+    def from_dict(cls, raw: dict, built_in: bool = False) -> "PublisherProfile":
+        return cls(
+            name=str(raw.get("name", "Custom Profile")).strip() or "Custom Profile",
+            description=str(raw.get("description", "")).strip(),
+            built_in=built_in,
+            title_strategy=str(raw.get("title_strategy", "episodes_preferred")),
+            audio_mode=str(raw.get("audio_mode", "dual")),
+            audio_primary_lang=str(raw.get("audio_primary_lang", "jpn")).lower(),
+            audio_secondary_lang=str(raw.get("audio_secondary_lang", "eng")).lower(),
+            audio_quality=str(raw.get("audio_quality", "lossless")),
+            exclude_commentary=bool(raw.get("exclude_commentary", True)),
+            subtitle_primary_lang=str(raw.get("subtitle_primary_lang", "eng")).lower(),
+            subtitle_secondary_lang=str(raw.get("subtitle_secondary_lang", "")).lower(),
+            subtitle_mode=str(raw.get("subtitle_mode", "anime_subbed")),
+            keep_secondary_subs_non_forced=bool(raw.get("keep_secondary_subs_non_forced", False)),
+            pause_chapters_for_mega=bool(raw.get("pause_chapters_for_mega", True)),
+            pause_on_drift=bool(raw.get("pause_on_drift", True)),
+            always_manual_review=bool(raw.get("always_manual_review", False)),
+        )
+
+
+BUILTIN_PROFILES: dict[str, PublisherProfile] = {
+    "Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)": PublisherProfile(
+        name="Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)",
+        description="Single >60 min play-all title + pause to split chapters; Japanese lossless audio + English Full & Signs subs.",
+        built_in=True,
         title_strategy="mega_preferred",
-        audio_strategy="jpn_lossless",
-        subtitle_strategy="standard",
+        audio_mode="primary_only",
+        audio_primary_lang="jpn",
+        audio_secondary_lang="",
+        audio_quality="lossless",
+        exclude_commentary=True,
+        subtitle_primary_lang="eng",
+        subtitle_secondary_lang="",
+        subtitle_mode="anime_subbed",
+        keep_secondary_subs_non_forced=False,
         pause_chapters_for_mega=True,
+        pause_on_drift=True,
         always_manual_review=False,
     ),
-    "Sentai": PublisherProfile(
-        name="Sentai",
-        description=(
-            "Prefers individual 18-35 min episode titles; keeps Japanese lossless audio "
-            "and handles Sentai 3-stream English subs (1: Signs, 2: Full Dialogue, 3: drop CC)."
-        ),
+    "Individual Episodes — Standard (e.g. Crunchyroll, Funimation)": PublisherProfile(
+        name="Individual Episodes — Standard (e.g. Crunchyroll, Funimation)",
+        description="18-35 min episode titles; Japanese lossless audio + largest English subtitle as Full Dialogue.",
+        built_in=True,
         title_strategy="episodes_preferred",
-        audio_strategy="jpn_lossless",
-        subtitle_strategy="sentai_three_stream",
+        audio_mode="primary_only",
+        audio_primary_lang="jpn",
+        audio_secondary_lang="",
+        audio_quality="lossless",
+        exclude_commentary=True,
+        subtitle_primary_lang="eng",
+        subtitle_secondary_lang="",
+        subtitle_mode="anime_subbed",
+        keep_secondary_subs_non_forced=False,
         pause_chapters_for_mega=True,
+        pause_on_drift=True,
         always_manual_review=False,
     ),
-    "Crunchyroll / Funimation": PublisherProfile(
-        name="Crunchyroll / Funimation",
-        description=(
-            "Prefers individual 18-35 min episode titles; keeps Japanese lossless audio "
-            "and selects largest English subtitle track as Full Dialogue (+ optional Signs & Songs)."
-        ),
+    "Individual Episodes — Drop CC (e.g. Sentai)": PublisherProfile(
+        name="Individual Episodes — Drop CC (e.g. Sentai)",
+        description="18-35 min episode titles; Japanese lossless audio + Sentai 3-stream English sub CC drop.",
+        built_in=True,
         title_strategy="episodes_preferred",
-        audio_strategy="jpn_lossless",
-        subtitle_strategy="standard",
+        audio_mode="primary_only",
+        audio_primary_lang="jpn",
+        audio_secondary_lang="",
+        audio_quality="lossless",
+        exclude_commentary=True,
+        subtitle_primary_lang="eng",
+        subtitle_secondary_lang="",
+        subtitle_mode="sentai_three_stream",
+        keep_secondary_subs_non_forced=False,
         pause_chapters_for_mega=True,
+        pause_on_drift=True,
         always_manual_review=False,
     ),
-    "Movie (Standard)": PublisherProfile(
-        name="Movie (Standard)",
-        description=(
-            "Feature film preset: English lossless audio (Default) + Japanese audio if present "
-            "(lossless preferred), English Forced & Full subs + all Japanese subs (non-forced)."
-        ),
+    "Feature Film / Movie": PublisherProfile(
+        name="Feature Film / Movie",
+        description="Longest feature film title; English lossless (Default) + Japanese audio + English Forced/Full & all Japanese subs.",
+        built_in=True,
         title_strategy="feature_preferred",
-        audio_strategy="eng_lossless_plus_jpn",
-        subtitle_strategy="movie_standard",
+        audio_mode="dual",
+        audio_primary_lang="eng",
+        audio_secondary_lang="jpn",
+        audio_quality="lossless",
+        exclude_commentary=True,
+        subtitle_primary_lang="eng",
+        subtitle_secondary_lang="jpn",
+        subtitle_mode="movie_standard",
+        keep_secondary_subs_non_forced=True,
         pause_chapters_for_mega=False,
+        pause_on_drift=True,
+        always_manual_review=False,
+    ),
+    "General TV — Dual Audio (Starter)": PublisherProfile(
+        name="General TV — Dual Audio (Starter)",
+        description="Safe out-of-the-box starter keeping both English (Default) and Japanese audio + English subtitles.",
+        built_in=True,
+        title_strategy="episodes_preferred",
+        audio_mode="dual",
+        audio_primary_lang="eng",
+        audio_secondary_lang="jpn",
+        audio_quality="lossless",
+        exclude_commentary=True,
+        subtitle_primary_lang="eng",
+        subtitle_secondary_lang="",
+        subtitle_mode="anime_subbed",
+        keep_secondary_subs_non_forced=False,
+        pause_chapters_for_mega=True,
+        pause_on_drift=True,
         always_manual_review=False,
     ),
     "Manual (Full Review)": PublisherProfile(
         name="Manual (Full Review)",
-        description=(
-            "Always pauses after inspection so you can manually choose audio/subtitle tracks "
-            "and chapter splits for discs with commentary, mislabeled audio, or unusual layouts."
-        ),
+        description="Always pauses after inspection for interactive track & chapter review on commentary or unusual discs.",
+        built_in=True,
         title_strategy="episodes_preferred",
-        audio_strategy="jpn_lossless",
-        subtitle_strategy="standard",
+        audio_mode="primary_only",
+        audio_primary_lang="jpn",
+        audio_secondary_lang="",
+        audio_quality="lossless",
+        exclude_commentary=True,
+        subtitle_primary_lang="eng",
+        subtitle_secondary_lang="",
+        subtitle_mode="anime_subbed",
+        keep_secondary_subs_non_forced=False,
         pause_chapters_for_mega=True,
+        pause_on_drift=True,
         always_manual_review=True,
     ),
 }
 
+# Preserve backward compatibility for existing config.json files
+LEGACY_PROFILE_NAME_MAP: dict[str, str] = {
+    "Discotek / Aniplex": "Play-All / Multi-Episode Discs (e.g. Discotek, Aniplex)",
+    "Crunchyroll / Funimation": "Individual Episodes — Standard (e.g. Crunchyroll, Funimation)",
+    "Sentai": "Individual Episodes — Drop CC (e.g. Sentai)",
+    "Movie (Standard)": "Feature Film / Movie",
+}
 
-def get_profile(name: str) -> PublisherProfile:
-    """Return the named PublisherProfile, falling back to Discotek / Aniplex."""
-    return PROFILES.get(name, PROFILES["Discotek / Aniplex"])
+# Keep PROFILES exported for backward compatibility
+PROFILES: dict[str, PublisherProfile] = BUILTIN_PROFILES
+
+
+class ProfileManager:
+    """Manages read-only built-in profiles and user custom profiles in profiles.json."""
+
+    def __init__(self, profiles_path: Optional[Path] = None) -> None:
+        self.base_dir = Path(__file__).resolve().parent
+        self.profiles_path = Path(profiles_path) if profiles_path else self.base_dir / "profiles.json"
+        self.custom_profiles: dict[str, PublisherProfile] = {}
+        self.load()
+
+    def load(self) -> dict[str, PublisherProfile]:
+        self.custom_profiles.clear()
+        if not self.profiles_path.is_file():
+            return self.custom_profiles
+        try:
+            raw = json.loads(self.profiles_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return self.custom_profiles
+
+        items = raw.get("profiles", raw) if isinstance(raw, dict) else raw
+        if isinstance(items, dict):
+            for name, data in items.items():
+                if isinstance(data, dict) and name not in BUILTIN_PROFILES:
+                    data = dict(data)
+                    data.setdefault("name", name)
+                    prof = PublisherProfile.from_dict(data, built_in=False)
+                    self.custom_profiles[prof.name] = prof
+        elif isinstance(items, list):
+            for data in items:
+                if isinstance(data, dict):
+                    prof = PublisherProfile.from_dict(data, built_in=False)
+                    if prof.name not in BUILTIN_PROFILES:
+                        self.custom_profiles[prof.name] = prof
+        return self.custom_profiles
+
+    def save(self) -> None:
+        self.profiles_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"profiles": [asdict(p) for p in self.custom_profiles.values()]}
+        self.profiles_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def all_profiles(self) -> dict[str, PublisherProfile]:
+        merged = dict(BUILTIN_PROFILES)
+        merged.update(self.custom_profiles)
+        return merged
+
+    def profile_names(self) -> list[str]:
+        return list(BUILTIN_PROFILES.keys()) + sorted(self.custom_profiles.keys())
+
+    def get(self, name: str) -> PublisherProfile:
+        resolved = LEGACY_PROFILE_NAME_MAP.get(name, name)
+        if resolved in self.custom_profiles:
+            return self.custom_profiles[resolved]
+        if resolved in BUILTIN_PROFILES:
+            return BUILTIN_PROFILES[resolved]
+        return BUILTIN_PROFILES["General TV — Dual Audio (Starter)"]
+
+    def save_custom(self, profile: PublisherProfile) -> PublisherProfile:
+        clean_name = profile.name.strip()
+        if not clean_name:
+            raise ValueError("Profile name cannot be empty.")
+        if clean_name in BUILTIN_PROFILES:
+            raise ValueError(f"'{clean_name}' is a read-only built-in profile. Choose a new custom name.")
+        stored = PublisherProfile(
+            name=clean_name,
+            description=profile.description.strip(),
+            built_in=False,
+            title_strategy=profile.title_strategy,
+            audio_mode=profile.audio_mode,
+            audio_primary_lang=profile.audio_primary_lang.lower(),
+            audio_secondary_lang=profile.audio_secondary_lang.lower(),
+            audio_quality=profile.audio_quality,
+            exclude_commentary=profile.exclude_commentary,
+            subtitle_primary_lang=profile.subtitle_primary_lang.lower(),
+            subtitle_secondary_lang=profile.subtitle_secondary_lang.lower(),
+            subtitle_mode=profile.subtitle_mode,
+            keep_secondary_subs_non_forced=profile.keep_secondary_subs_non_forced,
+            pause_chapters_for_mega=profile.pause_chapters_for_mega,
+            pause_on_drift=profile.pause_on_drift,
+            always_manual_review=profile.always_manual_review,
+        )
+        self.custom_profiles[clean_name] = stored
+        self.save()
+        return stored
+
+    def delete_custom(self, name: str) -> bool:
+        if name in BUILTIN_PROFILES:
+            return False
+        if name in self.custom_profiles:
+            del self.custom_profiles[name]
+            self.save()
+            return True
+        return False
+
+    def export_profile(self, name: str, dest_path: str | Path) -> None:
+        prof = self.get(name)
+        data = asdict(prof)
+        data["built_in"] = False
+        Path(dest_path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def import_profile(self, src_path: str | Path) -> PublisherProfile:
+        raw = json.loads(Path(src_path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid profile JSON format.")
+        prof = PublisherProfile.from_dict(raw, built_in=False)
+        if prof.name in BUILTIN_PROFILES:
+            prof = PublisherProfile.from_dict({**asdict(prof), "name": f"{prof.name} (Imported)"}, built_in=False)
+        return self.save_custom(prof)
+
+
+def get_profile(name: str, profile_manager: Optional[ProfileManager] = None) -> PublisherProfile:
+    """Return the named PublisherProfile (migrating legacy names automatically)."""
+    resolved = LEGACY_PROFILE_NAME_MAP.get(name, name)
+    if profile_manager is not None:
+        return profile_manager.get(resolved)
+    return BUILTIN_PROFILES.get(resolved, BUILTIN_PROFILES["General TV — Dual Audio (Starter)"])
+
+
+def neutral_default_tv_root() -> str:
+    return str(Path.home() / "Videos" / "Anime")
+
+
+def neutral_default_movie_root() -> str:
+    return str(Path.home() / "Videos" / "Movies")
 
 
 @dataclass
@@ -135,8 +429,8 @@ class AppConfig:
     makemkv_profile_path: str = ""
     staging_dir: str = ""
     output_dir: str = ""
-    anime_tv_root: str = "Z:\\"
-    movie_root: str = "Y:\\"
+    anime_tv_root: str = ""
+    movie_root: str = ""
     media_server_format: str = "Plex"
     metadata_provider: str = "TMDB"
     tmdb_api_key: str = ""
@@ -145,9 +439,11 @@ class AppConfig:
     keep_signs_and_songs: bool = True
     convert_pcm_to_flac: bool = False
     auto_eject_after_rip: bool = True
-    active_profile: str = "Discotek / Aniplex"
+    default_profile: str = "General TV — Dual Audio (Starter)"
+    active_profile: str = "General TV — Dual Audio (Starter)"
     last_library_mode: str = "Anime TV"
     force_manual_review: bool = False
+    first_run_completed: bool = False
     last_series_title: str = ""
     last_season: int = 1
     last_start_episode: int = 1
@@ -163,8 +459,8 @@ class AppConfig:
             makemkv_profile_path="",
             staging_dir=str(base_dir / "staging"),
             output_dir="",
-            anime_tv_root="Z:\\",
-            movie_root="Y:\\",
+            anime_tv_root=neutral_default_tv_root(),
+            movie_root=neutral_default_movie_root(),
             media_server_format="Plex",
             metadata_provider="TMDB",
             tmdb_api_key="",
@@ -173,9 +469,11 @@ class AppConfig:
             keep_signs_and_songs=True,
             convert_pcm_to_flac=False,
             auto_eject_after_rip=True,
-            active_profile="Discotek / Aniplex",
+            default_profile="General TV — Dual Audio (Starter)",
+            active_profile="General TV — Dual Audio (Starter)",
             last_library_mode="Anime TV",
             force_manual_review=False,
+            first_run_completed=False,
             last_series_title="",
             last_season=1,
             last_start_episode=1,
@@ -197,12 +495,12 @@ def _find_executable(candidates: tuple[str, ...], exe_names: tuple[str, ...]) ->
 
 def detect_makemkv_path() -> Optional[str]:
     """Return an existing makemkvcon64.exe path from defaults or PATH."""
-    return _find_executable(DEFAULT_MAKEMKV_PATHS, ("makemkvcon64.exe", "makemkvcon.exe"))
+    return _find_executable(DEFAULT_MAKEMKV_PATHS, ("makemkvcon64.exe", "makemkvcon.exe", "makemkvcon"))
 
 
 def detect_mkvmerge_path() -> Optional[str]:
     """Return an existing mkvmerge.exe path from defaults or PATH."""
-    return _find_executable(DEFAULT_MKVMERGE_PATHS, ("mkvmerge.exe",))
+    return _find_executable(DEFAULT_MKVMERGE_PATHS, ("mkvmerge.exe", "mkvmerge"))
 
 
 def detect_ffmpeg_path() -> Optional[str]:
@@ -246,9 +544,10 @@ def _same_dir_str(a: str, b: str) -> bool:
 class ConfigManager:
     """Loads and saves AppConfig to config.json."""
 
-    def __init__(self, config_path: Optional[Path] = None) -> None:
+    def __init__(self, config_path: Optional[Path] = None, profile_manager: Optional[ProfileManager] = None) -> None:
         self.base_dir = Path(__file__).resolve().parent
         self.config_path = Path(config_path) if config_path else self.base_dir / "config.json"
+        self.profile_manager = profile_manager
 
     def load(self) -> AppConfig:
         defaults = AppConfig.default(self.base_dir)
@@ -262,6 +561,15 @@ class ConfigManager:
 
         if not isinstance(raw, dict):
             return defaults
+
+        raw_active = str(raw.get("active_profile", defaults.active_profile))
+        migrated_active = LEGACY_PROFILE_NAME_MAP.get(raw_active, raw_active)
+
+        raw_default = str(raw.get("default_profile", migrated_active or defaults.default_profile))
+        migrated_default = LEGACY_PROFILE_NAME_MAP.get(raw_default, raw_default)
+
+        # Existing config.json files are treated as already onboarded unless explicitly False
+        first_run_done = bool(raw.get("first_run_completed", True))
 
         cfg = AppConfig(
             makemkv_path=str(raw.get("makemkv_path", defaults.makemkv_path)),
@@ -280,17 +588,25 @@ class ConfigManager:
             keep_signs_and_songs=bool(raw.get("keep_signs_and_songs", defaults.keep_signs_and_songs)),
             convert_pcm_to_flac=bool(raw.get("convert_pcm_to_flac", defaults.convert_pcm_to_flac)),
             auto_eject_after_rip=bool(raw.get("auto_eject_after_rip", defaults.auto_eject_after_rip)),
-            active_profile=str(raw.get("active_profile", defaults.active_profile)),
+            default_profile=migrated_default,
+            active_profile=migrated_active,
             last_library_mode=str(raw.get("last_library_mode", defaults.last_library_mode)),
             force_manual_review=bool(raw.get("force_manual_review", defaults.force_manual_review)),
+            first_run_completed=first_run_done,
             last_series_title=str(raw.get("last_series_title", defaults.last_series_title)),
             last_season=max(1, int(raw.get("last_season", defaults.last_season) or 1)),
             last_start_episode=max(1, int(raw.get("last_start_episode", defaults.last_start_episode) or 1)),
             last_movie_year=str(raw.get("last_movie_year", defaults.last_movie_year)),
             last_imdb_id=str(raw.get("last_imdb_id", defaults.last_imdb_id)),
         )
-        if cfg.active_profile not in PROFILES:
+
+        valid_profiles = (
+            self.profile_manager.all_profiles() if self.profile_manager is not None else BUILTIN_PROFILES
+        )
+        if cfg.active_profile not in valid_profiles:
             cfg.active_profile = defaults.active_profile
+        if cfg.default_profile not in valid_profiles:
+            cfg.default_profile = defaults.default_profile
         if cfg.media_server_format not in MEDIA_SERVER_FORMATS:
             cfg.media_server_format = "Plex"
         if cfg.metadata_provider not in METADATA_PROVIDERS:
@@ -298,9 +614,8 @@ class ConfigManager:
         if cfg.last_library_mode not in LIBRARY_MODES:
             cfg.last_library_mode = "Anime TV"
 
-        # Normalize roots (clean up older raw double-backslash strings) and clear stale root-only overrides
-        cfg.anime_tv_root = _normalize_root_str(cfg.anime_tv_root, "Z:\\")
-        cfg.movie_root = _normalize_root_str(cfg.movie_root, "Y:\\")
+        cfg.anime_tv_root = _normalize_root_str(cfg.anime_tv_root, defaults.anime_tv_root)
+        cfg.movie_root = _normalize_root_str(cfg.movie_root, defaults.movie_root)
         if _same_dir_str(cfg.output_dir, cfg.anime_tv_root) or _same_dir_str(cfg.output_dir, cfg.movie_root):
             cfg.output_dir = ""
         return cfg

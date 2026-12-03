@@ -3,5 +3,6 @@ __pycache__/
 *.py[cod]
 *$py.class
 config.json
+profiles.json
 staging/
 .pytest_cache/

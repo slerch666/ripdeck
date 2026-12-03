@@ -196,11 +196,23 @@ def _extract_stat_value(props: dict, base_key: str) -> Optional[int]:
 
 def _norm_lang(lang: str) -> str:
     code = (lang or "und").strip().lower()
-    if code in ("jp", "ja", "jpn"):
-        return "jpn"
-    if code in ("en", "eng"):
-        return "eng"
-    return code or "und"
+    aliases = {
+        "jp": "jpn",
+        "ja": "jpn",
+        "en": "eng",
+        "es": "spa",
+        "fr": "fre",
+        "fra": "fre",
+        "de": "ger",
+        "deu": "ger",
+        "it": "ita",
+        "pt": "por",
+        "ko": "kor",
+        "zh": "chi",
+        "zho": "chi",
+        "ru": "rus",
+    }
+    return aliases.get(code, code or "und")
 
 
 def parse_mkvmerge_json(raw_json: str, file_path: str = "") -> MkvInspection:
@@ -408,6 +420,16 @@ def _is_lossless_audio(track: TrackInfo) -> bool:
     return any(marker in codec_up for marker in LOSSLESS_AUDIO_MARKERS)
 
 
+def _pick_by_quality(candidates: list[TrackInfo], quality: str) -> Optional[TrackInfo]:
+    if not candidates:
+        return None
+    if quality == "lossy":
+        lossy = [t for t in candidates if not _is_lossless_audio(t)]
+        return lossy[0] if lossy else candidates[0]
+    lossless = [t for t in candidates if _is_lossless_audio(t)]
+    return lossless[0] if lossless else candidates[0]
+
+
 def is_pcm_audio(track: TrackInfo) -> bool:
     """Return True if track is an uncompressed PCM/LPCM audio track."""
     if track.track_type != "audio":
@@ -492,89 +514,119 @@ def triage_tracks(
         vt.order_priority = idx
 
     # 2. Audio
-    if profile.audio_strategy == "eng_lossless_plus_jpn":
-        # Movie mode: English lossless (Default) + Japanese (lossless preferred, else lossy) if present
-        eng_audio = [t for t in audio_tracks if _is_english_lang(t.language) and not _has_commentary_hint(t)]
-        eng_lossless = [t for t in eng_audio if _is_lossless_audio(t)]
-        chosen_eng: Optional[TrackInfo] = (
-            eng_lossless[0] if eng_lossless else (eng_audio[0] if eng_audio else (audio_tracks[0] if audio_tracks else None))
-        )
+    p_lang = (profile.audio_primary_lang or "jpn").lower()
+    s_lang = (profile.audio_secondary_lang or "").lower()
+    audio_pool = [
+        t for t in audio_tracks
+        if not (profile.exclude_commentary and _has_commentary_hint(t))
+    ]
+    if not audio_pool and audio_tracks:
+        audio_pool = list(audio_tracks)
 
-        jpn_audio = [t for t in audio_tracks if t.language == "jpn" and not _has_commentary_hint(t)]
-        jpn_lossless = [t for t in jpn_audio if _is_lossless_audio(t)]
-        chosen_jpn: Optional[TrackInfo] = (
-            jpn_lossless[0] if jpn_lossless else (jpn_audio[0] if jpn_audio else None)
-        )
-        if chosen_jpn is not None and chosen_eng is not None and chosen_jpn.track_id == chosen_eng.track_id:
-            chosen_jpn = None
+    if profile.audio_mode == "primary_only" and any(_has_commentary_hint(t) for t in audio_tracks):
+        drift_reasons.append("Commentary/cast/staff audio track hint detected — verify audio selection.")
 
-        if chosen_eng is None:
+    if profile.audio_mode == "all_non_commentary":
+        p_cands = [t for t in audio_pool if t.language == p_lang]
+        default_audio = _pick_by_quality(p_cands, profile.audio_quality) or (audio_pool[0] if audio_pool else None)
+        if not audio_pool:
+            drift_reasons.append("No audio track found.")
+        for idx, at in enumerate(audio_tracks):
+            if at in audio_pool:
+                is_def = default_audio is not None and at.track_id == default_audio.track_id
+                at.keep = True
+                at.default_track = is_def
+                at.role_label = f"Default Audio ({at.language.upper()})" if is_def else f"Audio ({at.language.upper()})"
+                at.order_priority = 0 if is_def else (1 + idx)
+            else:
+                at.keep = False
+                at.default_track = False
+                at.role_label = "Commentary (Dropped)"
+                at.order_priority = 50 + idx
+
+    elif profile.audio_mode == "dual":
+        p_cands = [t for t in audio_pool if t.language == p_lang]
+        chosen_primary = _pick_by_quality(p_cands, profile.audio_quality)
+        if chosen_primary is None and audio_pool:
+            chosen_primary = _pick_by_quality(audio_pool, profile.audio_quality)
+            drift_reasons.append(f"No {p_lang.upper()} audio track found — verify primary audio selection.")
+
+        s_cands = [
+            t for t in audio_pool
+            if s_lang and t.language == s_lang and (chosen_primary is None or t.track_id != chosen_primary.track_id)
+        ]
+        chosen_secondary = _pick_by_quality(s_cands, profile.audio_quality)
+
+        if chosen_primary is None and chosen_secondary is None:
             drift_reasons.append("No audio track found.")
 
         for idx, at in enumerate(audio_tracks):
-            if chosen_eng is not None and at.track_id == chosen_eng.track_id:
+            if chosen_primary is not None and at.track_id == chosen_primary.track_id:
                 at.keep = True
                 at.default_track = True
-                at.role_label = "Main Audio (ENG Lossless)" if _is_lossless_audio(at) else "Main Audio (ENG)"
+                qual_tag = " Lossless" if _is_lossless_audio(at) else ""
+                at.role_label = f"Main Audio ({at.language.upper()}{qual_tag})"
                 at.order_priority = 0
-            elif chosen_jpn is not None and at.track_id == chosen_jpn.track_id:
+            elif chosen_secondary is not None and at.track_id == chosen_secondary.track_id:
                 at.keep = True
                 at.default_track = False
-                at.role_label = "Japanese Audio (Lossless)" if _is_lossless_audio(at) else "Japanese Audio"
+                qual_tag = " Lossless" if _is_lossless_audio(at) else ""
+                at.role_label = f"Secondary Audio ({at.language.upper()}{qual_tag})"
                 at.order_priority = 1
             else:
                 at.keep = False
                 at.default_track = False
                 at.role_label = "Commentary (Dropped)" if _has_commentary_hint(at) else f"Audio ({at.language.upper()})"
                 at.order_priority = 10 + idx
+
     else:
-        # Anime mode: Japanese lossless/PCM preferred
-        if any(_has_commentary_hint(t) for t in audio_tracks):
-            drift_reasons.append("Commentary/cast/staff audio track hint detected — verify audio selection.")
-
-        jpn_audio = [t for t in audio_tracks if t.language == "jpn"]
-        jpn_lossless = [t for t in jpn_audio if _is_lossless_audio(t) and not _has_commentary_hint(t)]
-
+        # "primary_only"
+        p_cands = [t for t in audio_pool if t.language == p_lang]
+        preferred_cands = [
+            t for t in p_cands
+            if (_is_lossless_audio(t) if profile.audio_quality == "lossless" else not _is_lossless_audio(t))
+        ]
         chosen_audio: Optional[TrackInfo] = None
-        if len(jpn_lossless) == 1:
-            chosen_audio = jpn_lossless[0]
-        elif len(jpn_lossless) > 1:
-            chosen_audio = jpn_lossless[0]
+        if len(preferred_cands) == 1:
+            chosen_audio = preferred_cands[0]
+        elif len(preferred_cands) > 1:
+            chosen_audio = preferred_cands[0]
             drift_reasons.append(
-                f"Found {len(jpn_lossless)} Japanese lossless audio tracks — verify which is main vs commentary."
+                f"Found {len(preferred_cands)} {p_lang.upper()} {profile.audio_quality} audio tracks — verify which is main vs commentary."
             )
-        elif len(jpn_audio) == 1:
-            chosen_audio = jpn_audio[0]
+        elif len(p_cands) == 1:
+            chosen_audio = p_cands[0]
             drift_reasons.append(
-                f"No lossless Japanese audio detected (found {chosen_audio.codec}); selected available Japanese track."
+                f"No {profile.audio_quality} {p_lang.upper()} audio detected (found {chosen_audio.codec}); selected available {p_lang.upper()} track."
             )
-        elif len(jpn_audio) > 1:
-            chosen_audio = jpn_audio[0]
-            drift_reasons.append("Multiple lossy Japanese audio tracks found — verify main audio track.")
+        elif len(p_cands) > 1:
+            chosen_audio = p_cands[0]
+            drift_reasons.append(f"Multiple {p_lang.upper()} audio tracks found — verify main audio track.")
         else:
-            if audio_tracks:
-                chosen_audio = audio_tracks[0]
-            drift_reasons.append("No Japanese (jpn) audio track found — manual audio selection required.")
+            if audio_pool:
+                chosen_audio = audio_pool[0]
+            drift_reasons.append(f"No {p_lang.upper()} audio track found — manual audio selection required.")
 
         for idx, at in enumerate(audio_tracks):
             if chosen_audio is not None and at.track_id == chosen_audio.track_id:
                 at.keep = True
                 at.default_track = True
-                at.role_label = "Main Audio (JPN Lossless)" if _is_lossless_audio(at) else "Main Audio"
+                qual_tag = " Lossless" if _is_lossless_audio(at) else ""
+                at.role_label = f"Main Audio ({at.language.upper()}{qual_tag})"
                 at.order_priority = 0
             else:
                 at.keep = False
                 at.default_track = False
-                if _has_commentary_hint(at):
-                    at.role_label = "Commentary (Dropped)"
-                else:
-                    at.role_label = f"Audio ({at.language.upper()})"
+                at.role_label = "Commentary (Dropped)" if _has_commentary_hint(at) else f"Audio ({at.language.upper()})"
                 at.order_priority = 10 + idx
 
     # 3. Subtitles
-    if profile.subtitle_strategy == "movie_standard":
-        eng_subs = [t for t in sub_tracks if _is_english_lang(t.language)]
-        jpn_subs = [t for t in sub_tracks if t.language == "jpn"]
+    sub_p = (profile.subtitle_primary_lang or "eng").lower()
+    sub_s = (profile.subtitle_secondary_lang or "").lower()
+
+    if profile.subtitle_mode == "movie_standard":
+        prim_subs = [t for t in sub_tracks if t.language == sub_p]
+        sec_subs = [t for t in sub_tracks if profile.keep_secondary_subs_non_forced and sub_s and t.language == sub_s and t.language != sub_p]
 
         for st in sub_tracks:
             st.keep = False
@@ -583,123 +635,173 @@ def triage_tracks(
             st.role_label = f"Sub ({st.language.upper()})"
             st.order_priority = 90
 
-        if len(eng_subs) == 1:
-            eng_subs[0].keep = True
-            eng_subs[0].role_label = "English Full"
-            eng_subs[0].order_priority = 15
-            if not eng_subs[0].track_name:
-                eng_subs[0].track_name = "English"
-        elif len(eng_subs) >= 2:
-            if all(s.stats_metric is not None for s in eng_subs):
-                by_size = sorted(eng_subs, key=lambda s: s.stats_metric or 0)
+        if len(prim_subs) == 1:
+            prim_subs[0].keep = True
+            prim_subs[0].role_label = f"{sub_p.upper()} Full"
+            prim_subs[0].order_priority = 15
+            if not prim_subs[0].track_name:
+                prim_subs[0].track_name = sub_p.upper()
+        elif len(prim_subs) >= 2:
+            if all(s.stats_metric is not None for s in prim_subs):
+                by_size = sorted(prim_subs, key=lambda s: s.stats_metric or 0)
                 forced_t = by_size[0]
                 full_t = by_size[-1]
                 forced_t.keep = True
                 forced_t.forced_track = True
-                forced_t.role_label = "English Forced"
+                forced_t.role_label = f"{sub_p.upper()} Forced"
                 forced_t.order_priority = 10
                 if not forced_t.track_name:
-                    forced_t.track_name = "English (Forced)"
+                    forced_t.track_name = f"{sub_p.upper()} (Forced)"
 
                 full_t.keep = True
                 full_t.forced_track = False
-                full_t.role_label = "English Full"
+                full_t.role_label = f"{sub_p.upper()} Full"
                 full_t.order_priority = 15
                 if not full_t.track_name:
-                    full_t.track_name = "English"
+                    full_t.track_name = sub_p.upper()
             else:
-                drift_reasons.append("Movie English subtitles missing stats tags — verify Forced vs Full.")
-                eng_subs[0].keep = True
-                eng_subs[0].role_label = "English Sub (Review)"
-                eng_subs[0].order_priority = 10
+                drift_reasons.append(f"Movie {sub_p.upper()} subtitles missing stats tags — verify Forced vs Full.")
+                prim_subs[0].keep = True
+                prim_subs[0].role_label = f"{sub_p.upper()} Sub (Review)"
+                prim_subs[0].order_priority = 10
 
-        # Anytime Japanese subtitles are included, keep ALL of them (not forced)
-        for j_idx, jt in enumerate(jpn_subs):
+        for j_idx, jt in enumerate(sec_subs):
             jt.keep = True
             jt.default_track = False
             jt.forced_track = False
-            jt.role_label = "Japanese Subtitles"
+            jt.role_label = f"{sub_s.upper()} Subtitles"
             jt.order_priority = 25 + j_idx
             if not jt.track_name:
-                jt.track_name = "Japanese"
+                jt.track_name = sub_s.upper()
+
+    elif profile.subtitle_mode == "keep_all_matching":
+        prim_subs = [t for t in sub_tracks if t.language == sub_p]
+        sec_subs = [t for t in sub_tracks if profile.keep_secondary_subs_non_forced and sub_s and t.language == sub_s and t.language != sub_p]
+        for st in sub_tracks:
+            st.keep = False
+            st.default_track = False
+            st.forced_track = False
+            st.role_label = f"Non-{sub_p.upper()} ({st.language.upper()})"
+            st.order_priority = 90
+        for idx, pt in enumerate(prim_subs):
+            pt.keep = True
+            pt.default_track = idx == 0
+            pt.forced_track = False
+            pt.role_label = f"{sub_p.upper()} Sub #{idx + 1}"
+            pt.order_priority = 10 + idx
+        for idx, st in enumerate(sec_subs):
+            st.keep = True
+            st.default_track = False
+            st.forced_track = False
+            st.role_label = f"{sub_s.upper()} Sub #{idx + 1}"
+            st.order_priority = 30 + idx
+        if not prim_subs and not sec_subs and not is_extra:
+            drift_reasons.append(f"No {sub_p.upper()} subtitle tracks found.")
+
     else:
-        eng_subs = [t for t in sub_tracks if _is_english_lang(t.language)]
-        if not eng_subs:
+        # "anime_subbed" | "anime_dubbed" | "sentai_three_stream"
+        prim_subs = [t for t in sub_tracks if t.language == sub_p]
+        if not prim_subs:
             und_subs = [t for t in sub_tracks if t.language == "und"]
             if und_subs:
-                eng_subs = und_subs
-                drift_reasons.append("Subtitle language marked 'und' (no 'eng') — verify subtitle tracks.")
+                prim_subs = und_subs
+                drift_reasons.append(f"Subtitle language marked 'und' (no '{sub_p}') — verify subtitle tracks.")
 
+        sec_subs = [
+            t for t in sub_tracks
+            if profile.keep_secondary_subs_non_forced and sub_s and t.language == sub_s and t not in prim_subs
+        ]
         for st in sub_tracks:
-            if st not in eng_subs:
+            if st in sec_subs:
+                st.keep = True
+                st.default_track = False
+                st.forced_track = False
+                st.role_label = f"{sub_s.upper()} Subtitles"
+                st.order_priority = 80
+            elif st not in prim_subs:
                 st.keep = False
-                st.role_label = f"Non-ENG ({st.language.upper()})"
+                st.role_label = f"Non-{sub_p.upper()} ({st.language.upper()})"
                 st.order_priority = 90
 
-        if not eng_subs:
+        is_dubbed = profile.subtitle_mode == "anime_dubbed"
+
+        if not prim_subs:
             if not is_extra:
-                drift_reasons.append("No English subtitle tracks found.")
-        elif len(eng_subs) == 1:
-            only = eng_subs[0]
+                drift_reasons.append(f"No {sub_p.upper()} subtitle tracks found.")
+        elif len(prim_subs) == 1:
+            only = prim_subs[0]
             only.keep = True
             only.default_track = True
-            only.forced_track = False
-            only.role_label = "Full Dialogue"
+            only.forced_track = is_dubbed
+            only.role_label = "Signs & Songs (Dub)" if is_dubbed else "Full Dialogue"
             only.order_priority = 10
             if not only.track_name:
-                only.track_name = "Full Dialogue"
-        elif len(eng_subs) == 2:
-            metrics = [s.stats_metric for s in eng_subs]
+                only.track_name = "Signs & Songs" if is_dubbed else "Full Dialogue"
+        elif len(prim_subs) == 2:
+            metrics = [s.stats_metric for s in prim_subs]
             if any(m is None for m in metrics):
                 drift_reasons.append(
-                    "Missing MKV frame/byte statistics on 2 English subtitle tracks — cannot safely auto-detect Full vs Signs."
+                    f"Missing MKV frame/byte statistics on 2 {sub_p.upper()} subtitle tracks — cannot safely auto-detect Full vs Signs."
                 )
-                # Tentative fallback
-                full_t, signs_t = eng_subs[0], eng_subs[1]
+                full_t, signs_t = prim_subs[0], prim_subs[1]
             else:
-                # Largest is Full Dialogue, smaller is Signs & Songs
-                sorted_by_size = sorted(eng_subs, key=lambda s: s.stats_metric or 0, reverse=True)
+                sorted_by_size = sorted(prim_subs, key=lambda s: s.stats_metric or 0, reverse=True)
                 full_t, signs_t = sorted_by_size[0], sorted_by_size[1]
                 full_m = full_t.stats_metric or 0
                 signs_m = signs_t.stats_metric or 0
                 if full_m > 0 and signs_m / full_m >= 0.95:
                     drift_reasons.append(
-                        "Two English subtitle tracks have nearly identical sizes (possible Full + CC/SDH instead of Signs) — review required."
+                        f"Two {sub_p.upper()} subtitle tracks have nearly identical sizes (possible Full + CC/SDH instead of Signs) — review required."
                     )
 
-            full_t.keep = True
-            full_t.default_track = True
-            full_t.forced_track = False
-            full_t.role_label = "Full Dialogue"
-            full_t.order_priority = 10
-            if not full_t.track_name:
-                full_t.track_name = "Full Dialogue"
+            if is_dubbed:
+                signs_t.keep = True
+                signs_t.default_track = True
+                signs_t.forced_track = True
+                signs_t.role_label = "Signs & Songs (Dub)"
+                signs_t.order_priority = 10
+                if not signs_t.track_name:
+                    signs_t.track_name = "Signs & Songs"
 
-            signs_t.keep = keep_signs_and_songs
-            signs_t.default_track = False
-            signs_t.forced_track = True
-            signs_t.role_label = "Signs & Songs" if keep_signs_and_songs else "Signs & Songs (Skipped)"
-            signs_t.order_priority = 20
-            if not signs_t.track_name:
-                signs_t.track_name = "Signs & Songs"
-        elif len(eng_subs) == 3 and profile.subtitle_strategy == "sentai_three_stream":
-            # Sentai expected order: [0] Signs & Songs, [1] Full Dialogue, [2] Closed Captions (CC)
-            metrics = [s.stats_metric for s in eng_subs]
+                full_t.keep = True
+                full_t.default_track = False
+                full_t.forced_track = False
+                full_t.role_label = "Full Dialogue (Alt)"
+                full_t.order_priority = 20
+                if not full_t.track_name:
+                    full_t.track_name = "Full Dialogue"
+            else:
+                full_t.keep = True
+                full_t.default_track = True
+                full_t.forced_track = False
+                full_t.role_label = "Full Dialogue"
+                full_t.order_priority = 10
+                if not full_t.track_name:
+                    full_t.track_name = "Full Dialogue"
+
+                signs_t.keep = keep_signs_and_songs
+                signs_t.default_track = False
+                signs_t.forced_track = True
+                signs_t.role_label = "Signs & Songs" if keep_signs_and_songs else "Signs & Songs (Skipped)"
+                signs_t.order_priority = 20
+                if not signs_t.track_name:
+                    signs_t.track_name = "Signs & Songs"
+        elif len(prim_subs) == 3 and profile.subtitle_mode == "sentai_three_stream":
+            metrics = [s.stats_metric for s in prim_subs]
             if any(m is None for m in metrics):
                 drift_reasons.append(
                     "Sentai 3-stream subtitles missing MKV frame/byte statistics — cannot verify [Signs, Full, CC] order."
                 )
-                signs_t, full_t, cc_t = eng_subs[0], eng_subs[1], eng_subs[2]
+                signs_t, full_t, cc_t = prim_subs[0], prim_subs[1], prim_subs[2]
             else:
                 m0, m1, m2 = metrics[0] or 0, metrics[1] or 0, metrics[2] or 0
-                # Sanity check: stream 0 (Signs) must be clearly smaller (< 65%) than both stream 1 and stream 2
                 if m1 > 0 and m2 > 0 and m0 < 0.65 * min(m1, m2):
-                    signs_t, full_t, cc_t = eng_subs[0], eng_subs[1], eng_subs[2]
+                    signs_t, full_t, cc_t = prim_subs[0], prim_subs[1], prim_subs[2]
                 else:
                     drift_reasons.append(
                         "Sentai 3-stream subtitle sizes do not match [Signs < Full & CC] pattern — manual verification needed."
                     )
-                    sorted_subs = sorted(eng_subs, key=lambda s: s.stats_metric or 0)
+                    sorted_subs = sorted(prim_subs, key=lambda s: s.stats_metric or 0)
                     signs_t, full_t, cc_t = sorted_subs[0], sorted_subs[2], sorted_subs[1]
 
             full_t.keep = True
@@ -724,31 +826,30 @@ def triage_tracks(
             cc_t.role_label = "CC / SDH (Dropped)"
             cc_t.order_priority = 30
         else:
-            # 3 subs on non-Sentai profile OR 4+ subs anywhere
             drift_reasons.append(
-                f"Unexpected number of English subtitle tracks ({len(eng_subs)}) for {profile.name} — manual selection needed."
+                f"Unexpected number of {sub_p.upper()} subtitle tracks ({len(prim_subs)}) for {profile.name} — manual selection needed."
             )
-            if all(s.stats_metric is not None for s in eng_subs):
-                sorted_subs = sorted(eng_subs, key=lambda s: s.stats_metric or 0, reverse=True)
+            if all(s.stats_metric is not None for s in prim_subs):
+                sorted_subs = sorted(prim_subs, key=lambda s: s.stats_metric or 0, reverse=True)
                 full_t = sorted_subs[0]
                 signs_t = sorted_subs[-1]
                 others = sorted_subs[1:-1]
             else:
-                full_t = eng_subs[0]
-                signs_t = eng_subs[1]
-                others = eng_subs[2:]
+                full_t = prim_subs[0]
+                signs_t = prim_subs[1]
+                others = prim_subs[2:]
 
             full_t.keep = True
-            full_t.default_track = True
+            full_t.default_track = not is_dubbed
             full_t.forced_track = False
             full_t.role_label = "Full Dialogue"
-            full_t.order_priority = 10
+            full_t.order_priority = 20 if is_dubbed else 10
 
-            signs_t.keep = keep_signs_and_songs
-            signs_t.default_track = False
+            signs_t.keep = True if is_dubbed else keep_signs_and_songs
+            signs_t.default_track = is_dubbed
             signs_t.forced_track = True
-            signs_t.role_label = "Signs & Songs" if keep_signs_and_songs else "Signs & Songs (Skipped)"
-            signs_t.order_priority = 20
+            signs_t.role_label = "Signs & Songs" if signs_t.keep else "Signs & Songs (Skipped)"
+            signs_t.order_priority = 10 if is_dubbed else 20
 
             for idx, ot in enumerate(others):
                 ot.keep = False
@@ -763,7 +864,7 @@ def triage_tracks(
             f"got {signature[0]} audio / {signature[1]} subs)."
         )
 
-    # Order tracks: Video -> Audio -> Subtitles (Full Dialogue first, then Signs & Songs)
+    # Order tracks: Video -> Audio -> Subtitles
     ordered = (
         sorted(video_tracks, key=lambda t: (t.order_priority, t.track_id))
         + sorted(audio_tracks, key=lambda t: (t.order_priority, t.track_id))
@@ -776,6 +877,94 @@ def triage_tracks(
         drift_reasons=drift_reasons,
         signature=signature,
     )
+
+
+def build_track_override_template(
+    container_tracks: list[TrackInfo],
+    approved_tracks: list[TrackInfo],
+) -> list[dict]:
+    """Capture user's approved track selections, flags, names, and order keyed by (track_type, idx_in_type)."""
+    pos_by_id: dict[int, tuple[str, int]] = {}
+    type_counts: dict[str, int] = {}
+    for tr in sorted(container_tracks, key=lambda t: t.track_id):
+        idx = type_counts.get(tr.track_type, 0)
+        type_counts[tr.track_type] = idx + 1
+        pos_by_id[tr.track_id] = (tr.track_type, idx)
+
+    template: list[dict] = []
+    for ap in approved_tracks:
+        pos = pos_by_id.get(ap.track_id)
+        if pos is None:
+            continue
+        template.append(
+            {
+                "pos": pos,
+                "keep": ap.keep,
+                "default_track": ap.default_track,
+                "forced_track": ap.forced_track,
+                "track_name": ap.track_name,
+                "role_label": ap.role_label,
+            }
+        )
+    return template
+
+
+def apply_learned_track_override(
+    container_tracks: list[TrackInfo],
+    template: list[dict],
+) -> list[TrackInfo]:
+    """Apply a previously approved track template onto a new MKV with matching track signature."""
+    by_pos: dict[tuple[str, int], TrackInfo] = {}
+    type_counts: dict[str, int] = {}
+    for tr in sorted(container_tracks, key=lambda t: t.track_id):
+        idx = type_counts.get(tr.track_type, 0)
+        type_counts[tr.track_type] = idx + 1
+        by_pos[(tr.track_type, idx)] = tr
+
+    ordered: list[TrackInfo] = []
+    used_ids: set[int] = set()
+    for entry in template:
+        pos = tuple(entry["pos"])
+        src = by_pos.get(pos)
+        if src is None:
+            continue
+        used_ids.add(src.track_id)
+        ordered.append(
+            TrackInfo(
+                track_id=src.track_id,
+                track_type=src.track_type,
+                codec=src.codec,
+                language=src.language,
+                track_name=str(entry.get("track_name", src.track_name)),
+                default_track=bool(entry.get("default_track", False)),
+                forced_track=bool(entry.get("forced_track", False)),
+                num_frames=src.num_frames,
+                num_bytes=src.num_bytes,
+                keep=bool(entry.get("keep", False)),
+                role_label=str(entry.get("role_label", "")),
+                order_priority=len(ordered),
+            )
+        )
+
+    for tr in sorted(container_tracks, key=lambda t: t.track_id):
+        if tr.track_id not in used_ids:
+            ordered.append(
+                TrackInfo(
+                    track_id=tr.track_id,
+                    track_type=tr.track_type,
+                    codec=tr.codec,
+                    language=tr.language,
+                    track_name=tr.track_name,
+                    default_track=False,
+                    forced_track=False,
+                    num_frames=tr.num_frames,
+                    num_bytes=tr.num_bytes,
+                    keep=False,
+                    role_label=tr.role_label,
+                    order_priority=len(ordered),
+                )
+            )
+    return ordered
 
 
 def find_mpls_split_chapters(

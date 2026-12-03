@@ -14,7 +14,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from config_manager import AppConfig, ConfigManager, get_profile
+from config_manager import (
+    AppConfig,
+    ConfigManager,
+    ProfileManager,
+    PublisherProfile,
+    get_profile,
+    neutral_default_movie_root,
+    neutral_default_tv_root,
+)
 from makemkv_backend import (
     DiscTitle,
     build_rip_cmd,
@@ -33,8 +41,10 @@ from metadata_backend import (
 from mkvmerge_backend import (
     ChapterInfo,
     TrackInfo,
+    apply_learned_track_override,
     build_ffmpeg_pcm_to_flac_cmd,
     build_mkvmerge_cmd,
+    build_track_override_template,
     cleanup_temp_parts,
     collect_and_rename_extra_output,
     collect_and_rename_movie_output,
@@ -81,7 +91,7 @@ class TestConfigManager(unittest.TestCase):
                 output_dir=r"E:\Anime",
                 keep_signs_and_songs=False,
                 convert_pcm_to_flac=True,
-                active_profile="Sentai",
+                active_profile="Individual Episodes — Drop CC (e.g. Sentai)",
                 force_manual_review=True,
                 last_series_title="Cowboy Bebop",
                 last_season=2,
@@ -97,7 +107,7 @@ class TestConfigManager(unittest.TestCase):
             self.assertEqual(loaded.output_dir, cfg.output_dir)
             self.assertFalse(loaded.keep_signs_and_songs)
             self.assertTrue(loaded.convert_pcm_to_flac)
-            self.assertEqual(loaded.active_profile, "Sentai")
+            self.assertEqual(loaded.active_profile, "Individual Episodes — Drop CC (e.g. Sentai)")
             self.assertTrue(loaded.force_manual_review)
             self.assertEqual(loaded.last_series_title, "Cowboy Bebop")
             self.assertEqual(loaded.last_season, 2)
@@ -676,6 +686,136 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertIn("//192.168.1.50/Anime", sn["docker_compose"])
         self.assertIn("vers=3.0,uid=1000,gid=1000", sn["fstab"])
         self.assertIn("sudo mount -t cifs", sn["mount_cmd"])
+
+    def test_v22_legacy_profile_migration_neutral_defaults_and_profile_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prof_mgr = ProfileManager(tmp_path / "profiles.json")
+
+            # Fresh install without config.json gets neutral Videos/Anime & Videos/Movies + starter profile
+            fresh_cfg = ConfigManager(tmp_path / "missing_config.json", profile_manager=prof_mgr).load()
+            self.assertEqual(fresh_cfg.anime_tv_root, neutral_default_tv_root())
+            self.assertEqual(fresh_cfg.movie_root, neutral_default_movie_root())
+            self.assertEqual(fresh_cfg.active_profile, "General TV — Dual Audio (Starter)")
+            self.assertFalse(fresh_cfg.first_run_completed)
+
+            # Existing config.json preserves Z:\ / Y:\ and migrates legacy profile names automatically
+            legacy_cfg_path = tmp_path / "config.json"
+            legacy_cfg_path.write_text(
+                json.dumps(
+                    {
+                        "anime_tv_root": "Z:\\",
+                        "movie_root": "Y:\\",
+                        "active_profile": "Sentai",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            migrated = ConfigManager(legacy_cfg_path, profile_manager=prof_mgr).load()
+            self.assertEqual(migrated.anime_tv_root, "Z:\\")
+            self.assertEqual(migrated.movie_root, "Y:\\")
+            self.assertEqual(migrated.active_profile, "Individual Episodes — Drop CC (e.g. Sentai)")
+            self.assertTrue(migrated.first_run_completed)
+
+            # Custom profile save / reload / export / import / delete
+            custom = PublisherProfile(
+                name="My Spanish Dubbed",
+                description="Keep Spanish lossy + Signs",
+                built_in=False,
+                audio_mode="dual",
+                audio_primary_lang="spa",
+                audio_secondary_lang="jpn",
+                audio_quality="lossy",
+                subtitle_primary_lang="spa",
+                subtitle_mode="anime_dubbed",
+            )
+            prof_mgr.save_custom(custom)
+            reloaded = ProfileManager(tmp_path / "profiles.json")
+            self.assertIn("My Spanish Dubbed", reloaded.custom_profiles)
+            self.assertIn("SPA (Default) + JPN", reloaded.get("My Spanish Dubbed").summary_text())
+
+            export_file = tmp_path / "exported.json"
+            reloaded.export_profile("My Spanish Dubbed", export_file)
+            reloaded.delete_custom("My Spanish Dubbed")
+            self.assertNotIn("My Spanish Dubbed", reloaded.custom_profiles)
+
+            imported = reloaded.import_profile(export_file)
+            self.assertEqual(imported.name, "My Spanish Dubbed")
+            self.assertEqual(imported.audio_quality, "lossy")
+
+    def test_v22_generalized_audio_sub_modes_and_apply_to_rest_of_disc(self) -> None:
+        tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="TrueHD", language="eng"),
+            TrackInfo(track_id=2, track_type="audio", codec="AC-3", language="eng"),
+            TrackInfo(track_id=3, track_type="audio", codec="FLAC", language="jpn"),
+            TrackInfo(track_id=4, track_type="audio", codec="AC-3", language="eng", track_name="Director Commentary"),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="eng", num_frames=45),
+            TrackInfo(track_id=6, track_type="subtitles", codec="PGS", language="eng", num_frames=450),
+        ]
+
+        # Test Anime Dubbed + Prefer Lossy
+        dub_prof = PublisherProfile(
+            name="Dubbed Lossy",
+            description="",
+            built_in=False,
+            audio_mode="dual",
+            audio_primary_lang="eng",
+            audio_secondary_lang="jpn",
+            audio_quality="lossy",
+            exclude_commentary=True,
+            subtitle_primary_lang="eng",
+            subtitle_mode="anime_dubbed",
+        )
+        res = triage_tracks(tracks, dub_prof, keep_signs_and_songs=True)
+        by_id = {t.track_id: t for t in res.tracks}
+        # AC-3 ENG (lossy) chosen as Default, FLAC JPN secondary, Commentary dropped
+        self.assertTrue(by_id[2].keep and by_id[2].default_track)
+        self.assertTrue(by_id[3].keep and not by_id[3].default_track)
+        self.assertFalse(by_id[1].keep)
+        self.assertFalse(by_id[4].keep)
+        # Dubbed subs: Signs (45 frames) is Default+Forced, Full (450 frames) is non-default
+        self.assertTrue(by_id[5].keep and by_id[5].default_track and by_id[5].forced_track)
+        self.assertTrue(by_id[6].keep and not by_id[6].default_track and not by_id[6].forced_track)
+
+        # Test keep_all_non_commentary + keep_all_matching
+        all_prof = PublisherProfile(
+            name="Archival",
+            description="",
+            built_in=False,
+            audio_mode="all_non_commentary",
+            audio_primary_lang="jpn",
+            audio_quality="lossless",
+            exclude_commentary=True,
+            subtitle_primary_lang="eng",
+            subtitle_mode="keep_all_matching",
+        )
+        res_all = triage_tracks(tracks, all_prof, keep_signs_and_songs=True)
+        by_id_all = {t.track_id: t for t in res_all.tracks}
+        self.assertTrue(by_id_all[1].keep and by_id_all[2].keep and by_id_all[3].keep and by_id_all[3].default_track)
+        self.assertFalse(by_id_all[4].keep)  # commentary dropped
+        self.assertTrue(by_id_all[5].keep and by_id_all[6].keep)
+
+        # Test "Apply track choices to remaining matching titles on this disc"
+        approved = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", keep=True, default_track=True),
+            TrackInfo(track_id=3, track_type="audio", codec="FLAC", language="jpn", keep=True, default_track=True, track_name="JPN"),
+            TrackInfo(track_id=6, track_type="subtitles", codec="PGS", language="eng", keep=True, default_track=True, track_name="Dialogue"),
+        ]
+        tmpl = build_track_override_template(tracks, approved)
+        ep2_tracks = [
+            TrackInfo(track_id=10, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=11, track_type="audio", codec="TrueHD", language="eng"),
+            TrackInfo(track_id=12, track_type="audio", codec="AC-3", language="eng"),
+            TrackInfo(track_id=13, track_type="audio", codec="FLAC", language="jpn"),
+            TrackInfo(track_id=14, track_type="audio", codec="AC-3", language="eng"),
+            TrackInfo(track_id=15, track_type="subtitles", codec="PGS", language="eng", num_frames=50),
+            TrackInfo(track_id=16, track_type="subtitles", codec="PGS", language="eng", num_frames=500),
+        ]
+        applied = apply_learned_track_override(ep2_tracks, tmpl)
+        kept_ids = [t.track_id for t in applied if t.keep]
+        self.assertEqual(kept_ids, [10, 13, 16])
+        self.assertEqual(next(t for t in applied if t.track_id == 16).track_name, "Dialogue")
 
 
 if __name__ == "__main__":
