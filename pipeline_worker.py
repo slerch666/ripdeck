@@ -152,33 +152,43 @@ class PostProcessItem:
 # ------------------------------------------------------------------ Scan & Lookup Workers
 
 
+def _terminate_worker_proc(cancel_event: threading.Event, proc: Optional[subprocess.Popen[str]]) -> None:
+    """Signal cancellation and terminate/kill the active scan subprocess if still running."""
+    cancel_event.set()
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 class DriveScanWorker(QThread):
     """Runs makemkvcon64 -r info disc:9999 in the background."""
 
     drives_found = Signal(list)
+    cancelled = Signal()
     log_line = Signal(str)
     error_occurred = Signal(str)
 
-    def __init__(self, makemkv_exe: str, parent=None) -> None:
+    def __init__(self, makemkv_exe: str, noscan: bool = False, parent=None) -> None:
         super().__init__(parent)
         self.makemkv_exe = makemkv_exe
+        self.noscan = noscan
         self.cancel_event = threading.Event()
         self._proc: Optional[subprocess.Popen[str]] = None
 
     def cancel(self) -> None:
-        self.cancel_event.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
+        _terminate_worker_proc(self.cancel_event, self._proc)
 
     def _set_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
         self._proc = proc
 
     def run(self) -> None:
         try:
-            cmd = build_scan_drives_cmd(self.makemkv_exe)
+            cmd = build_scan_drives_cmd(self.makemkv_exe, noscan=self.noscan)
             self.log_line.emit(f"Running: {' '.join(cmd)}")
             rc, out = run_makemkv_command(
                 cmd,
@@ -187,6 +197,7 @@ class DriveScanWorker(QThread):
                 process_callback=self._set_proc,
             )
             if self.cancel_event.is_set() or rc == -1:
+                self.cancelled.emit()
                 return
             drives: list[OpticalDrive] = parse_drives(out)
             if rc != 0 and not drives:
@@ -198,10 +209,11 @@ class DriveScanWorker(QThread):
 
 
 class DiscInfoWorker(QThread):
-    """Runs makemkvcon64 -r info disc:<N> in the background."""
+    """Runs makemkvcon64 -r --noscan info disc:<N> in the background."""
 
     disc_scanned = Signal(str, list)  # disc_name, list[DiscTitle]
     progress_updated = Signal(int, str)
+    cancelled = Signal()
     log_line = Signal(str)
     error_occurred = Signal(str)
 
@@ -213,12 +225,7 @@ class DiscInfoWorker(QThread):
         self._proc: Optional[subprocess.Popen[str]] = None
 
     def cancel(self) -> None:
-        self.cancel_event.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
+        _terminate_worker_proc(self.cancel_event, self._proc)
 
     def _set_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
         self._proc = proc
@@ -239,7 +246,7 @@ class DiscInfoWorker(QThread):
                 process_callback=self._set_proc,
             )
             if self.cancel_event.is_set() or rc == -1:
-                self.error_occurred.emit("Disc scan cancelled.")
+                self.cancelled.emit()
                 return
             disc_name, titles = parse_disc_info(out)
             if rc != 0 and not titles:

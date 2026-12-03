@@ -371,12 +371,16 @@ def select_recommended_titles(
     return [], False
 
 
-def build_scan_drives_cmd(makemkv_exe: str) -> list[str]:
-    return [makemkv_exe, "-r", "info", "disc:9999"]
+def build_scan_drives_cmd(makemkv_exe: str, noscan: bool = False) -> list[str]:
+    cmd = [makemkv_exe, "-r"]
+    if noscan:
+        cmd.append("--noscan")
+    cmd.extend(["info", "disc:9999"])
+    return cmd
 
 
 def build_scan_disc_cmd(makemkv_exe: str, disc_spec: str) -> list[str]:
-    return [makemkv_exe, "-r", "--progress=-same", "info", disc_spec]
+    return [makemkv_exe, "-r", "--noscan", "--progress=-same", "info", disc_spec]
 
 
 def build_rip_cmd(
@@ -386,7 +390,7 @@ def build_rip_cmd(
     output_dir: str | Path,
     profile_path: str = "",
 ) -> list[str]:
-    cmd = [makemkv_exe, "-r", "--progress=-same"]
+    cmd = [makemkv_exe, "-r", "--noscan", "--progress=-same"]
     if profile_path and profile_path.strip():
         cmd.append(f"--profile={profile_path.strip()}")
     cmd.extend(["mkv", disc_spec, str(title_id), str(output_dir)])

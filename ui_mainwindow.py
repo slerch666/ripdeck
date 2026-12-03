@@ -258,6 +258,27 @@ QProgressBar#processBar::chunk {
     background-color: #10b981;
     border-radius: 4px;
 }
+QFrame#scanBar {
+    background-color: #182030;
+    border: 1px solid #2b4166;
+    border-radius: 5px;
+}
+QFrame#scanBar QLabel {
+    background-color: transparent;
+    color: #bae6fd;
+    font-weight: 600;
+}
+QProgressBar#scanProgressBar {
+    background-color: #11141a;
+    border: 1px solid #2b4166;
+    border-radius: 4px;
+    height: 16px;
+    font-size: 11px;
+}
+QProgressBar#scanProgressBar::chunk {
+    background-color: #0284c7;
+    border-radius: 3px;
+}
 QFrame#reviewBanner {
     background-color: #36260b;
     border: 1px solid #d97706;
@@ -1689,6 +1710,30 @@ class MainWindow(QMainWindow):
         drive_row.addWidget(self.start_btn)
         tab_a_layout.addLayout(drive_row)
 
+        self.scan_bar_frame = QFrame()
+        self.scan_bar_frame.setObjectName("scanBar")
+        self.scan_bar_frame.setVisible(False)
+        scan_bar_layout = QHBoxLayout(self.scan_bar_frame)
+        scan_bar_layout.setContentsMargins(8, 4, 8, 4)
+        scan_bar_layout.setSpacing(10)
+
+        self.scan_status_label = QLabel("")
+        scan_bar_layout.addWidget(self.scan_status_label, 1)
+
+        self.scan_progress_bar = QProgressBar()
+        self.scan_progress_bar.setObjectName("scanProgressBar")
+        self.scan_progress_bar.setRange(0, 0)
+        self.scan_progress_bar.setFixedHeight(16)
+        self.scan_progress_bar.setMinimumWidth(180)
+        self.scan_progress_bar.setMaximumWidth(280)
+        scan_bar_layout.addWidget(self.scan_progress_bar)
+
+        self.cancel_scan_btn = QPushButton("Cancel Scan")
+        self.cancel_scan_btn.setObjectName("dangerBtn")
+        self.cancel_scan_btn.clicked.connect(self._cancel_active_scan)
+        scan_bar_layout.addWidget(self.cancel_scan_btn)
+        tab_a_layout.addWidget(self.scan_bar_frame)
+
         self.disc_badge_label = QLabel("")
         self.disc_badge_label.setStyleSheet("color: #93c5fd; font-size: 12px; font-weight: 600;")
         self.disc_badge_label.setVisible(False)
@@ -2742,16 +2787,82 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "MKVToolNix Not Found", f"mkvmerge.exe not found at:\n{self.config.mkvmerge_path}\n\nOpen Settings to configure.")
         return False
 
+    def _show_scan_bar(self, message: str, determinate: bool = False, pct: int = 0) -> None:
+        self.scan_status_label.setText(message)
+        if determinate:
+            if self.scan_progress_bar.maximum() == 0:
+                self.scan_progress_bar.setRange(0, 100)
+            self.scan_progress_bar.setValue(max(0, min(100, pct)))
+        else:
+            if self.scan_progress_bar.maximum() != 0:
+                self.scan_progress_bar.setRange(0, 0)
+        self.cancel_scan_btn.setEnabled(True)
+        self.scan_bar_frame.setVisible(True)
+
+    def _hide_scan_bar_if_idle(self) -> None:
+        drive_busy = bool(self._drive_worker and self._drive_worker.isRunning())
+        disc_busy = bool(self._disc_worker and self._disc_worker.isRunning())
+        if not drive_busy and not disc_busy:
+            self.scan_bar_frame.setVisible(False)
+
+    def _restore_scan_buttons(self) -> None:
+        drive_busy = bool(self._drive_worker and self._drive_worker.isRunning())
+        disc_busy = bool(self._disc_worker and self._disc_worker.isRunning())
+        any_busy = drive_busy or disc_busy
+        self.detect_drives_btn.setText("Detecting..." if drive_busy else "Detect Drives")
+        self.detect_drives_btn.setEnabled(not any_busy)
+        self.scan_disc_btn.setText("Scanning..." if disc_busy else "Scan Disc")
+        self.scan_disc_btn.setEnabled(not any_busy)
+        self._refresh_rip_footer()
+
+    def _cancel_active_scan(self) -> None:
+        if self._disc_worker and self._disc_worker.isRunning():
+            self._disc_worker.cancel()
+        if self._drive_worker and self._drive_worker.isRunning():
+            self._drive_worker.cancel()
+        self.scan_status_label.setText("Cancelling scan...")
+        self.cancel_scan_btn.setEnabled(False)
+        self.append_log("[scan] Cancelling active scan...")
+
+    def _on_scan_cancelled(self, label: str) -> None:
+        self.append_log(f"[scan] {label} cancelled.")
+        self._restore_scan_buttons()
+        self.scan_bar_frame.setVisible(False)
+
+    def _on_drive_scan_finished(self) -> None:
+        self._drive_worker = None
+        self._restore_scan_buttons()
+        self._hide_scan_bar_if_idle()
+
+    def _on_disc_scan_finished(self) -> None:
+        self._disc_worker = None
+        self._restore_scan_buttons()
+        self._hide_scan_bar_if_idle()
+
+    def _on_disc_scan_progress(self, disc_spec: str, pct: int, status: str) -> None:
+        if pct > 0:
+            self._show_scan_bar(f"[{disc_spec}] {status}", determinate=True, pct=pct)
+        else:
+            self._show_scan_bar(f"[{disc_spec}] {status}", determinate=False)
+
     def _start_drive_scan(self) -> None:
         if not self._ensure_makemkv_exists():
             return
+        if (self._drive_worker and self._drive_worker.isRunning()) or (self._disc_worker and self._disc_worker.isRunning()):
+            return
+        use_noscan = bool(self.queue_manager.busy_drives())
+        self.detect_drives_btn.setText("Detecting...")
         self.detect_drives_btn.setEnabled(False)
-        self.rip_status_label.setText("Detecting optical drives...")
-        self._drive_worker = DriveScanWorker(self.config.makemkv_path, self)
+        self.scan_disc_btn.setEnabled(False)
+        msg = "Detecting optical drives... (safe multi-drive mode)" if use_noscan else "Detecting optical drives..."
+        self._show_scan_bar(msg, determinate=False)
+
+        self._drive_worker = DriveScanWorker(self.config.makemkv_path, noscan=use_noscan, parent=self)
         self._drive_worker.log_line.connect(self.append_log)
         self._drive_worker.drives_found.connect(self._on_drives_found)
+        self._drive_worker.cancelled.connect(lambda: self._on_scan_cancelled("Drive detection"))
         self._drive_worker.error_occurred.connect(self._on_scan_error)
-        self._drive_worker.finished.connect(lambda: self.detect_drives_btn.setEnabled(True))
+        self._drive_worker.finished.connect(self._on_drive_scan_finished)
         self._drive_worker.start()
 
     def _on_drives_found(self, drives: list[OpticalDrive]) -> None:
@@ -2763,7 +2874,10 @@ class MainWindow(QMainWindow):
                 self.drive_combo.addItem("disc:0", "disc:0")
                 self.drive_combo.addItem("disc:1", "disc:1")
                 self._active_drive_spec = "disc:0"
-                self.rip_status_label.setText("No optical drives reported; using default disc:0 / disc:1.")
+                self.append_log("[scan] No optical drives reported; using default disc:0 / disc:1.")
+                if self._active_drive_spec not in self.drive_states:
+                    self.disc_badge_label.setText("No optical drives reported — using default disc:0 / disc:1.")
+                    self.disc_badge_label.setVisible(True)
                 return
 
             busy = self.queue_manager.busy_drives()
@@ -2780,10 +2894,15 @@ class MainWindow(QMainWindow):
         self._on_busy_drives_changed(self.queue_manager.busy_drives())
         if self._active_drive_spec in self.drive_states:
             self._restore_drive_state(self.drive_states[self._active_drive_spec])
-        self.rip_status_label.setText(f"Found {len(drives)} optical drive(s).")
+        else:
+            self.disc_badge_label.setText(f"Found {len(drives)} optical drive(s) — select a drive and click Scan Disc.")
+            self.disc_badge_label.setVisible(True)
+        self.append_log(f"[scan] Found {len(drives)} optical drive(s).")
 
     def _start_disc_scan(self) -> None:
         if not self._ensure_makemkv_exists():
+            return
+        if (self._disc_worker and self._disc_worker.isRunning()) or (self._drive_worker and self._drive_worker.isRunning()):
             return
         disc_spec = str(self.drive_combo.currentData() or "disc:0")
         if self.queue_manager.is_drive_busy(disc_spec):
@@ -2803,17 +2922,20 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 return
 
+        self.scan_disc_btn.setText("Scanning...")
         self.scan_disc_btn.setEnabled(False)
-        self.rip_status_label.setText(f"[{disc_spec}] Scanning disc...")
-        self.rip_progress_bar.setValue(0)
+        self.detect_drives_btn.setEnabled(False)
+        self._show_scan_bar(f"[{disc_spec}] Opening disc...", determinate=False)
+
         self._disc_worker = DiscInfoWorker(self.config.makemkv_path, disc_spec, self)
         self._disc_worker.log_line.connect(self.append_log)
         self._disc_worker.progress_updated.connect(
-            lambda pct, st, ds=disc_spec: (self.rip_progress_bar.setValue(pct), self.rip_status_label.setText(f"[{ds}] {st}"))
+            lambda pct, st, ds=disc_spec: self._on_disc_scan_progress(ds, pct, st)
         )
         self._disc_worker.disc_scanned.connect(lambda name, titles, ds=disc_spec: self._on_disc_scanned(ds, name, titles))
+        self._disc_worker.cancelled.connect(lambda ds=disc_spec: self._on_scan_cancelled(f"Disc scan ({ds})"))
         self._disc_worker.error_occurred.connect(self._on_scan_error)
-        self._disc_worker.finished.connect(lambda: self.scan_disc_btn.setEnabled(True))
+        self._disc_worker.finished.connect(self._on_disc_scan_finished)
         self._disc_worker.start()
 
     def _default_role_for_title(self, title: DiscTitle) -> str:
@@ -2888,22 +3010,20 @@ class MainWindow(QMainWindow):
             badge_parts.append(f"Disc {parsed.disc_number}")
         if parsed.raw_label:
             badge_parts.append(f"Raw: {parsed.raw_label}")
-        if badge_parts:
-            self.disc_badge_label.setText("Detected: " + "  •  ".join(badge_parts))
-            self.disc_badge_label.setVisible(True)
-        else:
-            self.disc_badge_label.setVisible(False)
+        badge_parts.append(f"{len(titles)} title(s)")
+        self.disc_badge_label.setText("Detected: " + "  •  ".join(badge_parts))
+        self.disc_badge_label.setVisible(True)
 
         self._auto_suggest_start_episode()
         self._auto_select_titles()
         self.drive_states[disc_spec] = DriveScanState(disc_spec=disc_spec, disc_name=disc_name)
         self._save_current_drive_state(disc_spec)
         self._save_ui_prefs()
-        self.rip_status_label.setText(f"[{disc_spec}] Scanned {disc_name or 'Disc'}: {len(titles)} title(s) found.")
+        self.append_log(f"[scan] [{disc_spec}] Scanned {disc_name or 'Disc'}: {len(titles)} title(s) found.")
 
     def _on_scan_error(self, msg: str) -> None:
+        self.scan_bar_frame.setVisible(False)
         self.append_log(f"[error] {msg}")
-        self.rip_status_label.setText(msg)
         QMessageBox.warning(self, "Scan Error", msg)
 
     def _auto_select_titles(self) -> None:
@@ -3149,7 +3269,11 @@ class MainWindow(QMainWindow):
         )
         self.queue_manager.enqueue_disc_batch(batch)
         self.append_log(f"[queue] Started rip on {disc_spec} ({len(jobs)} title(s)) -> {main_out_dir}")
-        self.rip_status_label.setText(f"[{disc_spec}] Queued {len(jobs)} title(s). Ready to scan another drive!")
+        self.disc_badge_label.setText(
+            f"Queued {len(jobs)} title(s) from {disc_spec} — switch to an idle drive to scan another disc."
+        )
+        self.disc_badge_label.setVisible(True)
+        self._refresh_rip_footer()
 
     # ------------------------------------------------------------------ Tab 2: Review Queue
 

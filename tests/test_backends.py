@@ -26,6 +26,8 @@ from config_manager import (
 from makemkv_backend import (
     DiscTitle,
     build_rip_cmd,
+    build_scan_disc_cmd,
+    build_scan_drives_cmd,
     parse_disc_info,
     parse_drives,
     parse_mpls_playitem_durations_ns,
@@ -188,6 +190,7 @@ class TestMakeMKVBackend(unittest.TestCase):
             [
                 "makemkvcon64.exe",
                 "-r",
+                "--noscan",
                 "--progress=-same",
                 "--profile=C:\\custom.mmcp.xml",
                 "mkv",
@@ -195,6 +198,20 @@ class TestMakeMKVBackend(unittest.TestCase):
                 "2",
                 r"C:\staging",
             ],
+        )
+
+    def test_build_scan_cmds_noscan_flags(self) -> None:
+        self.assertEqual(
+            build_scan_disc_cmd("makemkvcon64.exe", "disc:1"),
+            ["makemkvcon64.exe", "-r", "--noscan", "--progress=-same", "info", "disc:1"],
+        )
+        self.assertEqual(
+            build_scan_drives_cmd("makemkvcon64.exe"),
+            ["makemkvcon64.exe", "-r", "info", "disc:9999"],
+        )
+        self.assertEqual(
+            build_scan_drives_cmd("makemkvcon64.exe", noscan=True),
+            ["makemkvcon64.exe", "-r", "--noscan", "info", "disc:9999"],
         )
 
 
