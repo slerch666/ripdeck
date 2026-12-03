@@ -117,10 +117,14 @@ def main(argv: list[str] | None = None) -> int:
             DiscTitle(title_id=2, duration_seconds=1440, duration_str="0:24:00", size_bytes=4_000_000_000, chapter_count=5),
         ]
         window._on_disc_scanned("disc:0", "TOJIMA_DISC_3", d3_titles)
-        window._on_disc_scanned("disc:1", "TOJIMA_DISC_4", d4_titles)
-        window.drive_combo.setCurrentIndex(0)
         assert window._active_drive_spec == "disc:0"
         assert window.titles_table.rowCount() == 2
+        window._on_disc_scanned("disc:1", "TOJIMA_DISC_4", d4_titles)
+        assert window._active_drive_spec == "disc:0"
+        assert window.titles_table.rowCount() == 2
+        assert "disc:1" in window.drive_states
+        assert "[Scanned]" in window.drive_combo.itemText(1)
+        assert window.scan_all_btn is not None
         window._on_busy_drives_changed({"disc:0"})
         assert window._active_drive_spec == "disc:1"
         assert len(window.disc_titles) == 3

@@ -2561,7 +2561,8 @@ class MainWindow(QMainWindow):
         self._updating_tables = False
         self._switching_drive = False
         self._drive_worker: Optional[DriveScanWorker] = None
-        self._disc_worker: Optional[DiscInfoWorker] = None
+        self._disc_workers: dict[str, DiscInfoWorker] = {}
+        self._scan_progress_map: dict[str, tuple[int, str]] = {}
         self._inspect_worker: Optional[MkvInspectWorker] = None
         self._meta_worker: Optional[MetadataLookupWorker] = None
         self._meta_target_mode: str = "mode_a"
@@ -2604,6 +2605,11 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(400, self._start_drive_scan)
 
     def closeEvent(self, event) -> None:
+        if self._drive_worker and self._drive_worker.isRunning():
+            self._drive_worker.cancel()
+        for worker in list(self._disc_workers.values()):
+            if worker and worker.isRunning():
+                worker.cancel()
         self.queue_manager.shutdown()
         super().closeEvent(event)
 
@@ -2730,6 +2736,11 @@ class MainWindow(QMainWindow):
         self.scan_disc_btn.setObjectName("primaryBtn")
         self.scan_disc_btn.clicked.connect(self._start_disc_scan)
         drive_row.addWidget(self.scan_disc_btn)
+
+        self.scan_all_btn = QPushButton("Scan All")
+        self.scan_all_btn.setToolTip("Scan all idle drives with loaded discs in parallel (staggered by 1.5s)")
+        self.scan_all_btn.clicked.connect(self._start_scan_all_drives)
+        drive_row.addWidget(self.scan_all_btn)
         tab_a_layout.addLayout(drive_row)
 
         self.scan_bar_frame = QFrame()
@@ -3627,22 +3638,41 @@ class MainWindow(QMainWindow):
         else:
             self.queued_max_episodes.pop(key, None)
 
-    def _on_busy_drives_changed(self, busy_drives: set[str]) -> None:
+    def _active_scanning_drives(self) -> set[str]:
+        return {spec for spec, w in self._disc_workers.items() if w is not None and w.isRunning()}
+
+    def _refresh_drive_combo_labels(self, busy_drives: Optional[set[str]] = None) -> None:
+        busy = busy_drives if busy_drives is not None else self.queue_manager.busy_drives()
+        scanning = self._active_scanning_drives()
         model = self.drive_combo.model()
         if isinstance(model, QStandardItemModel):
             for idx in range(self.drive_combo.count()):
                 spec = str(self.drive_combo.itemData(idx) or "")
                 base_label = self._drive_base_label(spec)
                 item = model.item(idx)
-                if spec in busy_drives:
+                if spec in busy:
                     self.drive_combo.setItemText(idx, f"{base_label}  [BUSY: Ripping]")
                     if item:
                         item.setEnabled(False)
+                elif spec in scanning:
+                    pct, _ = self._scan_progress_map.get(spec, (0, ""))
+                    tag = f"[Scanning {pct}%]" if pct > 0 else "[Scanning...]"
+                    self.drive_combo.setItemText(idx, f"{base_label}  {tag}")
+                    if item:
+                        item.setEnabled(True)
+                elif spec in self.drive_states:
+                    self.drive_combo.setItemText(idx, f"{base_label}  [Scanned]")
+                    if item:
+                        item.setEnabled(True)
                 else:
                     self.drive_combo.setItemText(idx, base_label)
                     if item:
                         item.setEnabled(True)
+                if spec not in busy:
                     self._active_drive_statuses.pop(spec, None)
+
+    def _on_busy_drives_changed(self, busy_drives: set[str]) -> None:
+        self._refresh_drive_combo_labels(busy_drives)
 
         cur_spec = str(self.drive_combo.currentData() or "")
         if cur_spec in busy_drives:
@@ -3654,11 +3684,13 @@ class MainWindow(QMainWindow):
                         self._switch_to_drive(idle_spec, force=True)
                     break
 
+        self._restore_scan_buttons()
         self._refresh_rip_footer()
 
     def _on_drive_cleared(self, disc_spec: str) -> None:
         self.drive_states.pop(disc_spec, None)
         self._drive_series_map.pop(disc_spec, None)
+        self._refresh_drive_combo_labels()
         if self._active_drive_spec == disc_spec:
             self._clear_mode_a_view()
 
@@ -3704,8 +3736,9 @@ class MainWindow(QMainWindow):
         self.append_log("[ui] Cancelling all active drives and queued post-processing...")
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
-        if self._disc_worker and self._disc_worker.isRunning():
-            self._disc_worker.cancel()
+        for worker in list(self._disc_workers.values()):
+            if worker and worker.isRunning():
+                worker.cancel()
         self.queued_episode_ranges.clear()
         self.queued_max_episodes.clear()
         self._inflight_series_meta.clear()
@@ -3757,7 +3790,7 @@ class MainWindow(QMainWindow):
         self._update_extra_columns_visibility()
         self._update_mode_a_preview()
 
-    def _restore_drive_state(self, state: DriveScanState) -> None:
+    def _restore_drive_state(self, state: DriveScanState, is_fresh: bool = False) -> None:
         self.disc_titles = list(state.titles)
         self.title_checked_ids = set(state.checked_ids)
         self.title_roles = dict(state.roles)
@@ -3795,7 +3828,10 @@ class MainWindow(QMainWindow):
         self._apply_mode_a_visibility()
         self._sync_override_chip()
         self._update_profile_summary()
-        badge = f"{state.badge_text}  [Cached]" if state.badge_text else ""
+        if state.badge_text:
+            badge = state.badge_text if is_fresh else f"{state.badge_text}  [Cached]"
+        else:
+            badge = ""
 
         if state.library_mode == "Anime TV" and state.series_title:
             matched_meta = self._matching_inflight_meta(state.series_title, state.season)
@@ -3841,6 +3877,8 @@ class MainWindow(QMainWindow):
                 self._clear_mode_a_view()
         finally:
             self._switching_drive = False
+        self._restore_scan_buttons()
+        self._refresh_scan_bar()
 
     def _on_drive_selection_changed(self, _index: int) -> None:
         if self._switching_drive:
@@ -4305,60 +4343,91 @@ class MainWindow(QMainWindow):
         self.scan_bar_frame.setVisible(True)
 
     def _hide_scan_bar_if_idle(self) -> None:
+        self._refresh_scan_bar()
+
+    def _refresh_scan_bar(self) -> None:
         drive_busy = bool(self._drive_worker and self._drive_worker.isRunning())
-        disc_busy = bool(self._disc_worker and self._disc_worker.isRunning())
-        if not drive_busy and not disc_busy:
+        if drive_busy:
+            self.cancel_scan_btn.setText("Cancel Scan")
+            return
+        scanning = self._active_scanning_drives()
+        if not scanning:
             self.scan_bar_frame.setVisible(False)
+            self.cancel_scan_btn.setText("Cancel Scan")
+            return
+        focus_spec = self._active_drive_spec if self._active_drive_spec in scanning else sorted(scanning)[0]
+        pct, st = self._scan_progress_map.get(focus_spec, (0, "Opening disc..."))
+        extra = f"  ({len(scanning)} drives scanning)" if len(scanning) > 1 else ""
+        self.cancel_scan_btn.setText(f"Cancel {focus_spec}" if len(scanning) > 1 else "Cancel Scan")
+        self._show_scan_bar(f"[{focus_spec}] {st}{extra}", determinate=(pct > 0), pct=pct)
 
     def _restore_scan_buttons(self) -> None:
         drive_busy = bool(self._drive_worker and self._drive_worker.isRunning())
-        disc_busy = bool(self._disc_worker and self._disc_worker.isRunning())
-        any_busy = drive_busy or disc_busy
+        scanning = self._active_scanning_drives()
+        active_spec = str(self.drive_combo.currentData() or self._active_drive_spec or "disc:0")
+        active_scanning = active_spec in scanning
+        active_ripping = self.queue_manager.is_drive_busy(active_spec)
+
         self.detect_drives_btn.setText("Detecting..." if drive_busy else "Detect Drives")
-        self.detect_drives_btn.setEnabled(not any_busy)
-        self.scan_disc_btn.setText("Scanning..." if disc_busy else "Scan Disc")
-        self.scan_disc_btn.setEnabled(not any_busy)
+        self.detect_drives_btn.setEnabled(not drive_busy and not scanning)
+        self.scan_disc_btn.setText("Scanning..." if active_scanning else "Scan Disc")
+        self.scan_disc_btn.setEnabled(not drive_busy and not active_scanning and not active_ripping)
+        if hasattr(self, "scan_all_btn"):
+            self.scan_all_btn.setEnabled(not drive_busy)
+        self._refresh_drive_combo_labels()
         self._refresh_rip_footer()
 
     def _cancel_active_scan(self) -> None:
-        if self._disc_worker and self._disc_worker.isRunning():
-            self._disc_worker.cancel()
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
-        self.scan_status_label.setText("Cancelling scan...")
+            self.scan_status_label.setText("Cancelling drive detection...")
+            self.cancel_scan_btn.setEnabled(False)
+            self.append_log("[scan] Cancelling drive detection...")
+            return
+        scanning = self._active_scanning_drives()
+        if not scanning:
+            return
+        target = self._active_drive_spec if self._active_drive_spec in scanning else sorted(scanning)[0]
+        worker = self._disc_workers.get(target)
+        if worker and worker.isRunning():
+            worker.cancel()
+        self.scan_status_label.setText(f"[{target}] Cancelling scan...")
         self.cancel_scan_btn.setEnabled(False)
-        self.append_log("[scan] Cancelling active scan...")
+        self.append_log(f"[scan] Cancelling active scan on {target}...")
 
-    def _on_scan_cancelled(self, label: str) -> None:
+    def _on_scan_cancelled(self, label: str, disc_spec: str = "") -> None:
+        if disc_spec:
+            self._scan_progress_map.pop(disc_spec, None)
         self.append_log(f"[scan] {label} cancelled.")
         self._restore_scan_buttons()
-        self.scan_bar_frame.setVisible(False)
+        self._refresh_scan_bar()
 
     def _on_drive_scan_finished(self) -> None:
         self._drive_worker = None
         self._restore_scan_buttons()
-        self._hide_scan_bar_if_idle()
+        self._refresh_scan_bar()
 
-    def _on_disc_scan_finished(self) -> None:
-        self._disc_worker = None
+    def _on_disc_scan_finished(self, disc_spec: str) -> None:
+        self._disc_workers.pop(disc_spec, None)
+        self._scan_progress_map.pop(disc_spec, None)
         self._restore_scan_buttons()
-        self._hide_scan_bar_if_idle()
+        self._refresh_scan_bar()
 
     def _on_disc_scan_progress(self, disc_spec: str, pct: int, status: str) -> None:
-        if pct > 0:
-            self._show_scan_bar(f"[{disc_spec}] {status}", determinate=True, pct=pct)
-        else:
-            self._show_scan_bar(f"[{disc_spec}] {status}", determinate=False)
+        self._scan_progress_map[disc_spec] = (pct, status)
+        self._refresh_drive_combo_labels()
+        self._refresh_scan_bar()
 
     def _start_drive_scan(self) -> None:
         if not self._ensure_makemkv_exists():
             return
-        if (self._drive_worker and self._drive_worker.isRunning()) or (self._disc_worker and self._disc_worker.isRunning()):
+        if (self._drive_worker and self._drive_worker.isRunning()) or self._active_scanning_drives():
             return
         use_noscan = bool(self.queue_manager.busy_drives())
         self.detect_drives_btn.setText("Detecting...")
         self.detect_drives_btn.setEnabled(False)
         self.scan_disc_btn.setEnabled(False)
+        self.scan_all_btn.setEnabled(False)
         msg = "Detecting optical drives... (safe multi-drive mode)" if use_noscan else "Detecting optical drives..."
         self._show_scan_bar(msg, determinate=False)
 
@@ -4366,7 +4435,7 @@ class MainWindow(QMainWindow):
         self._drive_worker.log_line.connect(self.append_log)
         self._drive_worker.drives_found.connect(self._on_drives_found)
         self._drive_worker.cancelled.connect(lambda: self._on_scan_cancelled("Drive detection"))
-        self._drive_worker.error_occurred.connect(self._on_scan_error)
+        self._drive_worker.error_occurred.connect(lambda msg: self._on_scan_error(msg, ""))
         self._drive_worker.finished.connect(self._on_drive_scan_finished)
         self._drive_worker.start()
 
@@ -4413,17 +4482,66 @@ class MainWindow(QMainWindow):
         self.append_log(f"[scan] Found {len(drives)} optical drive(s).")
 
     def _start_disc_scan(self) -> None:
+        disc_spec = str(self.drive_combo.currentData() or "disc:0")
+        self._launch_disc_scan(disc_spec, prompt_duplicate=True)
+
+    def _start_scan_all_drives(self) -> None:
         if not self._ensure_makemkv_exists():
             return
-        if (self._disc_worker and self._disc_worker.isRunning()) or (self._drive_worker and self._drive_worker.isRunning()):
+        if self._drive_worker and self._drive_worker.isRunning():
             return
-        disc_spec = str(self.drive_combo.currentData() or "disc:0")
+        busy = self.queue_manager.busy_drives()
+        scanning = self._active_scanning_drives()
+
+        candidates: list[str] = []
+        if self.discovered_drives:
+            candidates = [
+                d.spec
+                for d in self.discovered_drives
+                if d.has_disc and d.spec not in busy and d.spec not in scanning and d.spec not in self.drive_states
+            ]
+            if not candidates:
+                candidates = [
+                    d.spec
+                    for d in self.discovered_drives
+                    if d.has_disc and d.spec not in busy and d.spec not in scanning
+                ]
+        else:
+            for idx in range(self.drive_combo.count()):
+                spec = str(self.drive_combo.itemData(idx) or "")
+                if spec and spec not in busy and spec not in scanning and spec not in self.drive_states:
+                    candidates.append(spec)
+
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "No Idle Drives to Scan",
+                "No idle optical drives with loaded discs are ready to scan.\n"
+                "Click 'Detect Drives' if you just inserted new discs.",
+            )
+            return
+
+        self.append_log(f"[scan] Launching parallel scan across {len(candidates)} drive(s): {', '.join(candidates)}")
+        for i, spec in enumerate(candidates):
+            if i == 0:
+                self._launch_disc_scan(spec, prompt_duplicate=False)
+            else:
+                QTimer.singleShot(1500 * i, lambda ds=spec: self._launch_disc_scan(ds, prompt_duplicate=False))
+
+    def _launch_disc_scan(self, disc_spec: str, prompt_duplicate: bool = True) -> None:
+        if not self._ensure_makemkv_exists():
+            return
+        if self._drive_worker and self._drive_worker.isRunning():
+            return
+        if disc_spec in self._active_scanning_drives():
+            return
         if self.queue_manager.is_drive_busy(disc_spec):
-            QMessageBox.warning(self, "Drive Busy", f"{disc_spec} is currently ripping a disc. Pick an idle drive.")
+            if prompt_duplicate:
+                QMessageBox.warning(self, "Drive Busy", f"{disc_spec} is currently ripping a disc. Pick an idle drive.")
             return
 
         # Duplicate Scan Guard: only prompt if this drive currently has a cached scan loaded
-        if disc_spec in self.drive_states:
+        if prompt_duplicate and disc_spec in self.drive_states:
             prev_name = self.drive_states[disc_spec].disc_name or disc_spec
             ans = QMessageBox.question(
                 self,
@@ -4435,26 +4553,26 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 return
 
-        self.scan_disc_btn.setText("Scanning...")
-        self.scan_disc_btn.setEnabled(False)
-        self.detect_drives_btn.setEnabled(False)
-        self._show_scan_bar(f"[{disc_spec}] Opening disc...", determinate=False)
-
-        self._disc_worker = DiscInfoWorker(
+        self._scan_progress_map[disc_spec] = (0, "Opening disc...")
+        worker = DiscInfoWorker(
             self.config.makemkv_path,
             disc_spec,
             directio=self.config.makemkv_directio,
             parent=self,
         )
-        self._disc_worker.log_line.connect(self.append_log)
-        self._disc_worker.progress_updated.connect(
+        self._disc_workers[disc_spec] = worker
+        worker.log_line.connect(self.append_log)
+        worker.progress_updated.connect(
             lambda pct, st, ds=disc_spec: self._on_disc_scan_progress(ds, pct, st)
         )
-        self._disc_worker.disc_scanned.connect(lambda name, titles, ds=disc_spec: self._on_disc_scanned(ds, name, titles))
-        self._disc_worker.cancelled.connect(lambda ds=disc_spec: self._on_scan_cancelled(f"Disc scan ({ds})"))
-        self._disc_worker.error_occurred.connect(self._on_scan_error)
-        self._disc_worker.finished.connect(self._on_disc_scan_finished)
-        self._disc_worker.start()
+        worker.disc_scanned.connect(lambda name, titles, ds=disc_spec: self._on_disc_scanned(ds, name, titles))
+        worker.cancelled.connect(lambda ds=disc_spec: self._on_scan_cancelled(f"Disc scan ({ds})", ds))
+        worker.error_occurred.connect(lambda msg, ds=disc_spec: self._on_scan_error(msg, ds))
+        worker.finished.connect(lambda ds=disc_spec: self._on_disc_scan_finished(ds))
+        worker.start()
+
+        self._restore_scan_buttons()
+        self._refresh_scan_bar()
 
     def _default_role_for_title(self, title: DiscTitle) -> str:
         is_movie = self.library_mode_combo.currentText() == "Movie"
@@ -4482,51 +4600,43 @@ class MainWindow(QMainWindow):
     def _get_title_role(self, title: DiscTitle) -> str:
         return self.title_roles.get(title.title_id, self._default_role_for_title(title))
 
-    def _on_disc_scanned(self, disc_spec: str, disc_name: str, titles: list[DiscTitle]) -> None:
-        # Ensure dropdown switches to scanned drive if user clicked away during scan
-        if self._active_drive_spec != disc_spec:
-            self._save_current_drive_state(self._active_drive_spec)
-            self._switching_drive = True
-            try:
-                idx = self.drive_combo.findData(disc_spec)
-                if idx >= 0:
-                    self.drive_combo.setCurrentIndex(idx)
-                self._active_drive_spec = disc_spec
-            finally:
-                self._switching_drive = False
+    def _build_scanned_drive_state(self, disc_spec: str, disc_name: str, titles: list[DiscTitle]) -> DriveScanState:
+        lib_mode = self.library_mode_combo.currentText()
+        is_movie = lib_mode == "Movie"
+        profile_name = self.profile_combo.currentText()
+        profile = self.profile_manager.get(profile_name)
 
-        self.disc_titles = titles
-        self._reset_title_roles_for_mode()
+        roles: dict[int, str] = {}
+        extra_types: dict[int, str] = {}
+        extra_names: dict[int, str] = {}
+        extra_idx = 1
+        for t in titles:
+            if t.duration_seconds > MEGA_TITLE_MIN_SECONDS:
+                role = "Feature Film" if is_movie else "Multi-Episode"
+            elif not is_movie and EPISODE_MIN_SECONDS <= t.duration_seconds <= EPISODE_MAX_SECONDS:
+                role = "Episode"
+            else:
+                role = "Extra"
+            roles[t.title_id] = role
+            extra_types[t.title_id] = "Featurettes"
+            if role == "Extra":
+                extra_names[t.title_id] = f"Extra {extra_idx}"
+                extra_idx += 1
+            else:
+                extra_names[t.title_id] = f"Extra Title {t.title_id}"
 
-        # Auto-clear stale episode titles & output override from previous disc
-        self.episode_titles.clear()
-        self.output_dir_edit.blockSignals(True)
-        self.output_dir_edit.clear()
-        self.output_dir_edit.blockSignals(False)
+        selected_ids, should_pause = select_recommended_titles(titles, strategy=profile.title_strategy)
+        checked_ids = set(selected_ids)
+        pause_chapters = bool(should_pause and profile.pause_chapters_for_mega)
 
         parsed = parse_disc_label(disc_name)
+        season_val = parsed.season if parsed.season is not None else 1
         matched_meta = None
-        if self.library_mode_combo.currentText() == "Anime TV" and parsed.series_title:
-            season_val = parsed.season if parsed.season is not None else 1
+        if not is_movie and parsed.series_title:
             matched_meta = self._matching_inflight_meta(parsed.series_title, season_val)
 
-        self.series_edit.blockSignals(True)
-        self.series_edit.setText(matched_meta[0] if matched_meta else parsed.series_title)
-        self.series_edit.blockSignals(False)
-        if matched_meta and matched_meta[1]:
-            self.episode_titles = dict(matched_meta[1])
-
-        if self.library_mode_combo.currentText() == "Anime TV":
-            self.season_spin.blockSignals(True)
-            self.season_spin.setValue(parsed.season if parsed.season is not None else 1)
-            self.season_spin.blockSignals(False)
-
-            self.start_ep_spin.blockSignals(True)
-            self.start_ep_spin.setValue(1)
-            self.start_ep_spin.blockSignals(False)
-        else:
-            self.movie_year_edit.clear()
-            self.imdb_edit.clear()
+        series_title = matched_meta[0] if matched_meta else parsed.series_title
+        ep_titles = dict(matched_meta[1]) if (matched_meta and matched_meta[1]) else {}
 
         badge_parts = []
         if matched_meta:
@@ -4538,20 +4648,76 @@ class MainWindow(QMainWindow):
         if parsed.raw_label:
             badge_parts.append(f"Raw: {parsed.raw_label}")
         badge_parts.append(f"{len(titles)} title(s)")
-        self.disc_badge_label.setText("Detected: " + "  •  ".join(badge_parts))
-        self.disc_badge_label.setVisible(True)
+        badge_text = "Detected: " + "  •  ".join(badge_parts)
 
-        self._auto_suggest_start_episode()
-        self._auto_select_titles()
-        self.drive_states[disc_spec] = DriveScanState(disc_spec=disc_spec, disc_name=disc_name)
-        self._save_current_drive_state(disc_spec)
-        self._save_ui_prefs()
-        self.append_log(f"[scan] [{disc_spec}] Scanned {disc_name or 'Disc'}: {len(titles)} title(s) found.")
+        start_ep = 1
+        if not is_movie and series_title:
+            season_dir, _ = resolve_tv_output_dirs(self.config.anime_tv_root, series_title, season_val)
+            queued_max = 0
+            for (k_series, k_season), mx in self.queued_max_episodes.items():
+                if k_season == season_val and series_titles_match(k_series, series_title):
+                    queued_max = max(queued_max, mx)
+            inflight = self._inflight_ranges_for(series_title, season_val, exclude_disc_spec=disc_spec)
+            if inflight:
+                queued_max = max(queued_max, max(max(r.start_ep, r.end_ep) for r in inflight))
+            next_ep, existing = detect_next_episode_number(season_dir, season_val, queued_max_episode=queued_max)
+            if existing or queued_max > 0:
+                start_ep = next_ep
+                note = f"Auto-set Start Ep to E{next_ep:02d}"
+                if inflight:
+                    last_r = inflight[-1]
+                    note += f" ({last_r.disc_spec} queued E{last_r.start_ep:02d}-E{last_r.end_ep:02d})"
+                elif existing:
+                    note += f" (found E{existing[0]:02d}-E{existing[-1]:02d} in {season_dir})"
+                badge_text = f"{badge_text}  •  {note}"
 
-    def _on_scan_error(self, msg: str) -> None:
-        self.scan_bar_frame.setVisible(False)
-        self.append_log(f"[error] {msg}")
-        QMessageBox.warning(self, "Scan Error", msg)
+        return DriveScanState(
+            disc_spec=disc_spec,
+            disc_name=disc_name,
+            titles=list(titles),
+            checked_ids=checked_ids,
+            roles=roles,
+            extra_types=extra_types,
+            extra_names=extra_names,
+            series_title=series_title,
+            season=season_val,
+            start_ep=start_ep,
+            movie_year="",
+            imdb_id="",
+            episode_titles=ep_titles,
+            output_override="",
+            library_mode=lib_mode,
+            profile_name=profile_name,
+            pause_chapters=pause_chapters,
+            badge_text=badge_text,
+        )
+
+    def _on_disc_scanned(self, disc_spec: str, disc_name: str, titles: list[DiscTitle]) -> None:
+        state = self._build_scanned_drive_state(disc_spec, disc_name, titles)
+        self.drive_states[disc_spec] = state
+        self._refresh_drive_combo_labels()
+
+        if self._active_drive_spec == disc_spec:
+            self._restore_drive_state(state, is_fresh=True)
+            self._save_ui_prefs()
+            self.append_log(f"[scan] [{disc_spec}] Scanned {disc_name or 'Disc'}: {len(titles)} title(s) found.")
+        else:
+            # Background scan finished while user is working on another drive: cache quietly without yanking focus!
+            self.process_status_label.setText(
+                f"[{disc_spec}] Background scan complete ({len(titles)} title(s)) — switch to {disc_spec} when ready."
+            )
+            self.append_log(
+                f"[scan] [{disc_spec}] Scanned {disc_name or 'Disc'} in background: {len(titles)} title(s) cached."
+            )
+
+    def _on_scan_error(self, msg: str, disc_spec: str = "") -> None:
+        if disc_spec:
+            self._scan_progress_map.pop(disc_spec, None)
+        self._restore_scan_buttons()
+        self._refresh_scan_bar()
+        prefix = f"[{disc_spec}] " if disc_spec else ""
+        self.append_log(f"[error] {prefix}{msg}")
+        QMessageBox.warning(self, "Scan Error", f"{prefix}{msg}")
 
     def _auto_select_titles(self) -> None:
         profile = self.profile_manager.get(self.profile_combo.currentText())
