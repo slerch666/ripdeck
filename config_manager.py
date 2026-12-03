@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
 import locale
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import re
 import shutil
@@ -954,3 +956,34 @@ def restore_settings_backup(
                 pass
 
     return restored_cfg, restored_prof
+
+
+def available_tv_providers(config: AppConfig) -> list[str]:
+    """Return TV metadata providers ready to query (configured API-key engines + keyless Jikan/TVMaze)."""
+    providers: list[str] = []
+    if (config.tmdb_api_key or "").strip():
+        providers.append("TMDB")
+    if (config.tvdb_api_key or "").strip():
+        providers.append("TVDB")
+    providers.extend(["Jikan", "TVMaze"])
+    return providers
+
+
+def init_file_logger(base_dir: Path) -> tuple[logging.Logger, Path]:
+    """Initialize a rotating UTF-8 log file at <base_dir>/logs/animemkv.log (idempotent per path)."""
+    log_dir = Path(base_dir) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = (log_dir / "animemkv.log").resolve()
+    logger = logging.getLogger(f"animemkv.file.{log_path}")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        handler = RotatingFileHandler(
+            str(log_path),
+            maxBytes=2_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+    return logger, log_path

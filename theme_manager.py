@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 from typing import Optional
 
@@ -317,6 +318,9 @@ def build_stylesheet(resolved_mode: str, accent_hex: str) -> str:
     accent_hover = shift_hex_lightness(accent, 0.85 if is_light else 0.88)
     accent_text = readable_accent_for_bg(accent, is_light)
     accent_soft = shift_hex_lightness(accent, 1.85) if is_light else shift_hex_lightness(accent, 0.25)
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    check_svg_path = assets_dir / ("check_white.svg" if accent_fg == "#ffffff" else "check_dark.svg")
+    check_svg_url = check_svg_path.as_posix()
 
     return f"""
 QMainWindow, QDialog {{
@@ -365,6 +369,46 @@ QGroupBox::title {{
 QLabel, QCheckBox, QRadioButton, QWidget#pairWrap {{
     background-color: transparent;
     color: {t["text"]};
+}}
+QCheckBox, QRadioButton {{
+    spacing: 7px;
+}}
+QCheckBox::indicator, QTableWidget::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 2px solid {t["border_strong"]};
+    background-color: {t["input"]};
+}}
+QCheckBox::indicator:hover, QTableWidget::indicator:hover {{
+    border-color: {accent};
+}}
+QCheckBox::indicator:checked, QTableWidget::indicator:checked {{
+    background-color: {accent};
+    border-color: {accent};
+    image: url("{check_svg_url}");
+}}
+QCheckBox::indicator:disabled, QTableWidget::indicator:disabled {{
+    background-color: {t["button_disabled_bg"]};
+    border-color: {t["border"]};
+}}
+QRadioButton::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    border: 2px solid {t["border_strong"]};
+    background-color: {t["input"]};
+}}
+QRadioButton::indicator:hover {{
+    border-color: {accent};
+}}
+QRadioButton::indicator:checked {{
+    background-color: {accent};
+    border: 4px solid {t["input"]};
+}}
+QRadioButton::indicator:disabled {{
+    background-color: {t["button_disabled_bg"]};
+    border-color: {t["border"]};
 }}
 QLabel#appTitle {{
     font-size: 18px;

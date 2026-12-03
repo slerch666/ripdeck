@@ -6,4 +6,5 @@ config.json
 profiles.json
 staging/
 backups/
+logs/
 .pytest_cache/

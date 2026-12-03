@@ -9,8 +9,8 @@ from typing import Optional
 import urllib.parse
 import webbrowser
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QStandardItemModel
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -67,12 +67,14 @@ from config_manager import (
     PublisherProfile,
     SUBTITLE_MODES,
     TITLE_STRATEGIES,
+    available_tv_providers,
     create_settings_backup,
     detect_ffmpeg_path,
     detect_makemkv_path,
     detect_mkvmerge_path,
     detect_system_language,
     get_profile,
+    init_file_logger,
     language_display_name,
     list_settings_backups,
     resolve_language_input,
@@ -2247,11 +2249,271 @@ class ThemeDialog(QDialog):
         return cfg
 
 
+class CustomSearchDialog(QDialog):
+    """Search alternate series names across configured/keyless TV metadata providers without overwriting Settings."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        initial_query: str = "",
+        initial_season: int = 1,
+        log_cb=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Custom Series Search & Provider Fallback")
+        self.setMinimumSize(620, 420)
+        self.config = config
+        self._log_cb = log_cb
+        self._shows: list[ShowSearchResult] = []
+        self._worker: Optional[MetadataLookupWorker] = None
+
+        self.selected_series_title: str = initial_query.strip()
+        self.selected_season: int = max(1, initial_season)
+        self.fetched_episodes: dict[int, str] = {}
+        self.selected_provider: str = ""
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        title_lbl = QLabel("Custom Series Search")
+        title_lbl.setObjectName("dialogTitle")
+        layout.addWidget(title_lbl)
+
+        hint_lbl = QLabel(
+            "Try an alternate, shortened, or Japanese title, or switch metadata providers for this lookup without changing your Settings default."
+        )
+        hint_lbl.setWordWrap(True)
+        hint_lbl.setObjectName("mutedSmall")
+        layout.addWidget(hint_lbl)
+
+        # Provider + Query + Season + Search
+        search_form = QFormLayout()
+        search_form.setSpacing(8)
+
+        self.provider_combo = QComboBox()
+        ready_providers = available_tv_providers(config)
+        self.provider_combo.addItems(ready_providers)
+        if config.metadata_provider in ready_providers:
+            self.provider_combo.setCurrentText(config.metadata_provider)
+        search_form.addRow("Metadata Provider:", self.provider_combo)
+
+        missing_key_providers = [
+            name
+            for name, key in (("TMDB", config.tmdb_api_key), ("TVDB", config.tvdb_api_key))
+            if not (key or "").strip()
+        ]
+        if missing_key_providers:
+            hidden_lbl = QLabel(
+                f"Hidden (add API key in Settings to enable): {', '.join(missing_key_providers)}"
+            )
+            hidden_lbl.setObjectName("mutedSmall")
+            search_form.addRow("", hidden_lbl)
+
+        query_row = QWidget()
+        qh = QHBoxLayout(query_row)
+        qh.setContentsMargins(0, 0, 0, 0)
+        qh.setSpacing(6)
+        self.query_edit = QLineEdit(initial_query.strip())
+        self.query_edit.setPlaceholderText("e.g. Tojima or Towa no Yugure")
+        self.query_edit.returnPressed.connect(self._run_search)
+        qh.addWidget(self.query_edit, 1)
+
+        self.season_spin = QSpinBox()
+        self.season_spin.setRange(1, 99)
+        self.season_spin.setValue(max(1, initial_season))
+        qh.addWidget(QLabel("Season:"))
+        qh.addWidget(self.season_spin)
+
+        self.search_btn = QPushButton("Search")
+        self.search_btn.setObjectName("primaryBtn")
+        self.search_btn.clicked.connect(self._run_search)
+        qh.addWidget(self.search_btn)
+        search_form.addRow("Search Title:", query_row)
+        layout.addLayout(search_form)
+
+        # Results section
+        res_group = QGroupBox("Matching Shows")
+        rl = QVBoxLayout(res_group)
+        rl.setSpacing(6)
+
+        self.matches_combo = QComboBox()
+        self.matches_combo.currentIndexChanged.connect(self._on_match_changed)
+        rl.addWidget(self.matches_combo)
+
+        self.overview_label = QLabel("Run a search above to see matching shows.")
+        self.overview_label.setWordWrap(True)
+        self.overview_label.setObjectName("mutedSmall")
+        rl.addWidget(self.overview_label)
+        layout.addWidget(res_group)
+
+        # Output Series Name choice
+        name_group = QGroupBox("Series Name to Use for Folders & Filenames")
+        nl = QVBoxLayout(name_group)
+        nl.setSpacing(6)
+
+        self.use_matched_radio = QRadioButton("Use the matched provider's title")
+        self.use_custom_radio = QRadioButton("Use my custom Series Title:")
+        self.use_matched_radio.setChecked(True)
+        self.use_matched_radio.toggled.connect(self._sync_name_mode)
+        nl.addWidget(self.use_matched_radio)
+
+        custom_row = QHBoxLayout()
+        custom_row.setContentsMargins(0, 0, 0, 0)
+        custom_row.addWidget(self.use_custom_radio)
+        self.custom_title_edit = QLineEdit(initial_query.strip())
+        self.custom_title_edit.setPlaceholderText("Folder / filename series title")
+        self.custom_title_edit.setEnabled(False)
+        custom_row.addWidget(self.custom_title_edit, 1)
+        nl.addLayout(custom_row)
+        layout.addWidget(name_group)
+
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        self.status_label.setObjectName("mutedSmall")
+        layout.addWidget(self.status_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.apply_btn = QPushButton("Fetch Episode Titles & Apply")
+        self.apply_btn.setObjectName("approveBtn")
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._run_fetch_episodes)
+        btn_row.addWidget(self.apply_btn)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+    def _log(self, msg: str) -> None:
+        if callable(self._log_cb):
+            self._log_cb(msg)
+
+    def _sync_name_mode(self) -> None:
+        self.custom_title_edit.setEnabled(self.use_custom_radio.isChecked())
+
+    def _set_busy(self, busy: bool, status_text: str = "") -> None:
+        self.search_btn.setEnabled(not busy)
+        self.provider_combo.setEnabled(not busy)
+        self.query_edit.setEnabled(not busy)
+        self.season_spin.setEnabled(not busy)
+        self.apply_btn.setEnabled((not busy) and bool(self._shows))
+        if status_text:
+            self.status_label.setText(status_text)
+
+    def _run_search(self) -> None:
+        query = self.query_edit.text().strip()
+        if not query:
+            self.status_label.setText("Enter a search term first.")
+            return
+        provider = self.provider_combo.currentText()
+        season = self.season_spin.value()
+        self._log(f"[meta] [custom-search] Searching {provider} for '{query}' (Season {season})...")
+        self._set_busy(True, f"Searching {provider} for '{query}'...")
+
+        self._worker = MetadataLookupWorker(
+            action="search_tv",
+            provider=provider,
+            query=query,
+            season=season,
+            tmdb_key=self.config.tmdb_api_key,
+            tvdb_key=self.config.tvdb_api_key,
+            tvdb_pin=self.config.tvdb_pin,
+            parent=self,
+        )
+        self._worker.shows_found.connect(self._on_shows_found)
+        self._worker.error_occurred.connect(self._on_error)
+        self._worker.start()
+
+    def _on_shows_found(self, shows: list[ShowSearchResult]) -> None:
+        self._shows = list(shows)
+        self.matches_combo.blockSignals(True)
+        self.matches_combo.clear()
+        for s in self._shows:
+            self.matches_combo.addItem(s.display_label)
+        self.matches_combo.blockSignals(False)
+
+        provider = self.provider_combo.currentText()
+        self._log(f"[meta] [custom-search] {provider} returned {len(self._shows)} show match(es).")
+        if not self._shows:
+            self.overview_label.setText("No matches returned. Try a shorter title or switch providers above.")
+            self._set_busy(False, f"No matches found on {provider}.")
+            return
+
+        self.matches_combo.setCurrentIndex(0)
+        self._on_match_changed(0)
+        self._set_busy(False, f"Found {len(self._shows)} match(es) on {provider}. Pick one and click Fetch Episode Titles & Apply.")
+
+    def _on_match_changed(self, idx: int) -> None:
+        if 0 <= idx < len(self._shows):
+            chosen = self._shows[idx]
+            desc = chosen.overview or "(No overview provided)"
+            self.overview_label.setText(f"[{chosen.provider} #{chosen.show_id}] {chosen.title} — {desc}")
+            self.use_matched_radio.setText(f"Use the matched provider's title ({chosen.title})")
+            if not self.custom_title_edit.text().strip():
+                self.custom_title_edit.setText(chosen.title)
+        else:
+            self.overview_label.setText("Run a search above to see matching shows.")
+            self.use_matched_radio.setText("Use the matched provider's title")
+
+    def _run_fetch_episodes(self) -> None:
+        idx = self.matches_combo.currentIndex()
+        if idx < 0 or idx >= len(self._shows):
+            return
+        chosen = self._shows[idx]
+        season = self.season_spin.value()
+        self._log(f"[meta] [custom-search] Fetching Season {season} episodes from {chosen.provider} for '{chosen.title}' (ID {chosen.show_id})...")
+        self._set_busy(True, f"Fetching Season {season} episode titles from {chosen.provider}...")
+
+        self._worker = MetadataLookupWorker(
+            action="fetch_episodes",
+            provider=chosen.provider,
+            show_id=chosen.show_id,
+            season=season,
+            tmdb_key=self.config.tmdb_api_key,
+            tvdb_key=self.config.tvdb_api_key,
+            tvdb_pin=self.config.tvdb_pin,
+            parent=self,
+        )
+        self._worker.episodes_fetched.connect(self._on_episodes_fetched)
+        self._worker.error_occurred.connect(self._on_error)
+        self._worker.start()
+
+    def _on_episodes_fetched(self, episodes: dict[int, str]) -> None:
+        idx = self.matches_combo.currentIndex()
+        chosen = self._shows[idx] if 0 <= idx < len(self._shows) else None
+        season = self.season_spin.value()
+        provider = chosen.provider if chosen else self.provider_combo.currentText()
+        self._log(f"[meta] [custom-search] {provider} returned {len(episodes)} episode title(s) for Season {season}.")
+        if not episodes:
+            self._set_busy(
+                False,
+                f"{provider} returned 0 episode titles for Season {season}. Try a different Season # or switch providers above.",
+            )
+            return
+
+        if self.use_custom_radio.isChecked() and self.custom_title_edit.text().strip():
+            self.selected_series_title = self.custom_title_edit.text().strip()
+        elif chosen is not None:
+            self.selected_series_title = chosen.title
+        else:
+            self.selected_series_title = self.query_edit.text().strip()
+        self.selected_season = season
+        self.fetched_episodes = dict(episodes)
+        self.selected_provider = provider
+        self.accept()
+
+    def _on_error(self, msg: str) -> None:
+        self._log(f"[meta-error] [custom-search] {msg}")
+        self._set_busy(False, f"Lookup error: {msg}")
+
+
 # ------------------------------------------------------------------ Main Window
 
 
 class MainWindow(QMainWindow):
-    """Main desktop window for AnimeMKV Studio v2.3."""
+    """Main desktop window for AnimeMKV Studio v2.4."""
 
     def __init__(
         self,
@@ -2263,6 +2525,7 @@ class MainWindow(QMainWindow):
         self.profile_manager = profile_manager or ProfileManager()
         self.config_manager = config_manager or ConfigManager(profile_manager=self.profile_manager)
         self.config: AppConfig = self.config_manager.load()
+        self._file_logger, self._log_file_path = init_file_logger(self.config_manager.base_dir)
 
         # Per-Drive Scan Cache (Mode A)
         self.discovered_drives: list[OpticalDrive] = []
@@ -2455,6 +2718,7 @@ class MainWindow(QMainWindow):
         self.drive_combo.addItem("disc:1", "disc:1")
         self.drive_combo.setMinimumWidth(340)
         self.drive_combo.currentIndexChanged.connect(self._on_drive_selection_changed)
+        self.drive_combo.activated.connect(self._on_drive_activated)
         _, drv_pair = _pair("Drive:", self.drive_combo, expand_widget=True)
         drive_row.addWidget(drv_pair, 1)
 
@@ -2589,6 +2853,11 @@ class MainWindow(QMainWindow):
         self.fetch_eps_btn = QPushButton("Fetch Ep Titles")
         self.fetch_eps_btn.clicked.connect(lambda: self._start_tv_lookup("mode_a"))
         oa_row0.addWidget(self.fetch_eps_btn)
+
+        self.custom_search_btn = QPushButton("Custom Search...")
+        self.custom_search_btn.setToolTip("Search alternate names or switch metadata providers for this disc")
+        self.custom_search_btn.clicked.connect(lambda: self._open_custom_search("mode_a"))
+        oa_row0.addWidget(self.custom_search_btn)
 
         self.movie_year_edit = QLineEdit()
         self.movie_year_edit.setPlaceholderText("1999")
@@ -2775,6 +3044,11 @@ class MainWindow(QMainWindow):
         self.mode_b_fetch_btn.clicked.connect(lambda: self._start_tv_lookup("mode_b"))
         ob_row0.addWidget(self.mode_b_fetch_btn)
 
+        self.mode_b_custom_search_btn = QPushButton("Custom Search...")
+        self.mode_b_custom_search_btn.setToolTip("Search alternate names or switch metadata providers for this file")
+        self.mode_b_custom_search_btn.clicked.connect(lambda: self._open_custom_search("mode_b"))
+        ob_row0.addWidget(self.mode_b_custom_search_btn)
+
         self.mode_b_year_edit = QLineEdit()
         self.mode_b_year_edit.setPlaceholderText("1999")
         self.mode_b_year_edit.setMaximumWidth(75)
@@ -2948,9 +3222,13 @@ class MainWindow(QMainWindow):
         self.clear_log_btn.clicked.connect(lambda: self.log_console.clear())
         self.copy_log_btn = QPushButton("Copy")
         self.copy_log_btn.clicked.connect(self._copy_log)
+        self.open_logs_btn = QPushButton("Open Logs")
+        self.open_logs_btn.setToolTip("Open the rotating file logs folder for troubleshooting")
+        self.open_logs_btn.clicked.connect(self._open_log_folder)
         log_btns.addWidget(self.log_toggle_btn)
         log_btns.addWidget(self.clear_log_btn)
         log_btns.addWidget(self.copy_log_btn)
+        log_btns.addWidget(self.open_logs_btn)
         fl.addLayout(log_btns, 1, 4, 1, 2)
 
         root.addWidget(footer_frame)
@@ -3149,6 +3427,7 @@ class MainWindow(QMainWindow):
         self.title_field_label.setText("Movie Title:" if is_movie else "Series Title:")
         self.series_edit.setPlaceholderText("e.g. The Matrix" if is_movie else "e.g. The Apothecary Diaries")
         self.fetch_eps_btn.setVisible(not is_movie)
+        self.custom_search_btn.setVisible(not is_movie)
         self.season_pair_a.setVisible(not is_movie)
         self.start_ep_pair_a.setVisible(not is_movie)
         self.year_pair_a.setVisible(is_movie)
@@ -3161,6 +3440,7 @@ class MainWindow(QMainWindow):
         self.mode_b_title_label.setText("Movie Title:" if is_movie else "Series Title:")
         self.mode_b_series_edit.setPlaceholderText("e.g. The Matrix" if is_movie else "e.g. Toradora!")
         self.mode_b_fetch_btn.setVisible(not is_movie)
+        self.mode_b_custom_search_btn.setVisible(not is_movie)
         self.mode_b_season_pair.setVisible(not is_movie)
         self.mode_b_start_ep_pair.setVisible(not is_movie)
         self.mode_b_year_pair.setVisible(is_movie)
@@ -3267,6 +3547,10 @@ class MainWindow(QMainWindow):
 
     def append_log(self, text: str) -> None:
         self.log_console.appendPlainText(text)
+        try:
+            self._file_logger.info("%s", text)
+        except OSError:
+            pass
 
     def _toggle_log_console(self, checked: bool) -> None:
         self.log_console.setVisible(checked)
@@ -3274,6 +3558,10 @@ class MainWindow(QMainWindow):
 
     def _copy_log(self) -> None:
         QApplication.clipboard().setText(self.log_console.toPlainText())
+
+    def _open_log_folder(self) -> None:
+        self._log_file_path.parent.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._log_file_path.parent)))
 
     def _refresh_rip_footer(self) -> None:
         busy = sorted(self.queue_manager.busy_drives())
@@ -3359,8 +3647,11 @@ class MainWindow(QMainWindow):
         cur_spec = str(self.drive_combo.currentData() or "")
         if cur_spec in busy_drives:
             for idx in range(self.drive_combo.count()):
-                if str(self.drive_combo.itemData(idx) or "") not in busy_drives:
+                idle_spec = str(self.drive_combo.itemData(idx) or "")
+                if idle_spec and idle_spec not in busy_drives:
                     self.drive_combo.setCurrentIndex(idx)
+                    if self._active_drive_spec != idle_spec:
+                        self._switch_to_drive(idle_spec, force=True)
                     break
 
         self._refresh_rip_footer()
@@ -3507,7 +3798,15 @@ class MainWindow(QMainWindow):
         badge = f"{state.badge_text}  [Cached]" if state.badge_text else ""
 
         if state.library_mode == "Anime TV" and state.series_title:
-            inflight = self._inflight_ranges_for(state.series_title, state.season, exclude_disc_spec=state.disc_spec)
+            matched_meta = self._matching_inflight_meta(state.series_title, state.season)
+            if matched_meta:
+                self.series_edit.blockSignals(True)
+                self.series_edit.setText(matched_meta[0])
+                self.series_edit.blockSignals(False)
+                if matched_meta[1] and not self.episode_titles:
+                    self.episode_titles = dict(matched_meta[1])
+            effective_series = self.series_edit.text().strip() or state.series_title
+            inflight = self._inflight_ranges_for(effective_series, state.season, exclude_disc_spec=state.disc_spec)
             ep_count = sum(1 for t in self.disc_titles if t.title_id in self.title_checked_ids and self._get_title_role(t) == "Episode")
             main_dir, _ = self._mode_a_output_dirs()
             _, existing = detect_next_episode_number(main_dir, state.season)
@@ -3526,15 +3825,15 @@ class MainWindow(QMainWindow):
             self.disc_badge_label.setVisible(False)
         self._populate_titles_table()
 
-    def _on_drive_selection_changed(self, _index: int) -> None:
-        if self._switching_drive:
+    def _switch_to_drive(self, new_spec: str, force: bool = False) -> None:
+        if not new_spec:
             return
-        new_spec = str(self.drive_combo.currentData() or "")
-        if not new_spec or new_spec == self._active_drive_spec:
+        if not force and new_spec == self._active_drive_spec:
             return
         self._switching_drive = True
         try:
-            self._save_current_drive_state(self._active_drive_spec)
+            if self._active_drive_spec and self._active_drive_spec != new_spec:
+                self._save_current_drive_state(self._active_drive_spec)
             self._active_drive_spec = new_spec
             if new_spec in self.drive_states:
                 self._restore_drive_state(self.drive_states[new_spec])
@@ -3542,6 +3841,18 @@ class MainWindow(QMainWindow):
                 self._clear_mode_a_view()
         finally:
             self._switching_drive = False
+
+    def _on_drive_selection_changed(self, _index: int) -> None:
+        if self._switching_drive:
+            return
+        new_spec = str(self.drive_combo.currentData() or "")
+        self._switch_to_drive(new_spec, force=False)
+
+    def _on_drive_activated(self, _index: int) -> None:
+        if self._switching_drive:
+            return
+        new_spec = str(self.drive_combo.currentData() or "")
+        self._switch_to_drive(new_spec, force=True)
 
     # ------------------------------------------------------------------ Mode A Naming & Profile Handlers
 
@@ -3716,6 +4027,55 @@ class MainWindow(QMainWindow):
         self.mode_b_fetch_btn.setEnabled(True)
         self.start_btn.setEnabled(True)
 
+    def _offer_custom_search_fallback(self, title: str, message: str, target_mode: str) -> None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(message)
+        box.setInformativeText(
+            "Open Custom Search to try an alternate/shortened title or switch to another configured metadata provider?"
+        )
+        open_btn = box.addButton("Open Custom Search...", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(open_btn)
+        box.exec()
+        if box.clickedButton() == open_btn:
+            self._open_custom_search(target_mode)
+
+    def _open_custom_search(self, target_mode: str) -> None:
+        is_b = target_mode == "mode_b"
+        init_query = self.mode_b_series_edit.text().strip() if is_b else self.series_edit.text().strip()
+        init_season = self.mode_b_season_spin.value() if is_b else self.season_spin.value()
+        dlg = CustomSearchDialog(
+            self.config,
+            initial_query=init_query,
+            initial_season=init_season,
+            log_cb=self.append_log,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if is_b:
+            self.mode_b_series_edit.setText(dlg.selected_series_title)
+            self.mode_b_season_spin.setValue(dlg.selected_season)
+            self.mode_b_episode_titles = dict(dlg.fetched_episodes)
+            self.process_status_label.setText(
+                f"[Mode B] Loaded {len(dlg.fetched_episodes)} episode title(s) from {dlg.selected_provider}."
+            )
+            self._update_mode_b_preview()
+        else:
+            self.series_edit.setText(dlg.selected_series_title)
+            self.season_spin.setValue(dlg.selected_season)
+            self.episode_titles = dict(dlg.fetched_episodes)
+            self._auto_suggest_start_episode()
+            self.process_status_label.setText(
+                f"Loaded {len(dlg.fetched_episodes)} episode title(s) for Season {dlg.selected_season} ({dlg.selected_provider})."
+            )
+            if self.disc_titles:
+                self._populate_titles_table()
+                self._save_current_drive_state(self._active_drive_spec)
+            self._update_mode_a_preview()
+
     def _start_tv_lookup(self, target_mode: str) -> None:
         if self._meta_fetch_active:
             return
@@ -3734,6 +4094,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Series Title Needed", "Enter a Series Title to search.")
             return
         provider = self.config.metadata_provider
+        self.append_log(f"[meta] Searching {provider} for '{query}' (Season {season})...")
         self.process_status_label.setText(f"Searching {provider} for '{query}'...")
         self._meta_fetch_active = True
         btn.setText("Fetching...")
@@ -3758,7 +4119,12 @@ class MainWindow(QMainWindow):
     def _on_tv_shows_found(self, shows: list[ShowSearchResult]) -> None:
         if not shows:
             self._finish_meta_fetch()
-            QMessageBox.information(self, "No Matches", "No matching TV shows found.")
+            self.append_log(f"[meta] {self.config.metadata_provider} returned 0 show matches.")
+            self._offer_custom_search_fallback(
+                "No Matching Shows Found",
+                f"{self.config.metadata_provider} returned 0 matching TV shows.",
+                self._meta_target_mode,
+            )
             return
         chosen = shows[0]
         if len(shows) > 1:
@@ -3776,6 +4142,9 @@ class MainWindow(QMainWindow):
         season_spin = self.mode_b_season_spin if is_b else self.season_spin
         btn = self.mode_b_fetch_btn if is_b else self.fetch_eps_btn
 
+        self.append_log(
+            f"[meta] {chosen.provider} returned {len(shows)} show match(es); selected '{chosen.title}' (ID {chosen.show_id})."
+        )
         title_edit.setText(chosen.title)
         if not is_b:
             self._auto_suggest_start_episode()
@@ -3801,14 +4170,19 @@ class MainWindow(QMainWindow):
 
     def _on_episodes_fetched(self, episodes: dict[int, str]) -> None:
         self._finish_meta_fetch()
-        if self._meta_target_mode == "mode_b":
+        is_b = self._meta_target_mode == "mode_b"
+        season_num = self.mode_b_season_spin.value() if is_b else self.season_spin.value()
+        self.append_log(
+            f"[meta] {self.config.metadata_provider} returned {len(episodes)} episode title(s) for Season {season_num}."
+        )
+        if is_b:
             self.mode_b_episode_titles = dict(episodes)
             self.process_status_label.setText(f"[Mode B] Loaded {len(episodes)} episode title(s).")
             if not episodes:
-                QMessageBox.warning(
-                    self,
+                self._offer_custom_search_fallback(
                     "No Episode Titles Found",
-                    f"{self.config.metadata_provider} returned 0 episode titles for Season {self.mode_b_season_spin.value()}.",
+                    f"{self.config.metadata_provider} returned 0 episode titles for Season {season_num}.",
+                    "mode_b",
                 )
             self._update_mode_b_preview()
         else:
@@ -3816,12 +4190,12 @@ class MainWindow(QMainWindow):
             if target_spec in self.drive_states and target_spec != self._active_drive_spec:
                 self.drive_states[target_spec].episode_titles = dict(episodes)
                 self.process_status_label.setText(
-                    f"[{target_spec}] Loaded {len(episodes)} episode title(s) for Season {self.season_spin.value()}."
+                    f"[{target_spec}] Loaded {len(episodes)} episode title(s) for Season {season_num}."
                 )
             else:
                 self.episode_titles = dict(episodes)
                 self.process_status_label.setText(
-                    f"Loaded {len(episodes)} episode title(s) for Season {self.season_spin.value()}."
+                    f"Loaded {len(episodes)} episode title(s) for Season {season_num}."
                 )
                 if self.disc_titles:
                     self._populate_titles_table()
@@ -3829,11 +4203,10 @@ class MainWindow(QMainWindow):
                         self.drive_states[target_spec].episode_titles = dict(episodes)
                 self._update_mode_a_preview()
             if not episodes:
-                QMessageBox.warning(
-                    self,
+                self._offer_custom_search_fallback(
                     "No Episode Titles Found",
-                    f"{self.config.metadata_provider} returned 0 episode titles for Season {self.season_spin.value()}.\n\n"
-                    "Check Series Title, Season #, or metadata API key in Settings.",
+                    f"{self.config.metadata_provider} returned 0 episode titles for Season {season_num}.",
+                    "mode_a",
                 )
 
     def _start_movie_lookup(self, target_mode: str) -> None:
@@ -3895,7 +4268,15 @@ class MainWindow(QMainWindow):
         self._finish_meta_fetch()
         self.append_log(f"[meta-error] {msg}")
         self.process_status_label.setText(f"Metadata lookup failed: {msg}")
-        QMessageBox.warning(self, "Metadata Lookup Error", msg)
+        is_tv_mode = (
+            self.mode_b_library_combo.currentText() != "Movie"
+            if self._meta_target_mode == "mode_b"
+            else self.library_mode_combo.currentText() != "Movie"
+        )
+        if is_tv_mode and self._meta_target_mode in ("mode_a", "mode_b"):
+            self._offer_custom_search_fallback("Metadata Lookup Error", msg, self._meta_target_mode)
+        else:
+            QMessageBox.warning(self, "Metadata Lookup Error", msg)
 
     # ------------------------------------------------------------------ Mode A: Drive & Disc Scan
 
@@ -3990,6 +4371,8 @@ class MainWindow(QMainWindow):
         self._drive_worker.start()
 
     def _on_drives_found(self, drives: list[OpticalDrive]) -> None:
+        prev_spec = self._active_drive_spec
+        self._save_current_drive_state(prev_spec)
         self.discovered_drives = drives
         self._switching_drive = True
         try:
@@ -4006,11 +4389,15 @@ class MainWindow(QMainWindow):
 
             busy = self.queue_manager.busy_drives()
             best_idx = 0
+            preserved_idx = -1
             for i, drv in enumerate(drives):
                 self.drive_combo.addItem(drv.display_label, drv.spec)
+                if drv.spec == prev_spec and drv.spec not in busy:
+                    preserved_idx = i
                 if drv.has_disc and drv.spec not in busy:
                     best_idx = i
-            self.drive_combo.setCurrentIndex(best_idx)
+            chosen_idx = preserved_idx if preserved_idx >= 0 else best_idx
+            self.drive_combo.setCurrentIndex(chosen_idx)
             self._active_drive_spec = str(self.drive_combo.currentData() or "disc:0")
         finally:
             self._switching_drive = False
@@ -4019,6 +4406,8 @@ class MainWindow(QMainWindow):
         if self._active_drive_spec in self.drive_states:
             self._restore_drive_state(self.drive_states[self._active_drive_spec])
         else:
+            if prev_spec != self._active_drive_spec:
+                self._clear_mode_a_view()
             self.disc_badge_label.setText(f"Found {len(drives)} optical drive(s) — select a drive and click Scan Disc.")
             self.disc_badge_label.setVisible(True)
         self.append_log(f"[scan] Found {len(drives)} optical drive(s).")
@@ -4546,12 +4935,18 @@ class MainWindow(QMainWindow):
             convert_pcm_to_flac=self.pcm_to_flac_cb.isChecked(),
             jobs=jobs,
         )
+        self._save_current_drive_state(disc_spec)
         self.queue_manager.enqueue_disc_batch(batch)
         self.append_log(f"[queue] Started rip on {disc_spec} ({len(jobs)} title(s)) -> {main_out_dir}")
-        self.disc_badge_label.setText(
-            f"Queued {len(jobs)} title(s) from {disc_spec} — switch to an idle drive to scan another disc."
-        )
-        self.disc_badge_label.setVisible(True)
+        if self._active_drive_spec == disc_spec:
+            self.disc_badge_label.setText(
+                f"Queued {len(jobs)} title(s) from {disc_spec} — switch to an idle drive to scan another disc."
+            )
+            self.disc_badge_label.setVisible(True)
+        else:
+            self.process_status_label.setText(
+                f"Queued {len(jobs)} title(s) on {disc_spec} — now viewing {self._active_drive_spec}."
+            )
         self._refresh_rip_footer()
 
     # ------------------------------------------------------------------ Tab 2: Review Queue

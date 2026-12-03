@@ -19,9 +19,11 @@ from config_manager import (
     ConfigManager,
     ProfileManager,
     PublisherProfile,
+    available_tv_providers,
     create_settings_backup,
     detect_system_language,
     get_profile,
+    init_file_logger,
     language_display_name,
     list_settings_backups,
     neutral_default_movie_root,
@@ -1061,6 +1063,34 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertTrue(series_titles_match("Dusk Beyond the End of the World", "Dusk Beyond the End"))
         self.assertTrue(series_titles_match("Dusk Beyond the End", "Dusk Beyond the End of the World"))
         self.assertFalse(series_titles_match("Frieren", "Toradora"))
+
+        # Configured-only TV provider filtering
+        self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="", tvdb_api_key="")), ["Jikan", "TVMaze"])
+        self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="abc", tvdb_api_key="")), ["TMDB", "Jikan", "TVMaze"])
+        self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="abc", tvdb_api_key="xyz")), ["TMDB", "TVDB", "Jikan", "TVMaze"])
+
+        # Rotating file logger writes to <base>/logs/animemkv.log without duplicating handlers
+        with tempfile.TemporaryDirectory() as tmp:
+            logger1, log_path = init_file_logger(Path(tmp))
+            logger2, _ = init_file_logger(Path(tmp))
+            self.assertIs(logger1, logger2)
+            self.assertEqual(len(logger1.handlers), 1)
+            logger1.info("[meta] test trace line")
+            for h in list(logger1.handlers):
+                h.flush()
+                h.close()
+                logger1.removeHandler(h)
+            self.assertTrue(log_path.is_file())
+            self.assertIn("[meta] test trace line", log_path.read_text(encoding="utf-8"))
+
+        # Crisp styled checkbox & radio indicators with existing SVG checkmark assets across all 4 theme modes
+        for mode in ("dark", "light", "hc_dark", "hc_light"):
+            qss = build_stylesheet(mode, "#3b82f6")
+            self.assertIn("QCheckBox::indicator, QTableWidget::indicator", qss)
+            self.assertIn("QRadioButton::indicator", qss)
+            self.assertIn("assets/check_", qss)
+        self.assertTrue((PROJECT_ROOT / "assets" / "check_white.svg").is_file())
+        self.assertTrue((PROJECT_ROOT / "assets" / "check_dark.svg").is_file())
 
 
 if __name__ == "__main__":

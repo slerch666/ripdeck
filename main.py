@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
+import tempfile
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QDialog
 
-from config_manager import ConfigManager, ProfileManager
+from config_manager import AppConfig, ConfigManager, ProfileManager
+from makemkv_backend import DiscTitle
+from pipeline_worker import MetadataLookupWorker
 from theme_manager import ACCENT_PRESETS, THEME_MODES, apply_theme
-from ui_mainwindow import BackupRestoreDialog, FirstRunDialog, MainWindow
+from ui_mainwindow import BackupRestoreDialog, CustomSearchDialog, FirstRunDialog, MainWindow
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -19,8 +23,15 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("AnimeMKV Studio")
 
-    profile_mgr = ProfileManager()
-    config_mgr = ConfigManager(profile_manager=profile_mgr)
+    smoke_tmp = tempfile.TemporaryDirectory() if smoke_test else None
+    if smoke_tmp is not None:
+        tmp_base = Path(smoke_tmp.name)
+        profile_mgr = ProfileManager(tmp_base / "profiles.json")
+        config_mgr = ConfigManager(tmp_base / "config.json", profile_manager=profile_mgr)
+        config_mgr.base_dir = tmp_base
+    else:
+        profile_mgr = ProfileManager()
+        config_mgr = ConfigManager(profile_manager=profile_mgr)
     cfg = config_mgr.load()
     apply_theme(app, cfg.theme_mode, cfg.theme_accent, cfg.theme_custom_accent)
 
@@ -80,6 +91,41 @@ def main(argv: list[str] | None = None) -> int:
         assert backup_dlg.list_widget is not None
         backup_dlg.close()
 
+        # Regression guard: episodes_fetched Signal(object) must preserve dict[int, str]
+        received_eps: list[dict[int, str]] = []
+        meta_probe = MetadataLookupWorker("fetch_episodes", "TMDB")
+        meta_probe.episodes_fetched.connect(lambda d: received_eps.append(d))
+        meta_probe.episodes_fetched.emit({1: "Ep One", 2: "Ep Two"})
+        assert received_eps == [{1: "Ep One", 2: "Ep Two"}], f"Signal dropped int keys: {received_eps}"
+
+        # CustomSearchDialog only exposes configured API-key engines + keyless engines
+        cs_none = CustomSearchDialog(AppConfig(tmdb_api_key="", tvdb_api_key=""), "Tojima", 1, parent=window)
+        assert [cs_none.provider_combo.itemText(i) for i in range(cs_none.provider_combo.count())] == ["Jikan", "TVMaze"]
+        cs_none.close()
+        cs_tmdb = CustomSearchDialog(AppConfig(tmdb_api_key="dummy", tvdb_api_key=""), "Tojima", 1, parent=window)
+        assert [cs_tmdb.provider_combo.itemText(i) for i in range(cs_tmdb.provider_combo.count())] == ["TMDB", "Jikan", "TVMaze"]
+        cs_tmdb.close()
+
+        # Regression guard: switching to cached idle drive when active drive starts ripping updates table
+        d3_titles = [
+            DiscTitle(title_id=0, duration_seconds=1440, duration_str="0:24:00", size_bytes=4_000_000_000, chapter_count=5),
+            DiscTitle(title_id=1, duration_seconds=1440, duration_str="0:24:00", size_bytes=4_000_000_000, chapter_count=5),
+        ]
+        d4_titles = [
+            DiscTitle(title_id=0, duration_seconds=1440, duration_str="0:24:00", size_bytes=4_000_000_000, chapter_count=5),
+            DiscTitle(title_id=1, duration_seconds=1440, duration_str="0:24:00", size_bytes=4_000_000_000, chapter_count=5),
+            DiscTitle(title_id=2, duration_seconds=1440, duration_str="0:24:00", size_bytes=4_000_000_000, chapter_count=5),
+        ]
+        window._on_disc_scanned("disc:0", "TOJIMA_DISC_3", d3_titles)
+        window._on_disc_scanned("disc:1", "TOJIMA_DISC_4", d4_titles)
+        window.drive_combo.setCurrentIndex(0)
+        assert window._active_drive_spec == "disc:0"
+        assert window.titles_table.rowCount() == 2
+        window._on_busy_drives_changed({"disc:0"})
+        assert window._active_drive_spec == "disc:1"
+        assert len(window.disc_titles) == 3
+        assert window.titles_table.rowCount() == 3
+
         # Exercise all theme modes and Sakura / Custom accents without QSS warnings
         for mode in ("Dark", "Light", "High Contrast Dark", "High Contrast Light"):
             apply_theme(app, mode, "Sakura")
@@ -88,11 +134,18 @@ def main(argv: list[str] | None = None) -> int:
 
         def _finish_smoke() -> None:
             window.close()
+            for h in list(window._file_logger.handlers):
+                h.flush()
+                h.close()
+                window._file_logger.removeHandler(h)
             app.quit()
 
         QTimer.singleShot(150, _finish_smoke)
 
-    return app.exec()
+    code = app.exec()
+    if smoke_tmp is not None:
+        smoke_tmp.cleanup()
+    return code
 
 
 if __name__ == "__main__":

@@ -276,7 +276,7 @@ class MetadataLookupWorker(QThread):
     """Background worker for TV show search, season episode fetch, and Movie IMDb lookup."""
 
     shows_found = Signal(list)
-    episodes_fetched = Signal(dict)
+    episodes_fetched = Signal(object)
     movies_found = Signal(list)
     error_occurred = Signal(str)
 
