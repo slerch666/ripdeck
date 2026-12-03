@@ -26,6 +26,7 @@ from makemkv_backend import (
     parse_drives,
     parse_mpls_playitem_durations_ns,
     run_makemkv_command,
+    terminate_process_tree,
 )
 from metadata_backend import (
     fetch_season_episodes,
@@ -154,16 +155,9 @@ class PostProcessItem:
 
 
 def _terminate_worker_proc(cancel_event: threading.Event, proc: Optional[subprocess.Popen[str]]) -> None:
-    """Signal cancellation and terminate/kill the active scan subprocess if still running."""
+    """Signal cancellation and force-terminate the active subprocess tree if still running."""
     cancel_event.set()
-    if proc and proc.poll() is None:
-        try:
-            proc.terminate()
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+    terminate_process_tree(proc)
 
 
 class DriveScanWorker(QThread):
@@ -376,14 +370,9 @@ class DriveRipWorker(QThread):
             self._active_proc = proc
 
     def cancel(self) -> None:
-        self.cancel_event.set()
         with self._proc_lock:
             proc = self._active_proc
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        _terminate_worker_proc(self.cancel_event, proc)
 
     def run(self) -> None:
         b = self.batch

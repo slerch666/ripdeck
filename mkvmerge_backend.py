@@ -452,9 +452,17 @@ def get_audio_ordinal(all_tracks: list[TrackInfo], target_track_id: int) -> int:
         raise ValueError(f"Audio track_id {target_track_id} not found in container tracks {audio_ids}") from exc
 
 
+_CC_NAME_RE = re.compile(r"\b(sdh|cc|hoh)\b|closed\s*caption|hearing\s*impaired", re.IGNORECASE)
+
+
 def _has_commentary_hint(track: TrackInfo) -> bool:
     name_low = track.track_name.lower()
     return any(marker in name_low for marker in COMMENTARY_MARKERS)
+
+
+def _is_cc_or_sdh_track(track: TrackInfo) -> bool:
+    """Return True if track name explicitly indicates Closed Captions or SDH/HOH."""
+    return bool(_CC_NAME_RE.search(track.track_name or ""))
 
 
 def _is_english_lang(lang: str) -> bool:
@@ -635,15 +643,19 @@ def triage_tracks(
             st.role_label = f"Sub ({st.language.upper()})"
             st.order_priority = 90
 
-        if len(prim_subs) == 1:
-            prim_subs[0].keep = True
-            prim_subs[0].role_label = f"{sub_p.upper()} Full"
-            prim_subs[0].order_priority = 15
-            if not prim_subs[0].track_name:
-                prim_subs[0].track_name = sub_p.upper()
-        elif len(prim_subs) >= 2:
-            if all(s.stats_metric is not None for s in prim_subs):
-                by_size = sorted(prim_subs, key=lambda s: s.stats_metric or 0)
+        named_cc = [t for t in prim_subs if _is_cc_or_sdh_track(t)]
+        non_cc = [t for t in prim_subs if t not in named_cc]
+        work_prim = non_cc if non_cc else prim_subs
+
+        if len(work_prim) == 1:
+            work_prim[0].keep = True
+            work_prim[0].role_label = f"{sub_p.upper()} Full"
+            work_prim[0].order_priority = 15
+            if not work_prim[0].track_name:
+                work_prim[0].track_name = sub_p.upper()
+        elif len(work_prim) >= 2:
+            if all(s.stats_metric is not None for s in work_prim):
+                by_size = sorted(work_prim, key=lambda s: s.stats_metric or 0)
                 forced_t = by_size[0]
                 full_t = by_size[-1]
                 forced_t.keep = True
@@ -661,16 +673,64 @@ def triage_tracks(
                     full_t.track_name = sub_p.upper()
             else:
                 drift_reasons.append(f"Movie {sub_p.upper()} subtitles missing stats tags — verify Forced vs Full.")
-                prim_subs[0].keep = True
-                prim_subs[0].role_label = f"{sub_p.upper()} Sub (Review)"
-                prim_subs[0].order_priority = 10
+                work_prim[0].keep = True
+                work_prim[0].role_label = f"{sub_p.upper()} Sub (Review)"
+                work_prim[0].order_priority = 10
+
+        if non_cc:
+            for c_idx, ct in enumerate(named_cc):
+                ct.keep = bool(profile.include_closed_captions)
+                ct.default_track = False
+                ct.forced_track = False
+                ct.role_label = "Closed Captions (CC)" if profile.include_closed_captions else "Closed Captions (Dropped)"
+                ct.order_priority = (22 + c_idx) if profile.include_closed_captions else 95
 
         for j_idx, jt in enumerate(sec_subs):
             jt.keep = True
             jt.default_track = False
             jt.forced_track = False
             jt.role_label = f"{sub_s.upper()} Subtitles"
-            jt.order_priority = 25 + j_idx
+            jt.order_priority = 30 + j_idx
+            if not jt.track_name:
+                jt.track_name = sub_s.upper()
+
+    elif profile.subtitle_mode == "cc_only":
+        prim_subs = [t for t in sub_tracks if t.language == sub_p]
+        sec_subs = [t for t in sub_tracks if profile.keep_secondary_subs_non_forced and sub_s and t.language == sub_s and t.language != sub_p]
+        for st in sub_tracks:
+            st.keep = False
+            st.default_track = False
+            st.forced_track = False
+            st.role_label = f"Sub ({st.language.upper()})"
+            st.order_priority = 90
+
+        cc_cands = [t for t in prim_subs if _is_cc_or_sdh_track(t)]
+        if cc_cands:
+            for idx, ct in enumerate(cc_cands):
+                ct.keep = True
+                ct.default_track = idx == 0
+                ct.forced_track = False
+                ct.role_label = "Closed Captions (CC)"
+                ct.order_priority = 10 + idx
+        elif prim_subs:
+            largest = max(prim_subs, key=lambda s: s.stats_metric or 0)
+            largest.keep = True
+            largest.default_track = True
+            largest.forced_track = False
+            largest.role_label = "Sub (CC Unlabeled — Verify)"
+            largest.order_priority = 10
+            drift_reasons.append(
+                f"No explicitly labeled CC/SDH track found for {sub_p.upper()} — kept largest subtitle; verify in Review Queue."
+            )
+        elif not is_extra:
+            drift_reasons.append(f"No {sub_p.upper()} subtitle tracks found.")
+
+        for j_idx, jt in enumerate(sec_subs):
+            jt.keep = True
+            jt.default_track = False
+            jt.forced_track = False
+            jt.role_label = f"{sub_s.upper()} Subtitles"
+            jt.order_priority = 30 + j_idx
             if not jt.track_name:
                 jt.track_name = sub_s.upper()
 
@@ -724,12 +784,20 @@ def triage_tracks(
                 st.order_priority = 90
 
         is_dubbed = profile.subtitle_mode == "anime_dubbed"
+        named_cc_tracks: list[TrackInfo] = []
+        work_prim = prim_subs
+        if not (len(prim_subs) == 3 and profile.subtitle_mode == "sentai_three_stream"):
+            named_cc = [t for t in prim_subs if _is_cc_or_sdh_track(t)]
+            non_cc = [t for t in prim_subs if t not in named_cc]
+            if named_cc and non_cc:
+                named_cc_tracks = named_cc
+                work_prim = non_cc
 
         if not prim_subs:
             if not is_extra:
                 drift_reasons.append(f"No {sub_p.upper()} subtitle tracks found.")
-        elif len(prim_subs) == 1:
-            only = prim_subs[0]
+        elif len(work_prim) == 1 and not (len(prim_subs) == 3 and profile.subtitle_mode == "sentai_three_stream"):
+            only = work_prim[0]
             only.keep = True
             only.default_track = True
             only.forced_track = is_dubbed
@@ -737,15 +805,15 @@ def triage_tracks(
             only.order_priority = 10
             if not only.track_name:
                 only.track_name = "Signs & Songs" if is_dubbed else "Full Dialogue"
-        elif len(prim_subs) == 2:
-            metrics = [s.stats_metric for s in prim_subs]
+        elif len(work_prim) == 2 and not (len(prim_subs) == 3 and profile.subtitle_mode == "sentai_three_stream"):
+            metrics = [s.stats_metric for s in work_prim]
             if any(m is None for m in metrics):
                 drift_reasons.append(
                     f"Missing MKV frame/byte statistics on 2 {sub_p.upper()} subtitle tracks — cannot safely auto-detect Full vs Signs."
                 )
-                full_t, signs_t = prim_subs[0], prim_subs[1]
+                full_t, signs_t = work_prim[0], work_prim[1]
             else:
-                sorted_by_size = sorted(prim_subs, key=lambda s: s.stats_metric or 0, reverse=True)
+                sorted_by_size = sorted(work_prim, key=lambda s: s.stats_metric or 0, reverse=True)
                 full_t, signs_t = sorted_by_size[0], sorted_by_size[1]
                 full_m = full_t.stats_metric or 0
                 signs_m = signs_t.stats_metric or 0
@@ -820,24 +888,24 @@ def triage_tracks(
             if not signs_t.track_name:
                 signs_t.track_name = "Signs & Songs"
 
-            cc_t.keep = False
+            cc_t.keep = bool(profile.include_closed_captions)
             cc_t.default_track = False
             cc_t.forced_track = False
-            cc_t.role_label = "CC / SDH (Dropped)"
-            cc_t.order_priority = 30
+            cc_t.role_label = "Closed Captions (CC)" if profile.include_closed_captions else "CC / SDH (Dropped)"
+            cc_t.order_priority = 25 if profile.include_closed_captions else 30
         else:
             drift_reasons.append(
-                f"Unexpected number of {sub_p.upper()} subtitle tracks ({len(prim_subs)}) for {profile.name} — manual selection needed."
+                f"Unexpected number of {sub_p.upper()} subtitle tracks ({len(work_prim)}) for {profile.name} — manual selection needed."
             )
-            if all(s.stats_metric is not None for s in prim_subs):
-                sorted_subs = sorted(prim_subs, key=lambda s: s.stats_metric or 0, reverse=True)
+            if all(s.stats_metric is not None for s in work_prim):
+                sorted_subs = sorted(work_prim, key=lambda s: s.stats_metric or 0, reverse=True)
                 full_t = sorted_subs[0]
                 signs_t = sorted_subs[-1]
                 others = sorted_subs[1:-1]
             else:
-                full_t = prim_subs[0]
-                signs_t = prim_subs[1]
-                others = prim_subs[2:]
+                full_t = work_prim[0]
+                signs_t = work_prim[1]
+                others = work_prim[2:]
 
             full_t.keep = True
             full_t.default_track = not is_dubbed
@@ -855,6 +923,13 @@ def triage_tracks(
                 ot.keep = False
                 ot.role_label = "Extra Sub (Review)"
                 ot.order_priority = 40 + idx
+
+        for idx, cc_t in enumerate(named_cc_tracks):
+            cc_t.keep = bool(profile.include_closed_captions)
+            cc_t.default_track = False
+            cc_t.forced_track = False
+            cc_t.role_label = "Closed Captions (CC)" if profile.include_closed_captions else "Closed Captions (Dropped)"
+            cc_t.order_priority = (25 + idx) if profile.include_closed_captions else 95
 
     # 4. Batch baseline drift check (skip for Extra-role titles whose track layout naturally differs)
     if not is_extra and baseline_signature is not None and signature != baseline_signature:

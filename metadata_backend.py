@@ -613,3 +613,19 @@ def detect_episode_overlap(
         suggested_next_ep=suggested_next_ep,
         reason="; ".join(reasons),
     )
+
+
+def series_titles_match(title_a: str, title_b: str) -> bool:
+    """Return True if two series titles match identically or share a strong prefix (e.g. raw disc label vs TMDB title)."""
+    norm_a = " ".join(re.findall(r"[a-z0-9]+", (title_a or "").lower()))
+    norm_b = " ".join(re.findall(r"[a-z0-9]+", (title_b or "").lower()))
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    shorter, longer = (norm_a, norm_b) if len(norm_a) <= len(norm_b) else (norm_b, norm_a)
+    if len(shorter) >= 6 and longer.startswith(f"{shorter} "):
+        return True
+    if len(shorter) >= 8 and longer.startswith(shorter):
+        return True
+    return False

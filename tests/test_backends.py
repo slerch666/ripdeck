@@ -19,9 +19,15 @@ from config_manager import (
     ConfigManager,
     ProfileManager,
     PublisherProfile,
+    create_settings_backup,
+    detect_system_language,
     get_profile,
+    language_display_name,
+    list_settings_backups,
     neutral_default_movie_root,
     neutral_default_tv_root,
+    resolve_language_input,
+    restore_settings_backup,
 )
 from makemkv_backend import (
     DiscTitle,
@@ -42,6 +48,7 @@ from metadata_backend import (
     extract_imdb_id,
     fetch_season_episodes,
     parse_disc_label,
+    series_titles_match,
 )
 from theme_manager import (
     ACCENT_PRESETS,
@@ -949,6 +956,104 @@ class TestMkvmergeBackend(unittest.TestCase):
             inflight_ranges=[QueuedEpisodeRange(disc_spec="disc:1", start_ep=4, end_ep=6)],
         )
         self.assertFalse(rep_clean.has_overlap)
+
+    def test_v24_languages_backups_cc_and_prefix_matching(self) -> None:
+        # Language resolution & system language detection
+        sys_name, sys_iso = detect_system_language()
+        self.assertTrue(bool(sys_name))
+        self.assertEqual(len(sys_iso), 3)
+        self.assertEqual(resolve_language_input("English"), ("English", "eng"))
+        self.assertEqual(resolve_language_input("ja"), ("Japanese", "jpn"))
+        self.assertEqual(resolve_language_input("fra"), ("French", "fre"))
+        self.assertEqual(resolve_language_input("Spanish"), ("Spanish", "spa"))
+        self.assertIsNone(resolve_language_input("klingon123"))
+        self.assertEqual(language_display_name("jpn"), "Japanese")
+        self.assertEqual(language_display_name("eng"), "English")
+
+        # Backup & restore snapshots + ProfileManager.visible_profile_names
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            prof_mgr = ProfileManager(base / "profiles.json")
+            cfg_mgr = ConfigManager(base / "config.json", profile_manager=prof_mgr)
+
+            # Safety net: hide_builtins=True falls back when no custom profiles exist yet
+            self.assertEqual(prof_mgr.visible_profile_names(hide_builtins=True), prof_mgr.profile_names())
+
+            custom = PublisherProfile(
+                name="My Anime (English)",
+                description="Custom wizard profile",
+                built_in=False,
+                subtitle_mode="sentai_three_stream",
+                include_closed_captions=True,
+            )
+            prof_mgr.save_custom(custom)
+            self.assertEqual(prof_mgr.visible_profile_names(hide_builtins=True), ["My Anime (English)"])
+            self.assertIn("Individual Episodes — Drop CC", prof_mgr.visible_profile_names(hide_builtins=False))
+
+            cfg = AppConfig(active_profile="My Anime (English)", hide_builtin_profiles=True, last_start_episode=0)
+            cfg_mgr.save(cfg)
+            snap_dir = create_settings_backup(base, cfg_mgr.config_path, prof_mgr.profiles_path, reason="pre_wizard")
+            snaps = list_settings_backups(base)
+            self.assertEqual(len(snaps), 1)
+            self.assertTrue(snaps[0].has_config)
+            self.assertTrue(snaps[0].has_profiles)
+            self.assertEqual(snaps[0].reason, "pre_wizard")
+            self.assertEqual(snaps[0].active_profile, "My Anime (English)")
+
+            # Overwrite live config & profiles, then restore snapshot
+            cfg_mgr.save(AppConfig(active_profile="General TV — Dual Audio", hide_builtin_profiles=False))
+            prof_mgr.delete_custom("My Anime (English)")
+            self.assertNotIn("My Anime (English)", prof_mgr.profile_names())
+
+            restored_cfg, restored_profs = restore_settings_backup(snap_dir, cfg_mgr.config_path, prof_mgr.profiles_path)
+            self.assertTrue(restored_cfg)
+            self.assertTrue(restored_profs)
+            prof_mgr.load()
+            reloaded_cfg = cfg_mgr.load()
+            self.assertEqual(reloaded_cfg.active_profile, "My Anime (English)")
+            self.assertTrue(reloaded_cfg.hide_builtin_profiles)
+            self.assertEqual(reloaded_cfg.last_start_episode, 0)
+            self.assertIn("My Anime (English)", prof_mgr.profile_names())
+
+        # Closed Captions: Sentai 3-stream & cc_only & SDH drop/keep
+        sentai_subs = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="FLAC", language="jpn"),
+            TrackInfo(track_id=2, track_type="subtitles", codec="PGS", language="eng", num_frames=40),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", num_frames=450),
+            TrackInfo(track_id=4, track_type="subtitles", codec="PGS", language="eng", num_frames=620, track_name="English SDH"),
+        ]
+        drop_cc_prof = PublisherProfile(
+            name="Test Drop CC",
+            description="Drop CC subtest",
+            subtitle_mode="sentai_three_stream",
+            include_closed_captions=False,
+        )
+        res_drop = triage_tracks([TrackInfo(**vars(t)) for t in sentai_subs], drop_cc_prof, True)
+        self.assertEqual([t.track_id for t in res_drop.tracks if t.track_type == "subtitles" and t.keep], [3, 2])
+
+        keep_cc_prof = PublisherProfile(
+            name="Test Keep CC",
+            description="Keep CC subtest",
+            subtitle_mode="sentai_three_stream",
+            include_closed_captions=True,
+        )
+        res_keep = triage_tracks([TrackInfo(**vars(t)) for t in sentai_subs], keep_cc_prof, True)
+        self.assertEqual([t.track_id for t in res_keep.tracks if t.track_type == "subtitles" and t.keep], [3, 2, 4])
+
+        cc_only_prof = PublisherProfile(
+            name="Test CC Only",
+            description="CC only subtest",
+            subtitle_mode="cc_only",
+            include_closed_captions=True,
+        )
+        res_cc_only = triage_tracks([TrackInfo(**vars(t)) for t in sentai_subs], cc_only_prof, True)
+        self.assertEqual([t.track_id for t in res_cc_only.tracks if t.track_type == "subtitles" and t.keep], [4])
+
+        # Series prefix matching for Disc 1 (TMDB resolved) -> Disc 2 (raw truncated label)
+        self.assertTrue(series_titles_match("Dusk Beyond the End of the World", "Dusk Beyond the End"))
+        self.assertTrue(series_titles_match("Dusk Beyond the End", "Dusk Beyond the End of the World"))
+        self.assertFalse(series_titles_match("Frieren", "Toradora"))
 
 
 if __name__ == "__main__":

@@ -5,4 +5,5 @@ __pycache__/
 config.json
 profiles.json
 staging/
+backups/
 .pytest_cache/

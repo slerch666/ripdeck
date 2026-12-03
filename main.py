@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from config_manager import ConfigManager, ProfileManager
 from theme_manager import ACCENT_PRESETS, THEME_MODES, apply_theme
-from ui_mainwindow import FirstRunDialog, MainWindow
+from ui_mainwindow import BackupRestoreDialog, FirstRunDialog, MainWindow
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,11 +32,17 @@ def main(argv: list[str] | None = None) -> int:
             cfg.first_run_completed = True
         config_mgr.save(cfg)
 
-    window = MainWindow(config_manager=config_mgr, profile_manager=profile_mgr)
+    window = MainWindow(
+        config_manager=config_mgr,
+        profile_manager=profile_mgr,
+        auto_detect_drives=not smoke_test,
+    )
     window.show()
 
     if smoke_test:
-        assert window.profile_combo.count() >= 6
+        assert window.profile_combo.count() >= 1
+        assert window.start_ep_spin.minimum() == 0
+        assert window.mode_b_start_ep_spin.minimum() == 0
         assert window.library_mode_combo.count() == 2
         assert window.mode_tabs.count() == 3
         assert window.mode_tabs.tabText(0) == "1. Rip Optical Disc"
@@ -53,6 +59,26 @@ def main(argv: list[str] | None = None) -> int:
         assert window.empty_hint_frame is not None
         assert window.apply_review_to_disc_cb is not None
         assert bool(window.profile_summary_label.text())
+
+        # Exercise 3-step Guided Setup Wizard & Backup/Restore dialog without mutating disk files
+        wiz = FirstRunDialog(cfg, profile_mgr, is_rerun=True, parent=window)
+        assert wiz.pages.count() == 3
+        assert wiz.pages.currentIndex() == 0
+        wiz._go_next()
+        assert wiz.pages.currentIndex() == 1
+        wiz._go_next()
+        assert wiz.pages.currentIndex() == 2
+        assert len(wiz._build_planned_profiles()) >= 1
+        wiz.close()
+
+        backup_dlg = BackupRestoreDialog(
+            config_mgr.base_dir,
+            config_mgr.config_path,
+            profile_mgr.profiles_path,
+            parent=window,
+        )
+        assert backup_dlg.list_widget is not None
+        backup_dlg.close()
 
         # Exercise all theme modes and Sakura / Custom accents without QSS warnings
         for mode in ("Dark", "Light", "High Contrast Dark", "High Contrast Light"):

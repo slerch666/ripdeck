@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import json
+import locale
 from pathlib import Path
+import re
 import shutil
+import sys
 from typing import Optional
 
 from theme_manager import ACCENT_PRESETS, THEME_MODES, normalize_hex_color
@@ -44,6 +49,134 @@ MEDIA_SERVER_FORMATS: tuple[str, ...] = ("Plex", "Jellyfin")
 METADATA_PROVIDERS: tuple[str, ...] = ("TMDB", "TVDB", "TVMaze", "Jikan")
 LIBRARY_MODES: tuple[str, ...] = ("Anime TV", "Movie")
 
+# Primary user-friendly languages shown first in pickers (Display Name, ISO-639-2 code)
+COMMON_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("English", "eng"),
+    ("Japanese", "jpn"),
+    ("Spanish", "spa"),
+    ("French", "fre"),
+    ("German", "ger"),
+    ("Italian", "ita"),
+    ("Portuguese", "por"),
+    ("Korean", "kor"),
+    ("Chinese", "chi"),
+    ("Russian", "rus"),
+    ("Dutch", "dut"),
+    ("Polish", "pol"),
+)
+
+# Extended ISO-639-2 catalog for type-in validation: (Display Name, ISO-639-2/B code, accepted aliases)
+ISO_639_2_CATALOG: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("English", "eng", ("eng", "en", "english")),
+    ("Japanese", "jpn", ("jpn", "ja", "jp", "japanese")),
+    ("Spanish", "spa", ("spa", "es", "spanish", "castilian")),
+    ("French", "fre", ("fre", "fra", "fr", "french")),
+    ("German", "ger", ("ger", "deu", "de", "german")),
+    ("Italian", "ita", ("ita", "it", "italian")),
+    ("Portuguese", "por", ("por", "pt", "portuguese")),
+    ("Korean", "kor", ("kor", "ko", "korean")),
+    ("Chinese", "chi", ("chi", "zho", "zh", "chinese", "mandarin", "cantonese")),
+    ("Russian", "rus", ("rus", "ru", "russian")),
+    ("Dutch", "dut", ("dut", "nld", "nl", "dutch", "flemish")),
+    ("Polish", "pol", ("pol", "pl", "polish")),
+    ("Swedish", "swe", ("swe", "sv", "swedish")),
+    ("Norwegian", "nor", ("nor", "nob", "nno", "no", "nb", "nn", "norwegian")),
+    ("Danish", "dan", ("dan", "da", "danish")),
+    ("Finnish", "fin", ("fin", "fi", "finnish")),
+    ("Icelandic", "ice", ("ice", "isl", "is", "icelandic")),
+    ("Czech", "cze", ("cze", "ces", "cs", "czech")),
+    ("Slovak", "slo", ("slo", "slk", "sk", "slovak")),
+    ("Hungarian", "hun", ("hun", "hu", "hungarian")),
+    ("Romanian", "rum", ("rum", "ron", "ro", "romanian")),
+    ("Bulgarian", "bul", ("bul", "bg", "bulgarian")),
+    ("Croatian", "hrv", ("hrv", "hr", "croatian")),
+    ("Serbian", "srp", ("srp", "sr", "serbian")),
+    ("Slovenian", "slv", ("slv", "sl", "slovenian")),
+    ("Greek", "gre", ("gre", "ell", "el", "greek")),
+    ("Turkish", "tur", ("tur", "tr", "turkish")),
+    ("Ukrainian", "ukr", ("ukr", "uk", "ukrainian")),
+    ("Arabic", "ara", ("ara", "ar", "arabic")),
+    ("Hebrew", "heb", ("heb", "he", "iw", "hebrew")),
+    ("Persian", "per", ("per", "fas", "fa", "persian", "farsi")),
+    ("Hindi", "hin", ("hin", "hi", "hindi")),
+    ("Bengali", "ben", ("ben", "bn", "bengali")),
+    ("Tamil", "tam", ("tam", "ta", "tamil")),
+    ("Telugu", "tel", ("tel", "te", "telugu")),
+    ("Thai", "tha", ("tha", "th", "thai")),
+    ("Vietnamese", "vie", ("vie", "vi", "vietnamese")),
+    ("Indonesian", "ind", ("ind", "id", "in", "indonesian")),
+    ("Malay", "may", ("may", "msa", "ms", "malay")),
+    ("Filipino", "fil", ("fil", "tgl", "tl", "filipino", "tagalog")),
+    ("Catalan", "cat", ("cat", "ca", "catalan")),
+    ("Basque", "baq", ("baq", "eus", "eu", "basque")),
+    ("Galician", "glg", ("glg", "gl", "galician")),
+    ("Irish", "gle", ("gle", "ga", "irish")),
+    ("Welsh", "wel", ("wel", "cym", "cy", "welsh")),
+    ("Scottish Gaelic", "gla", ("gla", "gd", "gaelic")),
+    ("Latin", "lat", ("lat", "la", "latin")),
+    ("Estonian", "est", ("est", "et", "estonian")),
+    ("Latvian", "lav", ("lav", "lv", "latvian")),
+    ("Lithuanian", "lit", ("lit", "lt", "lithuanian")),
+    ("Malayalam", "mal", ("mal", "ml", "malayalam")),
+    ("Marathi", "mar", ("mar", "mr", "marathi")),
+    ("Punjabi", "pan", ("pan", "pa", "punjabi")),
+    ("Urdu", "urd", ("urd", "ur", "urdu")),
+    ("Swahili", "swa", ("swa", "sw", "swahili")),
+    ("Afrikaans", "afr", ("afr", "af", "afrikaans")),
+    ("Undetermined", "und", ("und", "undetermined")),
+)
+
+
+def resolve_language_input(raw: str) -> Optional[tuple[str, str]]:
+    """Resolve a language name, ISO-639-1, or ISO-639-2 code into (Display Name, iso_639_2)."""
+    text = " ".join((raw or "").strip().lower().split())
+    if not text:
+        return None
+    # Also accept strings like "Swedish (swe)"
+    paren = re.match(r"^.*?\(([a-z]{2,3})\)$", text)
+    candidates = [text]
+    if paren:
+        candidates.insert(0, paren.group(1))
+
+    for cand in candidates:
+        for display_name, iso_code, aliases in ISO_639_2_CATALOG:
+            if cand == display_name.lower() or cand == iso_code or cand in aliases:
+                return display_name, iso_code
+    return None
+
+
+def language_display_name(iso_code: str) -> str:
+    """Return user-friendly language name for an ISO-639-2 code (or uppercase code if custom)."""
+    cleaned = (iso_code or "").strip().lower()
+    if not cleaned:
+        return "(None)"
+    matched = resolve_language_input(cleaned)
+    return matched[0] if matched else cleaned.upper()
+
+
+def detect_system_language() -> tuple[str, str]:
+    """Detect the OS UI/locale language as (Display Name, ISO-639-2 code), defaulting to ('English', 'eng')."""
+    locale_tag = ""
+    if sys.platform == "win32":
+        try:
+            lcid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            locale_tag = locale.windows_locale.get(lcid, "") or ""
+        except Exception:
+            locale_tag = ""
+    if not locale_tag:
+        try:
+            loc, _enc = locale.getlocale()
+            locale_tag = loc or ""
+        except Exception:
+            locale_tag = ""
+    if locale_tag:
+        base = re.split(r"[-_.]", locale_tag.strip())[0]
+        resolved = resolve_language_input(base)
+        if resolved:
+            return resolved
+    return ("English", "eng")
+
+
 # Standard ISO-639-2 codes used by Plex, Jellyfin, VLC, and MPV
 ISO_639_2_LANGUAGES: tuple[str, ...] = (
     "jpn",
@@ -75,6 +208,7 @@ SUBTITLE_MODES: tuple[tuple[str, str], ...] = (
     ("anime_dubbed", "Anime Dubbed (Signs=Default+Forced)"),
     ("sentai_three_stream", "Drop Closed Captions (Sentai 3-Stream)"),
     ("movie_standard", "Movie Standard (Forced + Full + Secondary Non-Forced)"),
+    ("cc_only", "Closed Captions / SDH Only (Best Effort)"),
     ("keep_all_matching", "Keep All Matching Language Subs"),
 )
 
@@ -105,6 +239,7 @@ class PublisherProfile:
     pause_chapters_for_mega: bool = True
     pause_on_drift: bool = True
     always_manual_review: bool = False
+    include_closed_captions: bool = False
     examples: str = ""
 
     def summary_text(self) -> str:
@@ -130,11 +265,14 @@ class PublisherProfile:
         sub_map = {
             "anime_subbed": f"{sub_p} Full (Default) + Signs (Forced)",
             "anime_dubbed": f"{sub_p} Signs (Default+Forced)",
-            "sentai_three_stream": f"{sub_p} [Signs, Full, Drop CC]",
+            "sentai_three_stream": f"{sub_p} [Signs, Full, {'Keep CC' if self.include_closed_captions else 'Drop CC'}]",
             "movie_standard": f"{sub_p} Forced & Full" + (f" + All {sub_s} (non-forced)" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
+            "cc_only": f"{sub_p} CC / SDH Only (best effort)",
             "keep_all_matching": f"All {sub_p}" + (f"+{sub_s}" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
         }
         sub_desc = sub_map.get(self.subtitle_mode, self.subtitle_mode)
+        if self.include_closed_captions and self.subtitle_mode not in ("sentai_three_stream", "cc_only", "keep_all_matching"):
+            sub_desc += " + CC (best effort)"
 
         if self.always_manual_review:
             rev_desc = "Always pause for review"
@@ -170,6 +308,7 @@ class PublisherProfile:
             pause_chapters_for_mega=bool(raw.get("pause_chapters_for_mega", True)),
             pause_on_drift=bool(raw.get("pause_on_drift", True)),
             always_manual_review=bool(raw.get("always_manual_review", False)),
+            include_closed_captions=bool(raw.get("include_closed_captions", False)),
             examples=str(raw.get("examples", "")).strip(),
         )
 
@@ -357,6 +496,12 @@ class ProfileManager:
     def profile_names(self) -> list[str]:
         return list(BUILTIN_PROFILES.keys()) + sorted(self.custom_profiles.keys())
 
+    def visible_profile_names(self, hide_builtins: bool = False) -> list[str]:
+        """Return visible profile names for main dropdowns, falling back to built-ins if no custom profiles exist."""
+        if hide_builtins and self.custom_profiles:
+            return sorted(self.custom_profiles.keys())
+        return self.profile_names()
+
     def get(self, name: str) -> PublisherProfile:
         resolved = LEGACY_PROFILE_NAME_MAP.get(name, name)
         if resolved in self.custom_profiles:
@@ -388,6 +533,8 @@ class ProfileManager:
             pause_chapters_for_mega=profile.pause_chapters_for_mega,
             pause_on_drift=profile.pause_on_drift,
             always_manual_review=profile.always_manual_review,
+            include_closed_captions=profile.include_closed_captions,
+            examples=profile.examples.strip(),
         )
         self.custom_profiles[clean_name] = stored
         self.save()
@@ -460,6 +607,7 @@ class AppConfig:
     last_library_mode: str = "Anime TV"
     force_manual_review: bool = False
     first_run_completed: bool = False
+    hide_builtin_profiles: bool = False
     theme_mode: str = "System (Follow OS)"
     theme_accent: str = "Ocean Blue"
     theme_custom_accent: str = "#3b82f6"
@@ -495,6 +643,7 @@ class AppConfig:
             last_library_mode="Anime TV",
             force_manual_review=False,
             first_run_completed=False,
+            hide_builtin_profiles=False,
             theme_mode="System (Follow OS)",
             theme_accent="Ocean Blue",
             theme_custom_accent="#3b82f6",
@@ -619,13 +768,14 @@ class ConfigManager:
             last_library_mode=str(raw.get("last_library_mode", defaults.last_library_mode)),
             force_manual_review=bool(raw.get("force_manual_review", defaults.force_manual_review)),
             first_run_completed=first_run_done,
+            hide_builtin_profiles=bool(raw.get("hide_builtin_profiles", defaults.hide_builtin_profiles)),
             theme_mode=str(raw.get("theme_mode", defaults.theme_mode)),
             theme_accent=str(raw.get("theme_accent", defaults.theme_accent)),
             theme_custom_accent=normalize_hex_color(str(raw.get("theme_custom_accent", defaults.theme_custom_accent)), defaults.theme_custom_accent),
             rip_options_expanded=bool(raw.get("rip_options_expanded", defaults.rip_options_expanded)),
             last_series_title=str(raw.get("last_series_title", defaults.last_series_title)),
             last_season=max(1, int(raw.get("last_season", defaults.last_season) or 1)),
-            last_start_episode=max(1, int(raw.get("last_start_episode", defaults.last_start_episode) or 1)),
+            last_start_episode=max(0, int(raw["last_start_episode"])) if raw.get("last_start_episode") is not None else defaults.last_start_episode,
             last_movie_year=str(raw.get("last_movie_year", defaults.last_movie_year)),
             last_imdb_id=str(raw.get("last_imdb_id", defaults.last_imdb_id)),
         )
@@ -660,3 +810,144 @@ class ConfigManager:
             json.dumps(asdict(config), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+
+
+@dataclass(frozen=True)
+class BackupSnapshot:
+    """Metadata describing a saved config.json + profiles.json backup folder."""
+
+    path: Path
+    name: str
+    timestamp_label: str
+    reason: str
+    has_config: bool
+    has_profiles: bool
+    active_profile: str = ""
+
+
+def create_settings_backup(
+    base_dir: Path,
+    config_path: Path,
+    profiles_path: Path,
+    reason: str = "manual",
+) -> Path:
+    """Create a timestamped snapshot of config.json and profiles.json inside base_dir/backups/."""
+    backups_dir = Path(base_dir) / "backups"
+    backups_dir.mkdir(parents=True, exist_ok=True)
+
+    now = datetime.now()
+    clean_reason = re.sub(r"[^a-zA-Z0-9_-]+", "_", (reason or "manual").strip()).strip("_") or "manual"
+    base_name = f"backup_{now.strftime('%Y%m%d_%H%M%S')}_{clean_reason}"
+    snap_dir = backups_dir / base_name
+    suffix = 2
+    while snap_dir.exists():
+        snap_dir = backups_dir / f"{base_name}_{suffix}"
+        suffix += 1
+    snap_dir.mkdir(parents=True, exist_ok=True)
+
+    has_cfg = False
+    active_prof = ""
+    if config_path.is_file():
+        shutil.copy2(config_path, snap_dir / "config.json")
+        has_cfg = True
+        try:
+            parsed = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                active_prof = str(parsed.get("active_profile", ""))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    has_prof = False
+    if profiles_path.is_file():
+        shutil.copy2(profiles_path, snap_dir / "profiles.json")
+        has_prof = True
+
+    manifest = {
+        "reason": clean_reason,
+        "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "has_config": has_cfg,
+        "has_profiles": has_prof,
+        "active_profile": active_prof,
+    }
+    (snap_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return snap_dir
+
+
+def list_settings_backups(base_dir: Path) -> list[BackupSnapshot]:
+    """Return available config/profiles backup snapshots ordered newest-first."""
+    backups_dir = Path(base_dir) / "backups"
+    if not backups_dir.is_dir():
+        return []
+
+    snapshots: list[BackupSnapshot] = []
+    for entry in sorted(backups_dir.iterdir(), key=lambda p: p.name, reverse=True):
+        if not entry.is_dir():
+            continue
+        cfg_file = entry / "config.json"
+        prof_file = entry / "profiles.json"
+        man_file = entry / "manifest.json"
+        if not cfg_file.is_file() and not prof_file.is_file() and not man_file.is_file():
+            continue
+
+        reason = "backup"
+        ts_label = entry.name
+        active_prof = ""
+        if man_file.is_file():
+            try:
+                man = json.loads(man_file.read_text(encoding="utf-8"))
+                if isinstance(man, dict):
+                    reason = str(man.get("reason", reason))
+                    ts_label = str(man.get("created_at", ts_label))
+                    active_prof = str(man.get("active_profile", ""))
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        snapshots.append(
+            BackupSnapshot(
+                path=entry,
+                name=entry.name,
+                timestamp_label=ts_label,
+                reason=reason,
+                has_config=cfg_file.is_file(),
+                has_profiles=prof_file.is_file(),
+                active_profile=active_prof,
+            )
+        )
+    return snapshots
+
+
+def restore_settings_backup(
+    snapshot_dir: Path,
+    config_path: Path,
+    profiles_path: Path,
+) -> tuple[bool, bool]:
+    """Restore config.json and profiles.json from a snapshot folder."""
+    snap = Path(snapshot_dir)
+    if not snap.is_dir():
+        raise FileNotFoundError(f"Backup folder not found: {snap}")
+
+    restored_cfg = False
+    restored_prof = False
+    snap_cfg = snap / "config.json"
+    snap_prof = snap / "profiles.json"
+
+    if snap_cfg.is_file():
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(snap_cfg, config_path)
+        restored_cfg = True
+
+    if snap_prof.is_file():
+        profiles_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(snap_prof, profiles_path)
+        restored_prof = True
+    else:
+        man_file = snap / "manifest.json"
+        if man_file.is_file():
+            try:
+                man = json.loads(man_file.read_text(encoding="utf-8"))
+                if isinstance(man, dict) and man.get("has_profiles") is False and profiles_path.is_file():
+                    profiles_path.unlink()
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    return restored_cfg, restored_prof

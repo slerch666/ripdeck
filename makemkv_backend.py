@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable, Optional
 
 
@@ -431,18 +432,40 @@ def _windows_creation_flags() -> int:
     return 0
 
 
-def _terminate_process(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
+def terminate_process_tree(proc: Optional[subprocess.Popen[str]]) -> None:
+    """Force-terminate a subprocess tree and close its stdout pipe so readers unblock immediately."""
+    if proc is None:
         return
+    if proc.poll() is None:
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=4,
+                    creationflags=_windows_creation_flags(),
+                )
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
     try:
-        proc.terminate()
-        proc.wait(timeout=4)
+        if proc.stdout is not None:
+            proc.stdout.close()
     except Exception:
-        try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except Exception:
-            pass
+        pass
+
+
+def _terminate_process(proc: subprocess.Popen[str]) -> None:
+    terminate_process_tree(proc)
 
 
 def run_makemkv_command(
@@ -472,27 +495,31 @@ def run_makemkv_command(
 
     try:
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
+        try:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    _terminate_process(proc)
+                    break
+
+                line = raw_line.rstrip("\r\n")
+                lines.append(line)
+
+                status = parse_status_line(line)
+                if status:
+                    status_text = status
+
+                prgv = parse_progress_line(line)
+                if prgv:
+                    if progress_callback:
+                        progress_callback(prgv[0], prgv[1], prgv[2], status_text)
+                    continue
+
+                if log_callback and line:
+                    log_callback(line)
+        except (ValueError, OSError):
             if cancel_event and cancel_event.is_set():
                 cancelled = True
-                _terminate_process(proc)
-                break
-
-            line = raw_line.rstrip("\r\n")
-            lines.append(line)
-
-            status = parse_status_line(line)
-            if status:
-                status_text = status
-
-            prgv = parse_progress_line(line)
-            if prgv:
-                if progress_callback:
-                    progress_callback(prgv[0], prgv[1], prgv[2], status_text)
-                continue
-
-            if log_callback and line:
-                log_callback(line)
 
         if cancel_event and cancel_event.is_set() and not cancelled:
             cancelled = True
@@ -507,19 +534,86 @@ def run_makemkv_command(
             process_callback(None)
 
 
+def _win32_ioctl_eject(drive_letter: str) -> bool:
+    """Unlock and eject a Windows optical drive via IOCTL_STORAGE_EJECT_MEDIA."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.DeviceIoControl.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_RW = 0x00000003
+    OPEN_EXISTING = 3
+    INVALID_HANDLE = wintypes.HANDLE(-1).value
+    IOCTL_STORAGE_MEDIA_REMOVAL = 0x002D4804
+    IOCTL_STORAGE_EJECT_MEDIA = 0x002D4808
+
+    handle = kernel32.CreateFileW(
+        f"\\\\.\\{drive_letter}",
+        GENERIC_READ,
+        FILE_SHARE_RW,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if not handle or handle == INVALID_HANDLE:
+        return False
+    try:
+        bytes_ret = wintypes.DWORD(0)
+        unlock_flag = ctypes.c_byte(0)
+        kernel32.DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_MEDIA_REMOVAL,
+            ctypes.byref(unlock_flag),
+            1,
+            None,
+            0,
+            ctypes.byref(bytes_ret),
+            None,
+        )
+        ok = bool(
+            kernel32.DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_EJECT_MEDIA,
+                None,
+                0,
+                None,
+                0,
+                ctypes.byref(bytes_ret),
+                None,
+            )
+        )
+        return ok
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def eject_optical_drive(device_path: str) -> bool:
-    """Eject a Windows optical drive by drive letter (e.g. 'D:' or 'E:\\') using WinMM."""
+    """Eject a Windows optical drive via native Win32 DeviceIoControl with WinMM fallback."""
     if sys.platform != "win32":
         return False
     cleaned = (device_path or "").strip()
     if not cleaned:
         return False
-    # Extract single drive letter (e.g. "D:" from "D:" or "D:\\" or "\\Device\\CdRom0")
+    # Extract single drive letter (e.g. "A:" or "D:" from "D:\\")
     drive_letter = ""
     if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":":
         drive_letter = f"{cleaned[0].upper()}:"
     if not drive_letter:
         return False
+
+    try:
+        if _win32_ioctl_eject(drive_letter):
+            return True
+        time.sleep(1.2)
+        if _win32_ioctl_eject(drive_letter):
+            return True
+    except Exception:
+        pass
 
     try:
         import ctypes
