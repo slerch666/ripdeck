@@ -35,6 +35,13 @@ DEFAULT_FFMPEG_PATHS = (
     str(Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"),
 )
 
+DEFAULT_HANDBRAKE_PATHS = (
+    r"C:\Program Files\HandBrake\HandBrakeCLI.exe",
+    r"C:\Program Files (x86)\HandBrake\HandBrakeCLI.exe",
+    r"C:\HandBrake\HandBrakeCLI.exe",
+    str(Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / "HandBrakeCLI.exe"),
+)
+
 # Official Plex / Jellyfin TV & Movie local extra folder names
 PLEX_EXTRA_TYPES: tuple[str, ...] = (
     "Featurettes",
@@ -611,6 +618,7 @@ class AppConfig:
     makemkv_path: str = DEFAULT_MAKEMKV_PATHS[0]
     mkvmerge_path: str = DEFAULT_MKVMERGE_PATHS[0]
     ffmpeg_path: str = ""
+    handbrake_path: str = ""
     makemkv_profile_path: str = ""
     makemkv_directio: bool = False
     staging_dir: str = ""
@@ -643,6 +651,15 @@ class AppConfig:
     last_start_episode: int = 1
     last_movie_year: str = ""
     last_imdb_id: str = ""
+    compress_preset: str = "balanced_1080p_hevc"
+    compress_audio_mode: str = "copy_all"
+    compress_keep_all_subs: bool = True
+    compress_custom_json_path: str = ""
+    compress_custom_preset_name: str = ""
+    compress_output_dir: str = ""
+    compress_replace_original: bool = False
+    auto_compress_extras: bool = False
+    auto_compress_all_rips: bool = False
 
     def __post_init__(self) -> None:
         if not self.libraries:
@@ -760,6 +777,7 @@ class AppConfig:
             makemkv_path=detect_makemkv_path() or DEFAULT_MAKEMKV_PATHS[0],
             mkvmerge_path=detect_mkvmerge_path() or DEFAULT_MKVMERGE_PATHS[0],
             ffmpeg_path=detect_ffmpeg_path() or "",
+            handbrake_path=detect_handbrake_path() or "",
             makemkv_profile_path="",
             makemkv_directio=False,
             staging_dir=str(base_dir / "staging"),
@@ -796,6 +814,15 @@ class AppConfig:
             last_start_episode=1,
             last_movie_year="",
             last_imdb_id="",
+            compress_preset="balanced_1080p_hevc",
+            compress_audio_mode="copy_all",
+            compress_keep_all_subs=True,
+            compress_custom_json_path="",
+            compress_custom_preset_name="",
+            compress_output_dir="",
+            compress_replace_original=False,
+            auto_compress_extras=False,
+            auto_compress_all_rips=False,
         )
 
 
@@ -823,6 +850,11 @@ def detect_mkvmerge_path() -> Optional[str]:
 def detect_ffmpeg_path() -> Optional[str]:
     """Return an existing ffmpeg.exe path from common locations or PATH."""
     return _find_executable(DEFAULT_FFMPEG_PATHS, ("ffmpeg.exe", "ffmpeg"))
+
+
+def detect_handbrake_path() -> Optional[str]:
+    """Return an existing HandBrakeCLI.exe path from common locations or PATH."""
+    return _find_executable(DEFAULT_HANDBRAKE_PATHS, ("HandBrakeCLI.exe", "HandBrakeCLI"))
 
 
 def find_mkvextract_path(mkvmerge_path: str) -> Optional[str]:
@@ -923,6 +955,7 @@ class ConfigManager:
             makemkv_path=str(raw.get("makemkv_path", defaults.makemkv_path)),
             mkvmerge_path=str(raw.get("mkvmerge_path", defaults.mkvmerge_path)),
             ffmpeg_path=str(raw.get("ffmpeg_path", defaults.ffmpeg_path)),
+            handbrake_path=str(raw.get("handbrake_path", defaults.handbrake_path)),
             makemkv_profile_path=str(raw.get("makemkv_profile_path", defaults.makemkv_profile_path)),
             makemkv_directio=bool(raw.get("makemkv_directio", defaults.makemkv_directio)),
             staging_dir=str(raw.get("staging_dir", defaults.staging_dir) or defaults.staging_dir),
@@ -955,6 +988,15 @@ class ConfigManager:
             last_start_episode=max(0, int(raw["last_start_episode"])) if raw.get("last_start_episode") is not None else defaults.last_start_episode,
             last_movie_year=str(raw.get("last_movie_year", defaults.last_movie_year)),
             last_imdb_id=str(raw.get("last_imdb_id", defaults.last_imdb_id)),
+            compress_preset=str(raw.get("compress_preset", defaults.compress_preset) or defaults.compress_preset),
+            compress_audio_mode=str(raw.get("compress_audio_mode", defaults.compress_audio_mode) or defaults.compress_audio_mode),
+            compress_keep_all_subs=bool(raw.get("compress_keep_all_subs", defaults.compress_keep_all_subs)),
+            compress_custom_json_path=str(raw.get("compress_custom_json_path", defaults.compress_custom_json_path)),
+            compress_custom_preset_name=str(raw.get("compress_custom_preset_name", defaults.compress_custom_preset_name)),
+            compress_output_dir=str(raw.get("compress_output_dir", defaults.compress_output_dir)),
+            compress_replace_original=bool(raw.get("compress_replace_original", defaults.compress_replace_original)),
+            auto_compress_extras=bool(raw.get("auto_compress_extras", defaults.auto_compress_extras)),
+            auto_compress_all_rips=bool(raw.get("auto_compress_all_rips", defaults.auto_compress_all_rips)),
         )
 
         valid_profiles = (

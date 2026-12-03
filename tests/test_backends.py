@@ -1198,6 +1198,139 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertFalse(are_placeholder_episode_titles({1: "Episode 1", 2: "Real Title", 3: "Another Real Title"}))
         self.assertFalse(are_placeholder_episode_titles({1: "Episode 1", 2: "Episode 2"}))
 
+    def test_v30_handbrake_presets_cmd_progress_and_config(self) -> None:
+        from handbrake_backend import (
+            BUILTIN_COMPRESSION_PRESETS,
+            build_handbrake_cmd,
+            format_size_savings,
+            get_compression_preset,
+            parse_handbrake_preset_json,
+            parse_handbrake_progress,
+            resolve_compression_output_path,
+        )
+
+        self.assertEqual(len(BUILTIN_COMPRESSION_PRESETS), 5)
+        self.assertEqual(get_compression_preset("unknown_key").key, "balanced_1080p_hevc")
+
+        # Built-in preset command building across audio/sub modes
+        cmd_copy = build_handbrake_cmd(
+            "HandBrakeCLI.exe",
+            "in.mkv",
+            "out.mkv",
+            preset_key="balanced_1080p_hevc",
+            audio_mode="copy_all",
+            keep_all_subtitles=True,
+        )
+        self.assertIn("-e", cmd_copy)
+        self.assertIn("x265", cmd_copy)
+        self.assertIn("--markers", cmd_copy)
+        self.assertEqual(cmd_copy[cmd_copy.index("-E") + 1], "copy")
+        self.assertIn("--all-subtitles", cmd_copy)
+
+        cmd_flac = build_handbrake_cmd(
+            "HandBrakeCLI.exe",
+            "in.mkv",
+            "out.mkv",
+            preset_key="compact_extras_1080p",
+            audio_mode="flac_all",
+            keep_all_subtitles=False,
+        )
+        self.assertEqual(cmd_flac[cmd_flac.index("-E") + 1], "flac24")
+        self.assertNotIn("--all-subtitles", cmd_flac)
+
+        cmd_aac = build_handbrake_cmd(
+            "HandBrakeCLI.exe",
+            "in.mkv",
+            "out.mkv",
+            audio_mode="aac_small",
+        )
+        self.assertEqual(cmd_aac[cmd_aac.index("-E") + 1], "av_aac")
+        self.assertEqual(cmd_aac[cmd_aac.index("-B") + 1], "256")
+
+        # Custom JSON preset import + nested ChildrenArray parsing
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            json_file = base / "presets.json"
+            json_file.write_text(
+                json.dumps(
+                    {
+                        "PresetList": [
+                            {
+                                "Folder": True,
+                                "PresetName": "My Folder",
+                                "ChildrenArray": [
+                                    {"Folder": False, "PresetName": "Anime Clean 10-bit"},
+                                    {"Folder": False, "PresetName": "Movies Grain"},
+                                ],
+                            },
+                            {"Folder": False, "PresetName": "Standalone Preset"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            parsed_names = parse_handbrake_preset_json(json_file)
+            self.assertEqual(parsed_names, ["Anime Clean 10-bit", "Movies Grain", "Standalone Preset"])
+
+            cmd_custom = build_handbrake_cmd(
+                "HandBrakeCLI.exe",
+                "in.mkv",
+                "out.mkv",
+                preset_key="custom_json",
+                audio_mode="preset_default",
+                keep_all_subtitles=True,
+                custom_json_path=str(json_file),
+                custom_preset_name="Anime Clean 10-bit",
+            )
+            self.assertIn("--preset-import-file", cmd_custom)
+            self.assertEqual(cmd_custom[cmd_custom.index("-Z") + 1], "Anime Clean 10-bit")
+            self.assertNotIn("-E", cmd_custom)
+            self.assertIn("--all-subtitles", cmd_custom)
+
+            # Output path resolution (alongside vs custom dir vs replace original)
+            src = base / "Ep01.mkv"
+            src.write_bytes(b"source")
+            f_def, t_def = resolve_compression_output_path(src, output_dir="", replace_original=False)
+            self.assertEqual(f_def.name, "Ep01 [Compressed].mkv")
+            self.assertTrue(t_def.name.startswith("_animemkv_enc_tmp_"))
+            self.assertEqual(t_def.parent, src.parent)
+
+            out_sub = base / "compressed"
+            f_dir, t_dir = resolve_compression_output_path(src, output_dir=str(out_sub), replace_original=False)
+            self.assertEqual(f_dir, out_sub / "Ep01.mkv")
+            self.assertEqual(t_dir.parent, out_sub)
+
+            f_rep, t_rep = resolve_compression_output_path(src, output_dir=str(out_sub), replace_original=True)
+            self.assertEqual(f_rep, src)
+            self.assertEqual(t_rep.parent, src.parent)
+
+            # Config v2.5 -> v3.0 roundtrip
+            cfg_mgr = ConfigManager(base / "config.json")
+            cfg = AppConfig(
+                handbrake_path=r"C:\Tools\HandBrakeCLI.exe",
+                compress_preset="high_quality_1080p_hevc",
+                compress_audio_mode="flac_all",
+                compress_keep_all_subs=False,
+                auto_compress_extras=True,
+                auto_compress_all_rips=False,
+            )
+            cfg_mgr.save(cfg)
+            loaded = cfg_mgr.load()
+            self.assertEqual(loaded.handbrake_path, r"C:\Tools\HandBrakeCLI.exe")
+            self.assertEqual(loaded.compress_preset, "high_quality_1080p_hevc")
+            self.assertEqual(loaded.compress_audio_mode, "flac_all")
+            self.assertFalse(loaded.compress_keep_all_subs)
+            self.assertTrue(loaded.auto_compress_extras)
+            self.assertFalse(loaded.auto_compress_all_rips)
+
+        # Progress parser & size savings formatting
+        self.assertEqual(
+            parse_handbrake_progress("Encoding: task 1 of 1, 42.35 % (58.12 fps, avg 55.04 fps, ETA 00h04m12s)"),
+            (42, "42% • 58.1 fps • ETA 00h04m12s"),
+        )
+        self.assertIsNone(parse_handbrake_progress("Muxing: this may take awhile..."))
+        self.assertIn("75.0% smaller", format_size_savings(4 * 1024**3, 1 * 1024**3))
+
 
 if __name__ == "__main__":
     unittest.main()

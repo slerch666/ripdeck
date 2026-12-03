@@ -15,6 +15,12 @@ from typing import Optional
 from PySide6.QtCore import QObject, QThread, Signal
 
 from config_manager import PublisherProfile
+from handbrake_backend import (
+    build_handbrake_cmd,
+    format_size_savings,
+    resolve_compression_output_path,
+    run_handbrake_command,
+)
 from makemkv_backend import (
     DiscTitle,
     MEGA_TITLE_MIN_SECONDS,
@@ -55,6 +61,7 @@ from mkvmerge_backend import (
     has_kept_pcm_audio,
     inspect_mkv,
     is_pcm_audio,
+    move_file_with_progress,
     run_ffmpeg_command,
     run_mkvmerge_command,
     suggest_episode_splits,
@@ -74,6 +81,8 @@ class TitleOutcome:
     staging_mkv_path: str = ""
     finished_at: str = ""
     series_title: str = ""
+    is_extra: bool = False
+    source_mode: str = "disc"
 
 
 @dataclass
@@ -795,6 +804,8 @@ class PostProcessQueueWorker(QThread):
                 staging_mkv_path=staging_mkv_path,
                 finished_at=datetime.now().strftime("%H:%M:%S"),
                 series_title=item.series_title,
+                is_extra=is_extra,
+                source_mode=item.mode,
             )
 
         try:
@@ -1014,11 +1025,270 @@ class PostProcessQueueWorker(QThread):
             )
 
 
+# ------------------------------------------------------------------ Independent HandBrakeCLI Compression Queue Worker
+
+
+@dataclass
+class EncodeJob:
+    """One video compression job processed sequentially on the background encode queue."""
+
+    job_id: str
+    source_mkv: Path
+    handbrake_exe: str
+    preset_key: str = "balanced_1080p_hevc"
+    audio_mode: str = "copy_all"
+    keep_all_subtitles: bool = True
+    custom_json_path: str = ""
+    custom_preset_name: str = ""
+    output_dir: str = ""
+    replace_original: bool = False
+    origin_label: str = "Batch"  # "Batch" | "Auto (Extra)" | "Auto (Rip)"
+
+    @property
+    def short_tag(self) -> str:
+        name = self.source_mkv.name
+        if len(name) > 28:
+            name = name[:25].rstrip() + "..."
+        return f"Compress | {name}"
+
+
+@dataclass
+class EncodeOutcome:
+    """Completion record for a single EncodeJob."""
+
+    job_id: str
+    source_mkv: str
+    output_mkv: str
+    origin_label: str
+    preset_label: str
+    status: str  # "succeeded" | "failed" | "cancelled"
+    before_bytes: int = 0
+    after_bytes: int = 0
+    savings_text: str = ""
+    error_message: str = ""
+    finished_at: str = ""
+
+
+class EncodeQueueWorker(QThread):
+    """Independent background worker encoding finished/standalone MKVs via HandBrakeCLI without stalling MakeMKV."""
+
+    log_line = Signal(str)
+    status_changed = Signal(str)
+    progress_changed = Signal(int)
+    queue_changed = Signal()
+    job_finished = Signal(object)  # EncodeOutcome
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._cond = threading.Condition()
+        self._pending: deque[Optional[EncodeJob]] = deque()
+        self._active_job: Optional[EncodeJob] = None
+        self._active_detail: str = ""
+        self._stop_event = threading.Event()
+        self._cancel_current_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen[str]] = None
+
+    def _set_active_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
+        with self._proc_lock:
+            self._active_proc = proc
+
+    def enqueue(self, job: EncodeJob) -> None:
+        with self._cond:
+            self._pending.append(job)
+            self._cond.notify_all()
+        self.queue_changed.emit()
+
+    def is_busy(self) -> bool:
+        with self._cond:
+            return (self._active_job is not None) or any(x is not None for x in self._pending)
+
+    def snapshot_queue(self) -> tuple[Optional[EncodeJob], list[EncodeJob], str]:
+        with self._cond:
+            waiting = [x for x in self._pending if x is not None]
+            return self._active_job, waiting, self._active_detail
+
+    def remove_pending_job(self, job_id: str) -> bool:
+        removed = False
+        with self._cond:
+            new_q: deque[Optional[EncodeJob]] = deque()
+            for x in self._pending:
+                if x is not None and x.job_id == job_id and not removed:
+                    removed = True
+                    continue
+                new_q.append(x)
+            self._pending = new_q
+        if removed:
+            self.queue_changed.emit()
+        return removed
+
+    def cancel_current(self) -> bool:
+        with self._cond:
+            active = self._active_job is not None
+        if not active:
+            return False
+        self._cancel_current_event.set()
+        with self._proc_lock:
+            proc = self._active_proc
+        terminate_process_tree(proc)
+        return True
+
+    def cancel_all(self) -> None:
+        self._cancel_current_event.set()
+        with self._proc_lock:
+            proc = self._active_proc
+        terminate_process_tree(proc)
+        with self._cond:
+            self._pending.clear()
+            self._cond.notify_all()
+        self.queue_changed.emit()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self.cancel_all()
+        with self._cond:
+            self._pending.append(None)
+            self._cond.notify_all()
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            with self._cond:
+                while not self._pending:
+                    self._cond.wait()
+                job = self._pending.popleft()
+                if job is None:
+                    self._active_job = None
+                    self._active_detail = ""
+                    break
+                self._active_job = job
+                self._active_detail = "Starting..."
+
+            self._cancel_current_event.clear()
+            self.queue_changed.emit()
+            try:
+                outcome = self._encode_one(job)
+                self.job_finished.emit(outcome)
+            finally:
+                with self._cond:
+                    self._active_job = None
+                    self._active_detail = ""
+                    empty_now = not any(x is not None for x in self._pending)
+                self.queue_changed.emit()
+                if empty_now:
+                    self.progress_changed.emit(0)
+                    self.status_changed.emit("Compression queue idle.")
+
+    def _encode_one(self, job: EncodeJob) -> EncodeOutcome:
+        src = Path(job.source_mkv)
+        preset_disp = job.custom_preset_name or job.preset_key
+        temp_out: Optional[Path] = None
+        before_bytes = 0
+        try:
+            if not src.is_file():
+                raise FileNotFoundError(f"Source MKV not found: {src}")
+            if not job.handbrake_exe or not Path(job.handbrake_exe).is_file():
+                raise FileNotFoundError(f"HandBrakeCLI.exe not found at: {job.handbrake_exe or '(unset)'}")
+
+            before_bytes = src.stat().st_size
+            final_target, temp_out = resolve_compression_output_path(
+                src,
+                output_dir=job.output_dir,
+                replace_original=job.replace_original,
+            )
+            temp_out.parent.mkdir(parents=True, exist_ok=True)
+
+            cmd = build_handbrake_cmd(
+                job.handbrake_exe,
+                src,
+                temp_out,
+                preset_key=job.preset_key,
+                audio_mode=job.audio_mode,
+                keep_all_subtitles=job.keep_all_subtitles,
+                custom_json_path=job.custom_json_path,
+                custom_preset_name=job.custom_preset_name,
+            )
+            self.log_line.emit(f"[{job.short_tag}] {' '.join(cmd)}")
+            with self._cond:
+                self._active_detail = "Encoding..."
+            self.status_changed.emit(f"Compressing {src.name}...")
+            self.progress_changed.emit(0)
+
+            def on_prog(pct: int, detail: str) -> None:
+                with self._cond:
+                    self._active_detail = detail
+                self.progress_changed.emit(pct)
+                self.status_changed.emit(f"Compressing {src.name} — {detail}")
+
+            rc, out = run_handbrake_command(
+                cmd,
+                log_callback=lambda line: self.log_line.emit(f"[{job.short_tag}] {line}"),
+                progress_callback=on_prog,
+                cancel_event=self._cancel_current_event,
+                process_callback=self._set_active_proc,
+            )
+
+            if self._cancel_current_event.is_set() or rc == -1:
+                if temp_out and temp_out.exists():
+                    temp_out.unlink(missing_ok=True)
+                return EncodeOutcome(
+                    job_id=job.job_id,
+                    source_mkv=str(src),
+                    output_mkv="",
+                    origin_label=job.origin_label,
+                    preset_label=preset_disp,
+                    status="cancelled",
+                    before_bytes=before_bytes,
+                    error_message="Cancelled by user.",
+                    finished_at=datetime.now().strftime("%H:%M:%S"),
+                )
+
+            if rc != 0:
+                raise RuntimeError(f"HandBrakeCLI exited with code {rc}.\n{out[-300:]}")
+            if not temp_out.is_file() or temp_out.stat().st_size <= 0:
+                raise RuntimeError("HandBrakeCLI finished without producing a valid non-empty MKV.")
+
+            after_bytes = temp_out.stat().st_size
+            move_file_with_progress(temp_out, final_target)
+            savings = format_size_savings(before_bytes, after_bytes)
+            self.progress_changed.emit(100)
+            self.log_line.emit(f"[{job.short_tag}] Finished -> {final_target.name} ({savings})")
+            return EncodeOutcome(
+                job_id=job.job_id,
+                source_mkv=str(src),
+                output_mkv=str(final_target),
+                origin_label=job.origin_label,
+                preset_label=preset_disp,
+                status="succeeded",
+                before_bytes=before_bytes,
+                after_bytes=after_bytes,
+                savings_text=savings,
+                finished_at=datetime.now().strftime("%H:%M:%S"),
+            )
+        except Exception as exc:
+            if temp_out and temp_out.exists():
+                try:
+                    temp_out.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.log_line.emit(f"[{job.short_tag}] [ERROR] {exc}")
+            return EncodeOutcome(
+                job_id=job.job_id,
+                source_mkv=str(src),
+                output_mkv="",
+                origin_label=job.origin_label,
+                preset_label=preset_disp,
+                status="failed",
+                before_bytes=before_bytes,
+                error_message=str(exc),
+                finished_at=datetime.now().strftime("%H:%M:%S"),
+            )
+
+
 # ------------------------------------------------------------------ Multi-Drive Queue Manager
 
 
 class QueueManager(QObject):
-    """Coordinates N concurrent optical drive rip workers + 1 sequential post-processing queue."""
+    """Coordinates N concurrent optical drive rip workers + sequential post-processing + compression queues."""
 
     log_line = Signal(str)
     busy_drives_changed = Signal(set)  # set[str] of disc_specs currently ripping
@@ -1030,6 +1300,10 @@ class QueueManager(QObject):
     jobs_changed = Signal()
     review_requested = Signal(object, object, list, list, str, int, object)
     outcome_recorded = Signal(object)  # TitleOutcome
+    encode_status = Signal(str)
+    encode_progress = Signal(int)
+    encode_queue_changed = Signal()
+    encode_outcome_recorded = Signal(object)  # EncodeOutcome
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -1045,6 +1319,14 @@ class QueueManager(QObject):
         self._process_worker.item_finished.connect(self.outcome_recorded)
         self._process_worker.start()
 
+        self._encode_worker = EncodeQueueWorker(self)
+        self._encode_worker.log_line.connect(self.log_line)
+        self._encode_worker.status_changed.connect(self.encode_status)
+        self._encode_worker.progress_changed.connect(self.encode_progress)
+        self._encode_worker.queue_changed.connect(self.encode_queue_changed)
+        self._encode_worker.job_finished.connect(self.encode_outcome_recorded)
+        self._encode_worker.start()
+
     def busy_drives(self) -> set[str]:
         return set(self._rip_workers.keys())
 
@@ -1055,13 +1337,28 @@ class QueueManager(QObject):
         return disc_spec in self._ejected_drives
 
     def has_active_work(self) -> bool:
-        return bool(self._rip_workers) or self._process_worker.is_busy()
+        return bool(self._rip_workers) or self._process_worker.is_busy() or self._encode_worker.is_busy()
 
     def snapshot_queue(self) -> tuple[Optional[PostProcessItem], list[PostProcessItem], str]:
         return self._process_worker.snapshot_queue()
 
     def remove_pending_item(self, item_id: str) -> bool:
         return self._process_worker.remove_pending_item(item_id)
+
+    def enqueue_encode_job(self, job: EncodeJob) -> None:
+        self._encode_worker.enqueue(job)
+
+    def snapshot_encode_queue(self) -> tuple[Optional[EncodeJob], list[EncodeJob], str]:
+        return self._encode_worker.snapshot_queue()
+
+    def remove_pending_encode_job(self, job_id: str) -> bool:
+        return self._encode_worker.remove_pending_job(job_id)
+
+    def cancel_current_encode(self) -> bool:
+        return self._encode_worker.cancel_current()
+
+    def cancel_all_encodes(self) -> None:
+        self._encode_worker.cancel_all()
 
     def enqueue_disc_batch(self, batch: DiscRipBatch) -> None:
         if batch.disc_spec in self._rip_workers:
@@ -1126,6 +1423,7 @@ class QueueManager(QObject):
         for worker in list(self._rip_workers.values()):
             worker.cancel()
         self._process_worker.cancel_all()
+        self._encode_worker.cancel_all()
 
     def shutdown(self) -> None:
         for worker in list(self._rip_workers.values()):
@@ -1134,3 +1432,5 @@ class QueueManager(QObject):
         self._rip_workers.clear()
         self._process_worker.shutdown()
         self._process_worker.wait(3000)
+        self._encode_worker.shutdown()
+        self._encode_worker.wait(3000)

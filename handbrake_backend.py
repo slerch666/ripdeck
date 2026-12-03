@@ -1,0 +1,286 @@
+"""Pure-Python HandBrakeCLI backend for video compression presets, JSON import, progress parsing, and safe execution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from typing import Callable, Optional
+
+from makemkv_backend import _windows_creation_flags, terminate_process_tree
+from mkvmerge_backend import _resolve_unique_target
+
+
+@dataclass(frozen=True)
+class CompressionPreset:
+    """User-friendly compression preset mapped to HandBrakeCLI flags."""
+
+    key: str
+    label: str
+    description: str
+    extra_args: tuple[str, ...]
+
+
+BUILTIN_COMPRESSION_PRESETS: tuple[CompressionPreset, ...] = (
+    CompressionPreset(
+        key="balanced_1080p_hevc",
+        label="Balanced 1080p — Small & Sharp (H.265, Recommended)",
+        description="Great balance of file size and crisp quality (H.265 RF 20, medium speed, up to 1080p).",
+        extra_args=("-f", "av_mkv", "-e", "x265", "--encoder-preset", "medium", "-q", "20", "--maxWidth", "1920", "--maxHeight", "1080"),
+    ),
+    CompressionPreset(
+        key="high_quality_1080p_hevc",
+        label="High Quality 1080p — Archival (H.265 10-bit)",
+        description="Near-transparent archival encode (10-bit H.265 RF 18, slower for clean gradients, up to 1080p).",
+        extra_args=("-f", "av_mkv", "-e", "x265_10bit", "--encoder-preset", "slow", "-q", "18", "--maxWidth", "1920", "--maxHeight", "1080"),
+    ),
+    CompressionPreset(
+        key="compact_extras_1080p",
+        label="Compact Bonus / Extras — Maximum Savings (H.265)",
+        description="Fast, tight compression ideal for bonus features, trailers, and interviews (H.265 RF 24, fast).",
+        extra_args=("-f", "av_mkv", "-e", "x265", "--encoder-preset", "fast", "-q", "24", "--maxWidth", "1920", "--maxHeight", "1080"),
+    ),
+    CompressionPreset(
+        key="compatible_1080p_h264",
+        label="Max Compatibility 1080p — Plays Everywhere (H.264)",
+        description="Universal H.264 compatibility for older TVs, browsers, and streaming sticks (RF 20, up to 1080p).",
+        extra_args=("-f", "av_mkv", "-e", "x264", "--encoder-preset", "medium", "-q", "20", "--maxWidth", "1920", "--maxHeight", "1080"),
+    ),
+    CompressionPreset(
+        key="compact_720p",
+        label="Small 720p — Portable / Mobile Friendly (H.265)",
+        description="Downscales cleanly to 720p for phones, tablets, and travel libraries (H.265 RF 22).",
+        extra_args=("-f", "av_mkv", "-e", "x265", "--encoder-preset", "medium", "-q", "22", "--maxWidth", "1280", "--maxHeight", "720"),
+    ),
+)
+
+CUSTOM_JSON_PRESET_KEY = "custom_json"
+CUSTOM_JSON_PRESET_LABEL = "Custom HandBrake Preset (.json file)..."
+
+COMPRESSION_AUDIO_MODES: tuple[tuple[str, str], ...] = (
+    ("copy_all", "Keep Original Audio (Copy All Tracks — Lossless)"),
+    ("flac_all", "Compress Audio to Lossless FLAC (Smaller PCM/Lossless)"),
+    ("aac_small", "Shrink Audio to High-Quality AAC 256k (Smallest Size)"),
+    ("preset_default", "Use Preset's Built-In Audio Settings"),
+)
+
+
+def get_compression_preset(key: str) -> CompressionPreset:
+    """Return the matching built-in CompressionPreset or fallback to balanced_1080p_hevc."""
+    cleaned = (key or "").strip()
+    for preset in BUILTIN_COMPRESSION_PRESETS:
+        if preset.key == cleaned:
+            return preset
+    return BUILTIN_COMPRESSION_PRESETS[0]
+
+
+def parse_handbrake_preset_json(json_path: str | Path) -> list[str]:
+    """Extract ordered, unique preset names from a HandBrake exported .json file."""
+    path = Path(json_path)
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def _walk(node: object) -> None:
+        if isinstance(node, list):
+            for entry in node:
+                _walk(entry)
+            return
+        if not isinstance(node, dict):
+            return
+        children = node.get("ChildrenArray")
+        if isinstance(children, list) and children:
+            for child in children:
+                _walk(child)
+        preset_name = str(node.get("PresetName") or "").strip()
+        if preset_name and not node.get("Folder", False) and preset_name not in seen:
+            seen.add(preset_name)
+            names.append(preset_name)
+
+    if isinstance(raw, dict):
+        if isinstance(raw.get("PresetList"), list):
+            _walk(raw["PresetList"])
+        else:
+            _walk(raw)
+    elif isinstance(raw, list):
+        _walk(raw)
+    return names
+
+
+def build_handbrake_cmd(
+    handbrake_exe: str,
+    input_path: str | Path,
+    output_path: str | Path,
+    preset_key: str = "balanced_1080p_hevc",
+    audio_mode: str = "copy_all",
+    keep_all_subtitles: bool = True,
+    custom_json_path: str = "",
+    custom_preset_name: str = "",
+) -> list[str]:
+    """Build a complete HandBrakeCLI command honoring preset, audio mode, subtitles, and chapters."""
+    cmd: list[str] = [handbrake_exe, "-i", str(input_path), "-o", str(output_path)]
+
+    if preset_key == CUSTOM_JSON_PRESET_KEY and custom_json_path.strip():
+        cmd.extend(["--preset-import-file", custom_json_path.strip()])
+        if custom_preset_name.strip():
+            cmd.extend(["-Z", custom_preset_name.strip()])
+    else:
+        preset = get_compression_preset(preset_key)
+        cmd.extend(preset.extra_args)
+        cmd.append("--markers")
+
+    if audio_mode == "copy_all":
+        cmd.extend(["--all-audio", "-E", "copy"])
+    elif audio_mode == "flac_all":
+        cmd.extend(["--all-audio", "-E", "flac24"])
+    elif audio_mode == "aac_small":
+        cmd.extend(["--all-audio", "-E", "av_aac", "-B", "256"])
+
+    if keep_all_subtitles:
+        cmd.append("--all-subtitles")
+
+    return cmd
+
+
+_HB_PROGRESS_RE = re.compile(
+    r"Encoding:\s*task\s+\d+\s+of\s+\d+,\s*(\d+(?:\.\d+)?)\s*%(?:\s*\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+
+
+def parse_handbrake_progress(line: str) -> Optional[tuple[int, str]]:
+    """Parse HandBrakeCLI Encoding progress lines into (percent_int, concise_detail)."""
+    m = _HB_PROGRESS_RE.search(line or "")
+    if not m:
+        return None
+    pct = max(0, min(100, int(float(m.group(1)))))
+    extra = (m.group(2) or "").strip()
+    if not extra:
+        return pct, f"{pct}%"
+
+    parts: list[str] = [f"{pct}%"]
+    fps_m = re.search(r"(\d+(?:\.\d+)?)\s*fps", extra, re.IGNORECASE)
+    if fps_m:
+        parts.append(f"{float(fps_m.group(1)):.1f} fps")
+    eta_m = re.search(r"ETA\s*([0-9hms:]+)", extra, re.IGNORECASE)
+    if eta_m:
+        parts.append(f"ETA {eta_m.group(1)}")
+    return pct, " • ".join(parts)
+
+
+def resolve_compression_output_path(
+    source_mkv: Path,
+    output_dir: str = "",
+    replace_original: bool = False,
+) -> tuple[Path, Path]:
+    """Return (final_output_path, safe_temp_path) for an encode job."""
+    src = Path(source_mkv)
+    if replace_original:
+        dest_dir = src.parent
+        final_path = src
+    elif (output_dir or "").strip():
+        dest_dir = Path(output_dir.strip())
+        final_path = _resolve_unique_target(dest_dir / src.name)
+    else:
+        dest_dir = src.parent
+        final_path = _resolve_unique_target(dest_dir / f"{src.stem} [Compressed].mkv")
+
+    stamp = int(time.time())
+    safe_stem = src.stem[:48] or "video"
+    temp_path = dest_dir / f"_animemkv_enc_tmp_{safe_stem}_{stamp}.mkv"
+    counter = 2
+    while temp_path.exists():
+        temp_path = dest_dir / f"_animemkv_enc_tmp_{safe_stem}_{stamp}_{counter}.mkv"
+        counter += 1
+    return final_path, temp_path
+
+
+def _fmt_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GB"
+    return f"{num_bytes / (1024 ** 2):.1f} MB"
+
+
+def format_size_savings(before_bytes: int, after_bytes: int) -> str:
+    """Return human-readable size comparison and percentage saved."""
+    b_str = _fmt_size(max(0, before_bytes))
+    a_str = _fmt_size(max(0, after_bytes))
+    if before_bytes <= 0:
+        return f"{b_str} -> {a_str}"
+    saved_pct = ((before_bytes - after_bytes) / before_bytes) * 100.0
+    if saved_pct >= 0.05:
+        return f"{b_str} -> {a_str} ({saved_pct:.1f}% smaller)"
+    if saved_pct <= -0.05:
+        return f"{b_str} -> {a_str} ({abs(saved_pct):.1f}% larger)"
+    return f"{b_str} -> {a_str} (same size)"
+
+
+def run_handbrake_command(
+    cmd: list[str],
+    log_callback: Optional[Callable[[str], None]] = None,
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    process_callback: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
+) -> tuple[int, str]:
+    """Execute HandBrakeCLI synchronously with carriage-return progress parsing and clean cancellation."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=_windows_creation_flags(),
+    )
+    if process_callback:
+        process_callback(proc)
+
+    lines: list[str] = []
+    cancelled = False
+    try:
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    terminate_process_tree(proc)
+                    break
+
+                for segment in raw_line.replace("\r", "\n").splitlines():
+                    seg = segment.strip()
+                    if not seg:
+                        continue
+                    prog = parse_handbrake_progress(seg)
+                    if prog is not None:
+                        if progress_callback:
+                            progress_callback(prog[0], prog[1])
+                        continue
+                    lines.append(seg)
+                    if log_callback:
+                        log_callback(seg)
+        except (ValueError, OSError):
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+
+        if cancel_event and cancel_event.is_set() and not cancelled:
+            cancelled = True
+            terminate_process_tree(proc)
+
+        return_code = proc.wait()
+        if cancelled:
+            return -1, "\n".join(lines)
+        return return_code, "\n".join(lines)
+    finally:
+        if process_callback:
+            process_callback(None)

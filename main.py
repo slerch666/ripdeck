@@ -13,7 +13,7 @@ from config_manager import AppConfig, ConfigManager, ProfileManager
 from makemkv_backend import DiscTitle
 from pipeline_worker import MetadataLookupWorker
 from theme_manager import ACCENT_PRESETS, THEME_MODES, apply_theme
-from ui_mainwindow import BackupRestoreDialog, CustomSearchDialog, FirstRunDialog, MainWindow
+from ui_mainwindow import BackupRestoreDialog, CustomSearchDialog, FirstRunDialog, MainWindow, SettingsDialog
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,8 +55,9 @@ def main(argv: list[str] | None = None) -> int:
         assert window.start_ep_spin.minimum() == 0
         assert window.mode_b_start_ep_spin.minimum() == 0
         assert window.library_mode_combo.count() >= 3
-        assert window.mode_tabs.count() == 3
+        assert window.mode_tabs.count() == 4
         assert window.mode_tabs.tabText(0) == "1. Rip Optical Disc"
+        assert window.mode_tabs.tabText(3) == "4. Compress Video"
         assert window.titles_table.columnCount() == 11
         assert window.review_track_widget.table.columnCount() == 10
         assert window.review_chapter_widget.table.columnCount() == 7
@@ -76,6 +77,29 @@ def main(argv: list[str] | None = None) -> int:
         assert window.empty_hint_frame is not None
         assert window.apply_review_to_disc_cb is not None
         assert bool(window.profile_summary_label.text())
+
+        # Tab 4 (Compress Video) smoke guards
+        assert window.auto_compress_extras_cb is not None
+        assert window.auto_compress_all_cb is not None
+        assert window.compress_preset_combo.count() >= 6
+        assert window.compress_audio_combo.count() >= 4
+        assert window.compress_keep_subs_cb.isChecked()
+        assert not window.compress_replace_cb.isChecked()
+        assert window.compress_progress_bar is not None
+        assert window.compress_queue_table is not None
+        assert window.queue_manager.snapshot_encode_queue() == (None, [], "")
+        assert window.compress_custom_row.isHidden()
+        custom_idx = window.compress_preset_combo.findData("custom_json")
+        assert custom_idx >= 0
+        window.compress_preset_combo.setCurrentIndex(custom_idx)
+        assert not window.compress_custom_row.isHidden()
+        window.compress_preset_combo.setCurrentIndex(0)
+        assert window.compress_custom_row.isHidden()
+
+        # Exercise SettingsDialog HandBrakeCLI field without mutating disk files
+        sdlg = SettingsDialog(cfg, profile_mgr, parent=window)
+        assert sdlg.handbrake_edit is not None
+        sdlg.close()
 
         # Exercise 3-step Guided Setup Wizard & Backup/Restore dialog without mutating disk files
         wiz = FirstRunDialog(cfg, profile_mgr, is_rerun=True, parent=window)
