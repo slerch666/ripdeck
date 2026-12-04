@@ -2460,7 +2460,7 @@ class JobsDialog(QDialog):
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
 
-        q_group = QGroupBox("Active & Waiting Post-Process Queue (FIFO)")
+        q_group = QGroupBox("Active && Waiting Post-Process Queue (FIFO)")
         ql = QVBoxLayout(q_group)
         ql.setSpacing(6)
         self.queue_table = QTableWidget(0, 5)
@@ -2499,7 +2499,7 @@ class JobsDialog(QDialog):
         layout.addWidget(done_group, 1)
 
         btn_row = QHBoxLayout()
-        self.load_btn = QPushButton("Load Selected Staging MKV into Mode B")
+        self.load_btn = QPushButton("Load Selected Staging MKV into Process Existing")
         self.load_btn.clicked.connect(self._on_load_selected)
         btn_row.addWidget(self.load_btn)
         self.del_staging_btn = QPushButton("Delete Selected Staging MKV")
@@ -2545,7 +2545,7 @@ class JobsDialog(QDialog):
             state_cell = QTableWidgetItem(state_txt)
             state_cell.setForeground(QColor("#38bdf8" if is_running else "#f59e0b"))
             state_cell.setData(Qt.ItemDataRole.UserRole, "" if is_running else it.item_id)
-            src_txt = f"{it.disc_spec} ({it.device_path})" if it.disc_spec else ("Mode B" if it.mode == "mkv" else it.title_label)
+            src_txt = f"{it.disc_spec} ({it.device_path})" if it.disc_spec else ("Process Existing" if it.mode == "mkv" else it.title_label)
             dest_txt = str(it.extras_output_dir if it.role == "Extra" else it.main_output_dir)
             self.queue_table.setItem(r_idx, 0, state_cell)
             self.queue_table.setItem(r_idx, 1, QTableWidgetItem(src_txt))
@@ -2565,7 +2565,7 @@ class JobsDialog(QDialog):
         self.summary_label.setText(
             f"Mux Queue: {running_n} running, {len(waiting)} waiting in FIFO{enc_note}  •  "
             f"Completed: {succeeded} succeeded, {failed} failed, {skipped} skipped. "
-            "Preserved staging MKVs can be loaded into Tab 3 (Mode B)."
+            "Preserved staging MKVs can be loaded into Tab 3 (Process Existing)."
         )
 
         self.done_table.setRowCount(len(self.outcomes))
@@ -6109,15 +6109,16 @@ class MainWindow(QMainWindow):
         # Pre-rip audio language sanity check (zero false positives: checks actual scanned disc streams)
         non_extra_with_audio = [
             t for t in checked_titles
-            if self._get_title_role(t) != "Extra" and any(s.stream_type == "Audio" for s in t.streams)
+            if self._get_title_role(t) != "Extra"
+            and any((s.stream_type or "").lower() == "audio" for s in t.streams.values())
         ]
         prim_lang = (profile.audio_primary_lang or "").strip().lower()
         if non_extra_with_audio and prim_lang and profile.audio_mode != "all_non_commentary":
             disc_langs = sorted({
                 (s.lang_code or "").strip().lower()
                 for t in non_extra_with_audio
-                for s in t.streams
-                if s.stream_type == "Audio" and (s.lang_code or "").strip()
+                for s in t.streams.values()
+                if (s.stream_type or "").lower() == "audio" and (s.lang_code or "").strip()
             })
             if disc_langs and prim_lang not in disc_langs:
                 langs_txt = ", ".join(c.upper() for c in disc_langs)
