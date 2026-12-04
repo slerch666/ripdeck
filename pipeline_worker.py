@@ -39,6 +39,7 @@ from metadata_backend import (
     fetch_season_episodes,
     fetch_tmdb_movie_imdb_id,
     search_imdb_movies,
+    search_omdb_movies,
     search_tmdb_movies,
     search_tv_shows,
 )
@@ -349,6 +350,7 @@ class MetadataLookupWorker(QThread):
         tmdb_key: str = "",
         tvdb_key: str = "",
         tvdb_pin: str = "",
+        omdb_key: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -360,6 +362,7 @@ class MetadataLookupWorker(QThread):
         self.tmdb_key = tmdb_key
         self.tvdb_key = tvdb_key
         self.tvdb_pin = tvdb_pin
+        self.omdb_key = omdb_key
 
     def run(self) -> None:
         try:
@@ -370,6 +373,7 @@ class MetadataLookupWorker(QThread):
                     tmdb_api_key=self.tmdb_key,
                     tvdb_api_key=self.tvdb_key,
                     tvdb_pin=self.tvdb_pin,
+                    omdb_api_key=self.omdb_key,
                 )
                 self.shows_found.emit(res)
             elif self.action == "fetch_episodes":
@@ -380,11 +384,14 @@ class MetadataLookupWorker(QThread):
                     tmdb_api_key=self.tmdb_key,
                     tvdb_api_key=self.tvdb_key,
                     tvdb_pin=self.tvdb_pin,
+                    omdb_api_key=self.omdb_key,
                 )
                 self.episodes_fetched.emit(eps)
             elif self.action == "search_movie":
-                # Prefer IMDb free suggestion endpoint; enrich/fallback via TMDB if key configured
+                # Prefer IMDb free suggestion endpoint; enrich/fallback via OMDb or TMDB if configured
                 movies = search_imdb_movies(self.query)
+                if not movies and self.omdb_key.strip():
+                    movies = search_omdb_movies(self.query, self.omdb_key)
                 if not movies and self.tmdb_key.strip():
                     tmdb_movies = search_tmdb_movies(self.query, self.tmdb_key)
                     enriched = []

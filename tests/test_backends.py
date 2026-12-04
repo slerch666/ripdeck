@@ -1075,7 +1075,7 @@ class TestMkvmergeBackend(unittest.TestCase):
         # Configured-only TV provider filtering
         self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="", tvdb_api_key="")), ["Jikan", "TVMaze"])
         self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="abc", tvdb_api_key="")), ["TMDB", "Jikan", "TVMaze"])
-        self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="abc", tvdb_api_key="xyz")), ["TMDB", "TVDB", "Jikan", "TVMaze"])
+        self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="abc", omdb_api_key="xyz")), ["TMDB", "OMDb", "Jikan", "TVMaze"])
 
         # Rotating file logger writes to <base>/logs/animemkv.log without duplicating handlers
         with tempfile.TemporaryDirectory() as tmp:
@@ -1377,6 +1377,65 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertIn("-c", remux_cmd)
         self.assertIn("copy", remux_cmd)
         self.assertEqual(remux_cmd[remux_cmd.index("-c:a:0") + 1], "flac")
+
+    def test_v32_omdb_tvdb_fallback_and_pasted_episode_parser(self) -> None:
+        from config_manager import METADATA_PROVIDERS, available_tv_providers
+        from metadata_backend import parse_pasted_episode_list
+
+        # 1. TVDB removed from METADATA_PROVIDERS; OMDb added; legacy TVDB config silently falls back to TMDB
+        self.assertIn("OMDb", METADATA_PROVIDERS)
+        self.assertNotIn("TVDB", METADATA_PROVIDERS)
+        self.assertEqual(available_tv_providers(AppConfig(tmdb_api_key="", omdb_api_key="")), ["Jikan", "TVMaze"])
+        self.assertEqual(
+            available_tv_providers(AppConfig(tmdb_api_key="t", omdb_api_key="o")),
+            ["TMDB", "OMDb", "Jikan", "TVMaze"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({"metadata_provider": "TVDB", "omdb_api_key": "freekey123"}),
+                encoding="utf-8",
+            )
+            loaded = ConfigManager(cfg_path).load()
+            self.assertEqual(loaded.metadata_provider, "TMDB")
+            self.assertEqual(loaded.omdb_api_key, "freekey123")
+
+        # 2. Wikipedia / Fandom tab-separated table with double numbers, quotes, citations, and air dates
+        wiki_tsv = (
+            "No.\tTitle\tOriginal air date\n"
+            "13\t13\t\"Discovered! The Deadly Plum-Blossom Technique\"[1]\tJanuary 9, 1981\n"
+            "14\t14\t\"Dogma Annihilation? The Demon Doctor's Laughing Gas\"\t1981-01-16\n"
+        )
+        self.assertEqual(
+            parse_pasted_episode_list(wiki_tsv),
+            {
+                13: "Discovered! The Deadly Plum-Blossom Technique",
+                14: "Dogma Annihilation? The Demon Doctor's Laughing Gas",
+            },
+        )
+
+        # 3. SxxExx and numbered list formats
+        mixed = (
+            "S01E15 - Genius Monster vs. Rider in a Contest of Wits (January 23, 1981)\n"
+            "16. **Help! The One-Eyed Monster Comes to Attack!**\n"
+            "Ep 17: I Want Kazuya's Blood! The Strange Sword Calls\n"
+        )
+        self.assertEqual(
+            parse_pasted_episode_list(mixed),
+            {
+                15: "Genius Monster vs. Rider in a Contest of Wits",
+                16: "Help! The One-Eyed Monster Comes to Attack!",
+                17: "I Want Kazuya's Blood! The Strange Sword Calls",
+            },
+        )
+
+        # 4. Plain unnumbered lines using start_episode
+        plain = "It Even Attracts Airplanes!!\nIn the Care of a Clock?\n"
+        self.assertEqual(
+            parse_pasted_episode_list(plain, start_episode=25),
+            {25: "It Even Attracts Airplanes!!", 26: "In the Care of a Clock?"},
+        )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Entrypoint for AnimeMKV Studio."""
+"""Entrypoint for RipDeck."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def main(argv: list[str] | None = None) -> int:
     smoke_test = "--smoke-test" in args
 
     app = QApplication(sys.argv)
-    app.setApplicationName("AnimeMKV Studio")
+    app.setApplicationName("RipDeck")
 
     smoke_tmp = tempfile.TemporaryDirectory() if smoke_test else None
     if smoke_tmp is not None:
@@ -139,13 +139,17 @@ def main(argv: list[str] | None = None) -> int:
         meta_probe.episodes_fetched.emit({1: "Ep One", 2: "Ep Two"})
         assert received_eps == [{1: "Ep One", 2: "Ep Two"}], f"Signal dropped int keys: {received_eps}"
 
-        # CustomSearchDialog only exposes configured API-key engines + keyless engines
-        cs_none = CustomSearchDialog(AppConfig(tmdb_api_key="", tvdb_api_key=""), "Tojima", 1, parent=window)
+        # CustomSearchDialog exposes configured API-key engines (TMDB/OMDb) + keyless engines + Paste Episode List tab
+        cs_none = CustomSearchDialog(AppConfig(tmdb_api_key="", omdb_api_key=""), "Tojima", 1, parent=window)
         assert [cs_none.provider_combo.itemText(i) for i in range(cs_none.provider_combo.count())] == ["Jikan", "TVMaze"]
+        assert cs_none.tabs.count() == 2
+        assert cs_none.paste_edit is not None
+        cs_none.paste_edit.setPlainText("13. Test Ep 13\n14. Test Ep 14")
+        assert cs_none.apply_paste_btn.isEnabled()
         cs_none.close()
-        cs_tmdb = CustomSearchDialog(AppConfig(tmdb_api_key="dummy", tvdb_api_key=""), "Tojima", 1, parent=window)
-        assert [cs_tmdb.provider_combo.itemText(i) for i in range(cs_tmdb.provider_combo.count())] == ["TMDB", "Jikan", "TVMaze"]
-        cs_tmdb.close()
+        cs_both = CustomSearchDialog(AppConfig(tmdb_api_key="dummy", omdb_api_key="omdb_dummy"), "Tojima", 1, parent=window)
+        assert [cs_both.provider_combo.itemText(i) for i in range(cs_both.provider_combo.count())] == ["TMDB", "OMDb", "Jikan", "TVMaze"]
+        cs_both.close()
 
         # Regression guard: switching to cached idle drive when active drive starts ripping updates table
         d3_titles = [

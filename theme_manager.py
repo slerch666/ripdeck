@@ -1,4 +1,4 @@
-"""Theme engine for AnimeMKV Studio (System Follow-OS, Dark, Light, High Contrast, 7 Accents + Custom Picker)."""
+"""Theme engine for RipDeck (System Follow-OS, Dark, Light, High Contrast, 7 Accents + Custom Picker)."""
 
 from __future__ import annotations
 

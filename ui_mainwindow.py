@@ -1,4 +1,4 @@
-"""PySide6 GUI for AnimeMKV Studio v3.0 (Multi-Drive Rip + Compress Video + Live Jobs + Multi-Library)."""
+"""PySide6 GUI for RipDeck v3.2 (Multi-Drive Rip + Compress Video + Live Jobs + Multi-Library)."""
 
 from __future__ import annotations
 
@@ -114,6 +114,7 @@ from metadata_backend import (
     detect_next_episode_number,
     extract_imdb_id,
     parse_disc_label,
+    parse_pasted_episode_list,
     series_titles_match,
 )
 from mkvmerge_backend import (
@@ -915,7 +916,7 @@ class FirstRunDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("AnimeMKV Studio — Guided Setup Wizard")
+        self.setWindowTitle("RipDeck — Guided Setup Wizard")
         self.setMinimumSize(760, 560)
         self.config = config
         self.profile_manager = profile_manager
@@ -930,7 +931,7 @@ class FirstRunDialog(QDialog):
         layout.addWidget(self.step_header)
 
         self.step_subtitle = QLabel(
-            "Let's tailor AnimeMKV Studio to your preferred language and what kind of discs you rip. You can always customize or re-run this wizard in Settings."
+            "Let's tailor RipDeck to your preferred language and what kind of discs you rip. You can always customize or re-run this wizard in Settings."
         )
         self.step_subtitle.setWordWrap(True)
         self.step_subtitle.setObjectName("mutedText")
@@ -2074,7 +2075,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, config: AppConfig, profile_manager: ProfileManager, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("AnimeMKV Studio — Settings")
+        self.setWindowTitle("RipDeck — Settings")
         self.setMinimumSize(780, 620)
         self.resize(820, 700)
         self._config = config
@@ -2199,15 +2200,10 @@ class SettingsDialog(QDialog):
         self.tmdb_key_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
         form.addRow("TMDB API Key (Free):", self.tmdb_key_edit)
 
-        self.tvdb_key_edit = QLineEdit(config.tvdb_api_key)
-        self.tvdb_key_edit.setPlaceholderText("Optional TheTVDB v4 API Key")
-        self.tvdb_key_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-        form.addRow("TVDB v4 API Key:", self.tvdb_key_edit)
-
-        self.tvdb_pin_edit = QLineEdit(config.tvdb_pin)
-        self.tvdb_pin_edit.setPlaceholderText("Optional TheTVDB Subscriber PIN")
-        self.tvdb_pin_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-        form.addRow("TVDB Subscriber PIN:", self.tvdb_pin_edit)
+        self.omdb_key_edit = QLineEdit(config.omdb_api_key)
+        self.omdb_key_edit.setPlaceholderText("Free OMDb API Key (omdbapi.com — IMDb-backed TV & Movie lookup)")
+        self.omdb_key_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        form.addRow("OMDb API Key (Free):", self.omdb_key_edit)
 
         self.remind_metadata_cb = QCheckBox(
             "Remind me if I click Queue Rip without looking up series / episode titles (or IMDb ID)"
@@ -2434,8 +2430,7 @@ class SettingsDialog(QDialog):
         cfg.media_server_format = self.server_combo.currentText()
         cfg.metadata_provider = self.meta_combo.currentText()
         cfg.tmdb_api_key = self.tmdb_key_edit.text().strip()
-        cfg.tvdb_api_key = self.tvdb_key_edit.text().strip()
-        cfg.tvdb_pin = self.tvdb_pin_edit.text().strip()
+        cfg.omdb_api_key = self.omdb_key_edit.text().strip()
         cfg.remind_metadata_lookup = self.remind_metadata_cb.isChecked()
         return cfg
 
@@ -2882,22 +2877,24 @@ class ThemeDialog(QDialog):
 
 
 class CustomSearchDialog(QDialog):
-    """Search alternate series names across configured/keyless TV metadata providers without overwriting Settings."""
+    """Search alternate series names across online providers or paste an episode list from any webpage."""
 
     def __init__(
         self,
         config: AppConfig,
         initial_query: str = "",
         initial_season: int = 1,
+        initial_start_episode: int = 1,
         log_cb=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Custom Series Search & Provider Fallback")
-        self.setMinimumSize(620, 420)
+        self.setWindowTitle("Custom Series Search & Paste Episode List")
+        self.setMinimumSize(660, 480)
         self.config = config
         self._log_cb = log_cb
         self._shows: list[ShowSearchResult] = []
+        self._pasted_episodes: dict[int, str] = {}
         self._worker: Optional[MetadataLookupWorker] = None
 
         self.selected_series_title: str = initial_query.strip()
@@ -2908,18 +2905,25 @@ class CustomSearchDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
-        title_lbl = QLabel("Custom Series Search")
+        title_lbl = QLabel("Custom Series Search & Paste Episode List")
         title_lbl.setObjectName("dialogTitle")
         layout.addWidget(title_lbl)
+
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+
+        # ---- Tab 1: Online Search ----
+        search_tab = QWidget()
+        st_layout = QVBoxLayout(search_tab)
+        st_layout.setSpacing(8)
 
         hint_lbl = QLabel(
             "Try an alternate, shortened, or Japanese title, or switch metadata providers for this lookup without changing your Settings default."
         )
         hint_lbl.setWordWrap(True)
         hint_lbl.setObjectName("mutedSmall")
-        layout.addWidget(hint_lbl)
+        st_layout.addWidget(hint_lbl)
 
-        # Provider + Query + Season + Search
         search_form = QFormLayout()
         search_form.setSpacing(8)
 
@@ -2932,12 +2936,12 @@ class CustomSearchDialog(QDialog):
 
         missing_key_providers = [
             name
-            for name, key in (("TMDB", config.tmdb_api_key), ("TVDB", config.tvdb_api_key))
+            for name, key in (("TMDB", config.tmdb_api_key), ("OMDb", config.omdb_api_key))
             if not (key or "").strip()
         ]
         if missing_key_providers:
             hidden_lbl = QLabel(
-                f"Hidden (add API key in Settings to enable): {', '.join(missing_key_providers)}"
+                f"Hidden (add free API key in Settings to enable): {', '.join(missing_key_providers)}"
             )
             hidden_lbl.setObjectName("mutedSmall")
             search_form.addRow("", hidden_lbl)
@@ -2947,7 +2951,7 @@ class CustomSearchDialog(QDialog):
         qh.setContentsMargins(0, 0, 0, 0)
         qh.setSpacing(6)
         self.query_edit = QLineEdit(initial_query.strip())
-        self.query_edit.setPlaceholderText("e.g. Tojima or Towa no Yugure")
+        self.query_edit.setPlaceholderText("e.g. Tojima or Kamen Rider Super-1")
         self.query_edit.returnPressed.connect(self._run_search)
         qh.addWidget(self.query_edit, 1)
 
@@ -2962,9 +2966,8 @@ class CustomSearchDialog(QDialog):
         self.search_btn.clicked.connect(self._run_search)
         qh.addWidget(self.search_btn)
         search_form.addRow("Search Title:", query_row)
-        layout.addLayout(search_form)
+        st_layout.addLayout(search_form)
 
-        # Results section
         res_group = QGroupBox("Matching Shows")
         rl = QVBoxLayout(res_group)
         rl.setSpacing(6)
@@ -2977,10 +2980,9 @@ class CustomSearchDialog(QDialog):
         self.overview_label.setWordWrap(True)
         self.overview_label.setObjectName("mutedSmall")
         rl.addWidget(self.overview_label)
-        layout.addWidget(res_group)
+        st_layout.addWidget(res_group)
 
-        # Output Series Name choice
-        name_group = QGroupBox("Series Name to Use for Folders & Filenames")
+        name_group = QGroupBox("Series Name to Use for Folders && Filenames")
         nl = QVBoxLayout(name_group)
         nl.setSpacing(6)
 
@@ -2998,16 +3000,16 @@ class CustomSearchDialog(QDialog):
         self.custom_title_edit.setEnabled(False)
         custom_row.addWidget(self.custom_title_edit, 1)
         nl.addLayout(custom_row)
-        layout.addWidget(name_group)
+        st_layout.addWidget(name_group)
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
         self.status_label.setObjectName("mutedSmall")
-        layout.addWidget(self.status_label)
+        st_layout.addWidget(self.status_label)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        self.apply_btn = QPushButton("Fetch Episode Titles & Apply")
+        self.apply_btn = QPushButton("Fetch Episode Titles && Apply")
         self.apply_btn.setObjectName("approveBtn")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._run_fetch_episodes)
@@ -3016,7 +3018,102 @@ class CustomSearchDialog(QDialog):
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
-        layout.addLayout(btn_row)
+        st_layout.addLayout(btn_row)
+        self.tabs.addTab(search_tab, "1. Online Search")
+
+        # ---- Tab 2: Paste Episode List ----
+        paste_tab = QWidget()
+        pt_layout = QVBoxLayout(paste_tab)
+        pt_layout.setSpacing(8)
+
+        paste_hint = QLabel(
+            "Copy an episode list from Wikipedia, Fandom Wiki, IMDb, or plain text and paste it below. "
+            "RipDeck auto-parses Wikipedia/Fandom tables, 'S01E13 - Title', numbered lines ('13. Title'), or plain one-per-line titles."
+        )
+        paste_hint.setWordWrap(True)
+        paste_hint.setObjectName("mutedSmall")
+        pt_layout.addWidget(paste_hint)
+
+        paste_meta_row = QHBoxLayout()
+        paste_meta_row.setSpacing(8)
+        paste_meta_row.addWidget(QLabel("Series Title:"))
+        self.paste_series_edit = QLineEdit(initial_query.strip())
+        self.paste_series_edit.setPlaceholderText("Series title for folders & filenames")
+        paste_meta_row.addWidget(self.paste_series_edit, 1)
+
+        paste_meta_row.addWidget(QLabel("Season:"))
+        self.paste_season_spin = QSpinBox()
+        self.paste_season_spin.setRange(1, 99)
+        self.paste_season_spin.setValue(max(1, initial_season))
+        paste_meta_row.addWidget(self.paste_season_spin)
+
+        paste_meta_row.addWidget(QLabel("Start Ep # (unnumbered):"))
+        self.paste_start_ep_spin = QSpinBox()
+        self.paste_start_ep_spin.setRange(1, 9999)
+        self.paste_start_ep_spin.setValue(max(1, initial_start_episode))
+        self.paste_start_ep_spin.valueChanged.connect(self._refresh_paste_preview)
+        paste_meta_row.addWidget(self.paste_start_ep_spin)
+        pt_layout.addLayout(paste_meta_row)
+
+        self.paste_edit = QPlainTextEdit()
+        self.paste_edit.setPlaceholderText(
+            "Example formats:\n"
+            "13. Discovered! The Deadly \"Plum-Blossom\" Technique\n"
+            "S01E14 - Dogma Annihilation? The Demon Doctor's Laughing Gas\n"
+            "Or paste rows directly from a Wikipedia / Fandom episode table..."
+        )
+        self.paste_edit.textChanged.connect(self._refresh_paste_preview)
+        pt_layout.addWidget(self.paste_edit, 1)
+
+        self.paste_preview_label = QLabel("Paste episode titles above to see live parsed preview.")
+        self.paste_preview_label.setWordWrap(True)
+        self.paste_preview_label.setObjectName("mutedSmall")
+        pt_layout.addWidget(self.paste_preview_label)
+
+        paste_btn_row = QHBoxLayout()
+        paste_btn_row.addStretch(1)
+        self.apply_paste_btn = QPushButton("Apply Pasted Episode Titles")
+        self.apply_paste_btn.setObjectName("approveBtn")
+        self.apply_paste_btn.setEnabled(False)
+        self.apply_paste_btn.clicked.connect(self._apply_pasted_titles)
+        paste_btn_row.addWidget(self.apply_paste_btn)
+
+        paste_cancel_btn = QPushButton("Cancel")
+        paste_cancel_btn.clicked.connect(self.reject)
+        paste_btn_row.addWidget(paste_cancel_btn)
+        pt_layout.addLayout(paste_btn_row)
+        self.tabs.addTab(paste_tab, "2. Paste Episode List")
+
+    def _refresh_paste_preview(self) -> None:
+        parsed = parse_pasted_episode_list(
+            self.paste_edit.toPlainText(),
+            start_episode=self.paste_start_ep_spin.value(),
+        )
+        self._pasted_episodes = parsed
+        self.apply_paste_btn.setEnabled(bool(parsed))
+        if not parsed:
+            self.paste_preview_label.setText("Paste episode titles above to see live parsed preview.")
+            return
+        keys = sorted(parsed.keys())
+        sample_parts = [f"E{k:02d}: {parsed[k]}" for k in keys[:3]]
+        if len(keys) > 3:
+            sample_parts.append(f"... E{keys[-1]:02d}: {parsed[keys[-1]]}")
+        self.paste_preview_label.setText(
+            f"Parsed {len(keys)} episode(s) (E{keys[0]:02d}–E{keys[-1]:02d}): " + "  |  ".join(sample_parts)
+        )
+
+    def _apply_pasted_titles(self) -> None:
+        if not self._pasted_episodes:
+            return
+        series_name = self.paste_series_edit.text().strip() or self.query_edit.text().strip()
+        self.selected_series_title = series_name
+        self.selected_season = self.paste_season_spin.value()
+        self.fetched_episodes = dict(self._pasted_episodes)
+        self.selected_provider = "Pasted List"
+        self._log(
+            f"[meta] [paste] Applied {len(self.fetched_episodes)} pasted episode title(s) for Season {self.selected_season}."
+        )
+        self.accept()
 
     def _log(self, msg: str) -> None:
         if callable(self._log_cb):
@@ -3050,8 +3147,7 @@ class CustomSearchDialog(QDialog):
             query=query,
             season=season,
             tmdb_key=self.config.tmdb_api_key,
-            tvdb_key=self.config.tvdb_api_key,
-            tvdb_pin=self.config.tvdb_pin,
+            omdb_key=self.config.omdb_api_key,
             parent=self,
         )
         self._worker.shows_found.connect(self._on_shows_found)
@@ -3104,8 +3200,7 @@ class CustomSearchDialog(QDialog):
             show_id=chosen.show_id,
             season=season,
             tmdb_key=self.config.tmdb_api_key,
-            tvdb_key=self.config.tvdb_api_key,
-            tvdb_pin=self.config.tvdb_pin,
+            omdb_key=self.config.omdb_api_key,
             parent=self,
         )
         self._worker.episodes_fetched.connect(self._on_episodes_fetched)
@@ -3145,7 +3240,7 @@ class CustomSearchDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    """Main desktop window for AnimeMKV Studio v3.0."""
+    """Main desktop window for RipDeck v3.2."""
 
     def __init__(
         self,
@@ -3224,7 +3319,7 @@ class MainWindow(QMainWindow):
         self.queue_manager.encode_queue_changed.connect(self._on_encode_queue_changed)
         self.queue_manager.encode_outcome_recorded.connect(self._on_encode_outcome_recorded)
 
-        self.setWindowTitle("AnimeMKV Studio — Multi-Drive MakeMKV + MKVToolNix Pipeline")
+        self.setWindowTitle("RipDeck — Multi-Drive Blu-ray/DVD Rip, Remux & Compression Pipeline")
         self.resize(1360, 900)
 
         self._build_ui()
@@ -3274,7 +3369,7 @@ class MainWindow(QMainWindow):
         top_bar.setSpacing(8)
         title_box = QVBoxLayout()
         title_box.setSpacing(0)
-        app_title = QLabel("AnimeMKV Studio")
+        app_title = QLabel("RipDeck")
         app_title.setObjectName("appTitle")
         self.tool_badge = QLabel("")
         self.tool_badge.setObjectName("mutedSmall")
@@ -3831,7 +3926,7 @@ class MainWindow(QMainWindow):
         tb_layout = QHBoxLayout(self.compress_tool_banner)
         tb_layout.setContentsMargins(10, 6, 10, 6)
         tb_lbl = QLabel(
-            "<b>Optional Video Compression Engine Not Found:</b> Point AnimeMKV Studio to <b>HandBrakeCLI.exe</b> in Settings to shrink MKVs here or auto-compress after ripping."
+            "<b>Optional Video Compression Engine Not Found:</b> Point RipDeck to <b>HandBrakeCLI.exe</b> in Settings to shrink MKVs here or auto-compress after ripping."
         )
         tb_lbl.setWordWrap(True)
         tb_layout.addWidget(tb_lbl, 1)
@@ -5131,9 +5226,9 @@ class MainWindow(QMainWindow):
         box.setWindowTitle(title)
         box.setText(message)
         box.setInformativeText(
-            "Open Custom Search to try an alternate/shortened title or switch to another configured metadata provider?"
+            "Open Custom Search to try an alternate title, switch metadata providers (OMDb/TVMaze/Jikan), or paste an episode list from any webpage?"
         )
-        open_btn = box.addButton("Open Custom Search...", QMessageBox.ButtonRole.AcceptRole)
+        open_btn = box.addButton("Custom Search / Paste...", QMessageBox.ButtonRole.AcceptRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(open_btn)
         box.exec()
@@ -5144,10 +5239,12 @@ class MainWindow(QMainWindow):
         is_b = target_mode == "mode_b"
         init_query = self.mode_b_series_edit.text().strip() if is_b else self.series_edit.text().strip()
         init_season = self.mode_b_season_spin.value() if is_b else self.season_spin.value()
+        init_start_ep = max(1, self.mode_b_start_ep_spin.value() if is_b else self.start_ep_spin.value())
         dlg = CustomSearchDialog(
             self.config,
             initial_query=init_query,
             initial_season=init_season,
+            initial_start_episode=init_start_ep,
             log_cb=self.append_log,
             parent=self,
         )
@@ -5206,8 +5303,7 @@ class MainWindow(QMainWindow):
             query=query,
             season=season,
             tmdb_key=self.config.tmdb_api_key,
-            tvdb_key=self.config.tvdb_api_key,
-            tvdb_pin=self.config.tvdb_pin,
+            omdb_key=self.config.omdb_api_key,
             parent=self,
         )
         self._meta_worker.shows_found.connect(self._on_tv_shows_found)
@@ -5258,8 +5354,7 @@ class MainWindow(QMainWindow):
             show_id=chosen.show_id,
             season=season_spin.value(),
             tmdb_key=self.config.tmdb_api_key,
-            tvdb_key=self.config.tvdb_api_key,
-            tvdb_pin=self.config.tvdb_pin,
+            omdb_key=self.config.omdb_api_key,
             parent=self,
         )
         self._meta_worker.episodes_fetched.connect(self._on_episodes_fetched)
@@ -5343,6 +5438,7 @@ class MainWindow(QMainWindow):
             provider="IMDb",
             query=query,
             tmdb_key=self.config.tmdb_api_key,
+            omdb_key=self.config.omdb_api_key,
             parent=self,
         )
         self._meta_worker.movies_found.connect(self._on_movies_found)

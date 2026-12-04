@@ -1,4 +1,4 @@
-"""Pure-Python metadata lookup (TMDB, TVDB v4, TVMaze, Jikan, IMDb), disc label parsing, and episode continuation scanner."""
+"""Pure-Python metadata lookup (TMDB, OMDb, TVMaze, Jikan, IMDb), pasted episode list parser, and disc scanner."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 
 
-USER_AGENT = "AnimeMKVStudio/2.0"
+USER_AGENT = "RipDeck/3.2"
 
 
 @dataclass(frozen=True)
@@ -291,18 +291,75 @@ def _tvdb_login(api_key: str, pin: str = "") -> str:
     return str(token)
 
 
+def _omdb_get(params: dict[str, str], omdb_api_key: str) -> dict:
+    key = (omdb_api_key or "").strip()
+    if not key:
+        raise RuntimeError("OMDb API Key is not configured. Get a free key at omdbapi.com and add it in Settings.")
+    query_params = {"apikey": key, **params}
+    url = f"https://www.omdbapi.com/?{urllib.parse.urlencode(query_params)}"
+    data = _http_json(url)
+    if not isinstance(data, dict):
+        raise RuntimeError("OMDb returned an unexpected response.")
+    if str(data.get("Response", "")).lower() == "false":
+        err = str(data.get("Error") or "Unknown OMDb error").strip()
+        if "not found" in err.lower():
+            return {}
+        raise RuntimeError(f"OMDb: {err}")
+    return data
+
+
+def search_omdb_movies(query: str, omdb_api_key: str) -> list[MovieSearchResult]:
+    data = _omdb_get({"s": query.strip(), "type": "movie"}, omdb_api_key)
+    results: list[MovieSearchResult] = []
+    for item in (data.get("Search", []) if isinstance(data, dict) else [])[:8]:
+        imdb_id = extract_imdb_id(str(item.get("imdbID") or ""))
+        title = str(item.get("Title") or "").strip()
+        yr_raw = str(item.get("Year") or "").strip()
+        year = yr_raw[:4] if len(yr_raw) >= 4 else yr_raw
+        if title and imdb_id:
+            results.append(
+                MovieSearchResult(
+                    title=title,
+                    year=year,
+                    imdb_id=imdb_id,
+                    source="OMDb",
+                )
+            )
+    return results
+
+
 def search_tv_shows(
     provider: str,
     query: str,
     tmdb_api_key: str = "",
     tvdb_api_key: str = "",
     tvdb_pin: str = "",
+    omdb_api_key: str = "",
 ) -> list[ShowSearchResult]:
-    """Search TV/Anime shows on TMDB, TVDB v4, TVMaze, or Jikan."""
+    """Search TV/Anime shows on TMDB, OMDb, TVMaze, or Jikan."""
     q_text = (query or "").strip()
     if not q_text:
         return []
     q = urllib.parse.quote(q_text)
+
+    if provider == "OMDb":
+        data = _omdb_get({"s": q_text, "type": "series"}, omdb_api_key)
+        out: list[ShowSearchResult] = []
+        for item in (data.get("Search", []) if isinstance(data, dict) else [])[:10]:
+            sid = str(item.get("imdbID") or "").strip()
+            title = str(item.get("Title") or "").strip()
+            yr = str(item.get("Year") or "").strip()
+            if sid and title:
+                out.append(
+                    ShowSearchResult(
+                        provider="OMDb",
+                        show_id=sid,
+                        title=title,
+                        year=yr[:4] if len(yr) >= 4 else yr,
+                        overview=f"IMDb {sid} ({yr})" if yr else f"IMDb {sid}",
+                    )
+                )
+        return out
 
     if provider == "TMDB":
         headers, key_param = _tmdb_headers_and_params(tmdb_api_key)
@@ -445,9 +502,19 @@ def fetch_season_episodes(
     tmdb_api_key: str = "",
     tvdb_api_key: str = "",
     tvdb_pin: str = "",
+    omdb_api_key: str = "",
 ) -> dict[int, str]:
     """Fetch {episode_number: episode_title} for the requested season."""
     episodes: dict[int, str] = {}
+
+    if provider == "OMDb":
+        data = _omdb_get({"i": show_id.strip(), "Season": str(season)}, omdb_api_key)
+        for ep in (data.get("Episodes", []) if isinstance(data, dict) else []):
+            raw_num = str(ep.get("Episode") or "").strip()
+            name = str(ep.get("Title") or "").strip()
+            if raw_num.isdigit() and name and name.upper() != "N/A":
+                episodes[int(raw_num)] = name
+        return episodes
 
     if provider == "TMDB":
         headers, key_param = _tmdb_headers_and_params(tmdb_api_key)
@@ -475,7 +542,7 @@ def fetch_season_episodes(
 
         raise RuntimeError(
             f"TMDB does not have a Season {season} (or matching Episode Group) for show #{show_id}. "
-            "TMDB often bundles multi-season anime under Season 1 — try Season 1 or switch provider to TVDB/TVMaze in Settings."
+            "TMDB often bundles multi-season anime under Season 1 — try Season 1 or switch provider to OMDb/TVMaze or Paste Episode List."
         )
 
     if provider == "TVDB":
@@ -640,3 +707,121 @@ def are_placeholder_episode_titles(episodes: dict[int, str]) -> bool:
         return False
     hits = sum(1 for t in episodes.values() if _PLACEHOLDER_EP_TITLE_RE.match((t or "").strip()))
     return (hits * 2) >= len(episodes)
+
+
+_PASTE_HEADER_TOKENS = frozenset({
+    "no.", "no", "#", "ep", "ep.", "episode", "episodes", "title", "english title",
+    "original air date", "air date", "airdate", "directed by", "written by",
+    "no. overall", "no. in season", "japanese title",
+})
+_PASTE_DATE_RE = re.compile(
+    r"^(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})$",
+    re.IGNORECASE,
+)
+
+
+def _clean_pasted_title(text: str) -> str:
+    t = (text or "").strip()
+    # Strip wiki citation brackets like [1], [a], [note 2]
+    t = re.sub(r"\[\s*(?:\d+|[a-z]|note\s*\d+)\s*\]", "", t, flags=re.IGNORECASE).strip()
+    # Strip trailing air-date in parentheses e.g. (January 9, 1981) or (1981-01-09)
+    t = re.sub(
+        r"\s*\((?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})\)\s*$",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Strip surrounding straight or curly double quotes (Wikipedia wraps episode titles in quotes)
+    if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "“" and t[-1] == "”")):
+        t = t[1:-1].strip()
+    # Strip markdown bold wrappers **Title**
+    if len(t) >= 4 and t.startswith("**") and t.endswith("**"):
+        t = t[2:-2].strip()
+    # Collapse repeated internal whitespace
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def parse_pasted_episode_list(raw_text: str, start_episode: int = 1) -> dict[int, str]:
+    """Parse pasted episode titles from Wikipedia/Fandom tables, IMDb, SxxExx lines, numbered lists, or plain lines."""
+    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return {}
+
+    numbered: dict[int, str] = {}
+    plain_titles: list[str] = []
+
+    for line in lines:
+        # Skip obvious table header lines
+        lower_cols = [c.strip().lower() for c in line.split("\t") if c.strip()]
+        if lower_cols and all(c in _PASTE_HEADER_TOKENS for c in lower_cols):
+            continue
+        if line.lower() in _PASTE_HEADER_TOKENS:
+            continue
+
+        # Pattern 1: Tab-separated table row (Wikipedia / Fandom Wiki copy-paste)
+        if "\t" in line:
+            cols = [c.strip() for c in line.split("\t") if c.strip()]
+            if len(cols) >= 2:
+                # Extract episode number from first numeric column (or SxxExx in col 0)
+                ep_num: Optional[int] = None
+                title_start_idx = 0
+                m_sxx = re.match(r"^(?:S\d{1,2}E|(?:\d{1,2})x)(\d{1,3})$", cols[0], re.IGNORECASE)
+                if m_sxx:
+                    ep_num = int(m_sxx.group(1))
+                    title_start_idx = 1
+                elif cols[0].rstrip(".").isdigit():
+                    ep_num = int(cols[0].rstrip("."))
+                    title_start_idx = 1
+                    # Wikipedia often has TWO leading number columns: "No. overall" and "No. in season"
+                    if len(cols) >= 3 and cols[1].rstrip(".").isdigit():
+                        ep_num = int(cols[1].rstrip("."))
+                        title_start_idx = 2
+                if ep_num is not None:
+                    chosen_title = ""
+                    for col in cols[title_start_idx:]:
+                        cleaned = _clean_pasted_title(col)
+                        if not cleaned or cleaned.isdigit() or _PASTE_DATE_RE.match(cleaned):
+                            continue
+                        if cleaned.lower() in _PASTE_HEADER_TOKENS:
+                            continue
+                        chosen_title = cleaned
+                        break
+                    if chosen_title:
+                        numbered[ep_num] = chosen_title
+                        continue
+
+        # Pattern 2: S01E13 - Title / 1x13: Title
+        m_se = re.match(r"^(?:S\d{1,2}E|\d{1,2}x)(\d{1,3})\s*[-–—:.|]\s*(.+)$", line, re.IGNORECASE)
+        if m_se:
+            title = _clean_pasted_title(m_se.group(2))
+            if title:
+                numbered[int(m_se.group(1))] = title
+                continue
+
+        # Pattern 3: Numbered lines like "13. Title", "13) Title", "13 - Title", "Ep 13: Title", "Episode 13 - Title"
+        m_num = re.match(
+            r"^(?:(?:episode|ep\.?)\s*)?(\d{1,3})\s*(?:[.):\-–—|]|(?:\s+-\s+))\s*(.+)$",
+            line,
+            re.IGNORECASE,
+        )
+        if m_num:
+            title = _clean_pasted_title(m_num.group(2))
+            if title and not _PASTE_DATE_RE.match(title):
+                numbered[int(m_num.group(1))] = title
+                continue
+
+        # Pattern 4: Plain unnumbered line
+        cleaned = _clean_pasted_title(line)
+        if cleaned and not cleaned.isdigit() and not _PASTE_DATE_RE.match(cleaned):
+            plain_titles.append(cleaned)
+
+    if numbered:
+        return numbered
+
+    out: dict[int, str] = {}
+    ep_cursor = max(1, int(start_episode))
+    for title in plain_titles:
+        out[ep_cursor] = title
+        ep_cursor += 1
+    return out

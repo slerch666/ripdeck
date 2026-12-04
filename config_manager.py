@@ -55,7 +55,7 @@ PLEX_EXTRA_TYPES: tuple[str, ...] = (
 )
 
 MEDIA_SERVER_FORMATS: tuple[str, ...] = ("Plex", "Jellyfin")
-METADATA_PROVIDERS: tuple[str, ...] = ("TMDB", "TVDB", "TVMaze", "Jikan")
+METADATA_PROVIDERS: tuple[str, ...] = ("TMDB", "OMDb", "TVMaze", "Jikan")
 LIBRARY_KINDS: tuple[str, ...] = ("TV", "Movie")
 LIBRARY_MODES: tuple[str, ...] = ("Anime TV", "Movie")
 
@@ -631,6 +631,7 @@ class AppConfig:
     media_server_format: str = "Plex"
     metadata_provider: str = "TMDB"
     tmdb_api_key: str = ""
+    omdb_api_key: str = ""
     tvdb_api_key: str = ""
     tvdb_pin: str = ""
     keep_signs_and_songs: bool = True
@@ -798,6 +799,7 @@ class AppConfig:
             media_server_format="Plex",
             metadata_provider="TMDB",
             tmdb_api_key="",
+            omdb_api_key="",
             tvdb_api_key="",
             tvdb_pin="",
             keep_signs_and_songs=True,
@@ -976,6 +978,7 @@ class ConfigManager:
             media_server_format=str(raw.get("media_server_format", defaults.media_server_format)),
             metadata_provider=str(raw.get("metadata_provider", defaults.metadata_provider)),
             tmdb_api_key=str(raw.get("tmdb_api_key", defaults.tmdb_api_key)),
+            omdb_api_key=str(raw.get("omdb_api_key", defaults.omdb_api_key)),
             tvdb_api_key=str(raw.get("tvdb_api_key", defaults.tvdb_api_key)),
             tvdb_pin=str(raw.get("tvdb_pin", defaults.tvdb_pin)),
             keep_signs_and_songs=bool(raw.get("keep_signs_and_songs", defaults.keep_signs_and_songs)),
@@ -1191,8 +1194,8 @@ def available_tv_providers(config: AppConfig) -> list[str]:
     providers: list[str] = []
     if (config.tmdb_api_key or "").strip():
         providers.append("TMDB")
-    if (config.tvdb_api_key or "").strip():
-        providers.append("TVDB")
+    if (config.omdb_api_key or "").strip():
+        providers.append("OMDb")
     providers.extend(["Jikan", "TVMaze"])
     return providers
 
