@@ -86,6 +86,17 @@ def shift_hex_lightness(hex_color: str, factor: float) -> str:
     return f"#{max(0, min(255, nr)):02x}{max(0, min(255, ng)):02x}{max(0, min(255, nb)):02x}"
 
 
+def blend_hex(base_hex: str, tint_hex: str, weight: float) -> str:
+    """Linearly blend base_hex toward tint_hex by weight in [0.0, 1.0]."""
+    w = max(0.0, min(1.0, float(weight)))
+    r1, g1, b1 = _hex_to_rgb(base_hex)
+    r2, g2, b2 = _hex_to_rgb(tint_hex)
+    nr = int(round(r1 + (r2 - r1) * w))
+    ng = int(round(g1 + (g2 - g1) * w))
+    nb = int(round(b1 + (b2 - b1) * w))
+    return f"#{max(0, min(255, nr)):02x}{max(0, min(255, ng)):02x}{max(0, min(255, nb)):02x}"
+
+
 def readable_accent_for_bg(accent_hex: str, is_light_bg: bool) -> str:
     """Ensure accent text tint has clear contrast on dark or light surfaces."""
     lum = relative_luminance(accent_hex)
@@ -289,9 +300,52 @@ _THEME_TOKENS: dict[str, dict[str, str]] = {
 }
 
 
+def resolve_theme_tokens(resolved_mode: str, accent_hex: str) -> dict[str, str]:
+    """Return theme color tokens with subtle accent-tinted backgrounds in Dark and Light modes."""
+    base = dict(_THEME_TOKENS.get(resolved_mode, _THEME_TOKENS["dark"]))
+    accent = normalize_hex_color(accent_hex)
+    if resolved_mode == "dark":
+        base["window"] = blend_hex("#131417", accent, 0.08)
+        base["surface"] = blend_hex("#1a1b1f", accent, 0.09)
+        base["surface_alt"] = blend_hex("#222429", accent, 0.11)
+        base["input"] = blend_hex("#101114", accent, 0.06)
+        base["alt_row"] = blend_hex("#16171b", accent, 0.07)
+        base["border"] = blend_hex("#2c2e34", accent, 0.15)
+        base["border_strong"] = blend_hex("#3c3f48", accent, 0.18)
+        base["button"] = blend_hex("#25272d", accent, 0.12)
+        base["button_hover"] = blend_hex("#2f323a", accent, 0.16)
+        base["button_pressed"] = blend_hex("#1f2127", accent, 0.10)
+        base["button_disabled_bg"] = blend_hex("#191a1e", accent, 0.06)
+        base["header_bg"] = blend_hex("#1f2127", accent, 0.11)
+        base["tab_bg"] = blend_hex("#16171b", accent, 0.08)
+        base["title_tint"] = blend_hex(readable_accent_for_bg(accent, is_light_bg=False), "#ffffff", 0.30)
+        base["scan_bg"] = blend_hex("#17191f", accent, 0.16)
+        base["scan_border"] = blend_hex("#2c2e34", accent, 0.45)
+        base["scan_fg"] = blend_hex(readable_accent_for_bg(accent, is_light_bg=False), "#ffffff", 0.55)
+        base["scan_chunk"] = accent
+    elif resolved_mode == "light":
+        base["window"] = blend_hex("#f5f6f8", accent, 0.07)
+        base["surface"] = blend_hex("#ffffff", accent, 0.025)
+        base["surface_alt"] = blend_hex("#eff1f5", accent, 0.09)
+        base["alt_row"] = blend_hex("#f8f9fb", accent, 0.05)
+        base["border"] = blend_hex("#cfd4dc", accent, 0.15)
+        base["border_strong"] = blend_hex("#9aa2b0", accent, 0.18)
+        base["button"] = blend_hex("#e5e7ec", accent, 0.11)
+        base["button_hover"] = blend_hex("#d4d8e0", accent, 0.16)
+        base["button_pressed"] = blend_hex("#b8beca", accent, 0.18)
+        base["header_bg"] = blend_hex("#e6e8ed", accent, 0.11)
+        base["tab_bg"] = blend_hex("#e6e8ed", accent, 0.09)
+        base["title_tint"] = readable_accent_for_bg(accent, is_light_bg=True)
+        base["scan_bg"] = blend_hex("#f2f4f8", accent, 0.16)
+        base["scan_border"] = accent
+        base["scan_fg"] = readable_accent_for_bg(accent, is_light_bg=True)
+        base["scan_chunk"] = accent
+    return base
+
+
 def build_palette(resolved_mode: str, accent_hex: str) -> QPalette:
     """Create a matching QPalette for the resolved theme mode and accent color."""
-    t = _THEME_TOKENS.get(resolved_mode, _THEME_TOKENS["dark"])
+    t = resolve_theme_tokens(resolved_mode, accent_hex)
     accent = normalize_hex_color(accent_hex)
     accent_fg = contrast_text_color(accent)
 
@@ -311,7 +365,7 @@ def build_palette(resolved_mode: str, accent_hex: str) -> QPalette:
 
 def build_stylesheet(resolved_mode: str, accent_hex: str) -> str:
     """Generate the full Qt stylesheet with transparent labels, crisp arrows, and semantic object classes."""
-    t = _THEME_TOKENS.get(resolved_mode, _THEME_TOKENS["dark"])
+    t = resolve_theme_tokens(resolved_mode, accent_hex)
     is_light = t["is_light"] == "1"
     accent = normalize_hex_color(accent_hex)
     accent_fg = contrast_text_color(accent)
@@ -326,7 +380,7 @@ def build_stylesheet(resolved_mode: str, accent_hex: str) -> str:
 QMainWindow, QDialog {{
     background-color: {t["window"]};
     color: {t["text"]};
-    font-family: "Segoe UI", sans-serif;
+    font-family: "Segoe UI", -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
     font-size: 13px;
 }}
 QTabWidget::pane {{

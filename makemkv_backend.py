@@ -469,6 +469,80 @@ def _is_verbose_makemkv_dump_line(line: str) -> bool:
     return line.startswith(("SINFO:", "TINFO:", "CINFO:"))
 
 
+def has_on_the_fly_decryption_warning(output: str) -> bool:
+    """Return True if MakeMKV reported MSG:3334 (3rd-party on-the-fly decryption such as Xreveal/AnyDVD)."""
+    if not output:
+        return False
+    return "MSG:3334," in output or "on-the-fly decryption" in output.lower()
+
+
+def normalize_device_path(device_path: str) -> str:
+    """Normalize an optical device path for reliable identity comparisons across Windows and macOS."""
+    cleaned = (device_path or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return f"{cleaned[0].lower()}:"
+    return cleaned.rstrip("/\\")
+
+
+def _parse_disc_spec_index(disc_spec: str) -> Optional[int]:
+    spec = (disc_spec or "").strip().lower()
+    if not spec.startswith("disc:"):
+        return None
+    try:
+        return int(spec.split(":", 1)[1])
+    except ValueError:
+        return None
+
+
+def detect_drive_identity_mismatch(
+    line: str,
+    expected_disc_spec: str,
+    expected_device_path: str,
+) -> Optional[str]:
+    """Return an error reason if a MakeMKV DRV: line shows disc:<N> now points to a different drive."""
+    if not line or not line.startswith("DRV:"):
+        return None
+    expected_idx = _parse_disc_spec_index(expected_disc_spec)
+    expected_norm = normalize_device_path(expected_device_path)
+    if expected_idx is None or not expected_norm:
+        return None
+    drives = parse_drives(line)
+    for drv in drives:
+        if drv.index != expected_idx:
+            continue
+        actual_norm = normalize_device_path(drv.device_path)
+        if actual_norm and actual_norm != expected_norm:
+            model = _short_drive_model(drv.drive_name) or drv.drive_name or "unknown drive"
+            return (
+                f"Drive index {expected_disc_spec} switched from {expected_device_path} to "
+                f"{drv.device_path} ({model}) after a USB/drive reconnect — aborted to prevent ripping the wrong disc. "
+                f"Click Refresh Drives before retrying."
+            )
+    return None
+
+
+def classify_makemkv_hardware_error(line: str) -> Optional[str]:
+    """Classify fatal optical drive SCSI timeout or OS disconnect lines emitted by MakeMKV."""
+    if not line:
+        return None
+    low = line.lower()
+    if (
+        "status_device_not_connected" in low
+        or "this device does not exist" in low
+        or "a device which does not exist was specified" in low
+    ):
+        return "disconnect"
+    if (
+        "timeout on logical unit" in low
+        or "hardware error:timeout" in low
+        or "scsi error - hardware error" in low
+    ):
+        return "timeout"
+    return None
+
+
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
     terminate_process_tree(proc)
 
@@ -479,8 +553,14 @@ def run_makemkv_command(
     progress_callback: Optional[Callable[[int, int, int, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     process_callback: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
+    expected_disc_spec: str = "",
+    expected_device_path: str = "",
+    stall_timeout_seconds: float = 0.0,
+    max_scsi_timeouts: int = 3,
+    max_disconnect_errors: int = 2,
+    abort_reason_out: Optional[list[str]] = None,
 ) -> tuple[int, str]:
-    """Execute a makemkvcon64 command synchronously, streaming logs and PRGV progress."""
+    """Execute a makemkvcon64 command synchronously, streaming logs, PRGV progress, and safety guards."""
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -497,6 +577,44 @@ def run_makemkv_command(
     lines: list[str] = []
     status_text = ""
     cancelled = False
+    guard_reason: Optional[str] = None
+    scsi_timeout_count = 0
+    disconnect_count = 0
+    last_prgv: Optional[tuple[int, int]] = None
+
+    state_lock = threading.Lock()
+    last_activity = time.monotonic()
+    done_event = threading.Event()
+
+    def _trigger_guard(reason: str) -> None:
+        nonlocal guard_reason
+        with state_lock:
+            if guard_reason is None:
+                guard_reason = reason
+        _terminate_process(proc)
+
+    watchdog_thread: Optional[threading.Thread] = None
+    if stall_timeout_seconds and stall_timeout_seconds > 0:
+        poll_interval = min(2.0, max(0.05, float(stall_timeout_seconds) / 4.0))
+
+        def _watchdog() -> None:
+            while not done_event.wait(timeout=poll_interval):
+                if cancel_event and cancel_event.is_set():
+                    return
+                with state_lock:
+                    if guard_reason is not None:
+                        return
+                    elapsed = time.monotonic() - last_activity
+                    cur_status = status_text or "disc access"
+                if elapsed >= stall_timeout_seconds:
+                    _trigger_guard(
+                        f"MakeMKV stalled for {int(stall_timeout_seconds)}s with no progress during "
+                        f"'{cur_status}' (optical drive not responding) — aborted."
+                    )
+                    return
+
+        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
+        watchdog_thread.start()
 
     try:
         assert proc.stdout is not None
@@ -506,35 +624,84 @@ def run_makemkv_command(
                     cancelled = True
                     _terminate_process(proc)
                     break
+                with state_lock:
+                    if guard_reason is not None:
+                        break
 
                 line = raw_line.rstrip("\r\n")
                 lines.append(line)
 
                 status = parse_status_line(line)
                 if status:
-                    status_text = status
+                    with state_lock:
+                        status_text = status
+                        last_activity = time.monotonic()
 
                 prgv = parse_progress_line(line)
                 if prgv:
+                    pair = (prgv[0], prgv[1])
+                    if last_prgv is None or pair != last_prgv:
+                        last_prgv = pair
+                        with state_lock:
+                            last_activity = time.monotonic()
                     if progress_callback:
                         progress_callback(prgv[0], prgv[1], prgv[2], status_text)
                     continue
 
                 if log_callback and line and not _is_verbose_makemkv_dump_line(line):
                     log_callback(line)
+
+                # Guard 1: verify disc:<N> still points to the expected drive letter / device path
+                if expected_disc_spec and expected_device_path:
+                    mismatch = detect_drive_identity_mismatch(line, expected_disc_spec, expected_device_path)
+                    if mismatch:
+                        _trigger_guard(mismatch)
+                        break
+
+                # Guard 2: abort quickly on repeated SCSI hardware timeouts or USB disconnects
+                hw_err = classify_makemkv_hardware_error(line)
+                if hw_err == "disconnect":
+                    disconnect_count += 1
+                    if max_disconnect_errors > 0 and disconnect_count >= max_disconnect_errors:
+                        _trigger_guard(
+                            f"Optical drive disconnected during rip ({expected_device_path or expected_disc_spec or 'drive'}: "
+                            f"OS device not connected) — aborted remaining titles. Check USB cable/power and click Refresh Drives."
+                        )
+                        break
+                elif hw_err == "timeout":
+                    scsi_timeout_count += 1
+                    if max_scsi_timeouts > 0 and scsi_timeout_count >= max_scsi_timeouts:
+                        _trigger_guard(
+                            f"Optical drive wedged with {scsi_timeout_count} consecutive SCSI hardware timeouts "
+                            f"({expected_device_path or expected_disc_spec or 'drive'}) — aborted remaining titles. "
+                            f"Power-cycle the drive and wipe the disc before retrying."
+                        )
+                        break
+                elif line:
+                    with state_lock:
+                        last_activity = time.monotonic()
         except (ValueError, OSError):
             if cancel_event and cancel_event.is_set():
                 cancelled = True
 
-        if cancel_event and cancel_event.is_set() and not cancelled:
+        if cancel_event and cancel_event.is_set() and not cancelled and guard_reason is None:
             cancelled = True
             _terminate_process(proc)
 
         return_code = proc.wait()
+        with state_lock:
+            triggered_reason = guard_reason
+        if triggered_reason:
+            if abort_reason_out is not None:
+                abort_reason_out.append(triggered_reason)
+            return -2, "\n".join(lines)
         if cancelled:
             return -1, "\n".join(lines)
         return return_code, "\n".join(lines)
     finally:
+        done_event.set()
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=1.0)
         if process_callback:
             process_callback(None)
 
@@ -598,10 +765,21 @@ def _win32_ioctl_eject(drive_letter: str) -> bool:
 
 
 def eject_optical_drive(device_path: str) -> bool:
-    """Eject a Windows optical drive via native Win32 DeviceIoControl with WinMM fallback."""
+    """Eject an optical drive (Win32 DeviceIoControl/WinMM on Windows, diskutil/drutil on macOS)."""
+    cleaned = (device_path or "").strip()
+    if sys.platform == "darwin":
+        try:
+            if cleaned.startswith("/dev/"):
+                disk_dev = cleaned.replace("/dev/rdisk", "/dev/disk", 1)
+                proc = subprocess.run(["diskutil", "eject", disk_dev], capture_output=True, timeout=10)
+                if proc.returncode == 0:
+                    return True
+            proc = subprocess.run(["drutil", "eject"], capture_output=True, timeout=10)
+            return proc.returncode == 0
+        except Exception:
+            return False
     if sys.platform != "win32":
         return False
-    cleaned = (device_path or "").strip()
     if not cleaned:
         return False
     # Extract single drive letter (e.g. "A:" or "D:" from "D:\\")

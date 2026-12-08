@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ from makemkv_backend import (
     build_scan_disc_cmd,
     build_scan_drives_cmd,
     eject_optical_drive,
+    has_on_the_fly_decryption_warning,
     parse_disc_info,
     parse_drives,
     parse_mpls_playitem_durations_ns,
@@ -86,6 +88,7 @@ class TitleOutcome:
     series_title: str = ""
     is_extra: bool = False
     source_mode: str = "disc"
+    compress: bool = False
 
 
 @dataclass
@@ -97,6 +100,7 @@ class ModeAJob:
     role: str = "Episode"  # "Episode" | "Multi-Episode" | "Feature Film" | "Extra"
     extra_type: str = "Featurettes"
     extra_name: str = ""
+    compress: bool = False
 
 
 @dataclass
@@ -129,12 +133,51 @@ class DiscRipBatch:
     jobs: list[ModeAJob]
     makemkv_directio: bool = False
     library_kind: str = ""  # "TV" | "Movie"
+    direct_rip: bool = False
 
     @property
     def is_movie_library(self) -> bool:
         if self.library_kind:
             return self.library_kind == "Movie"
         return self.library_mode == "Movie"
+
+
+def write_staging_job_meta(stage_dir: Path, batch: DiscRipBatch, job: ModeAJob) -> Optional[Path]:
+    """Persist original rip job metadata beside a staged MKV so Tab 4 can restore it after failures/restarts."""
+    meta_path = Path(stage_dir) / "job_meta.json"
+    payload = {
+        "library_mode": batch.library_mode,
+        "library_kind": batch.library_kind,
+        "profile_name": batch.profile.name,
+        "series_title": batch.series_title,
+        "season": int(batch.season),
+        "start_episode": int(job.assigned_start_episode),
+        "movie_year": batch.movie_year,
+        "imdb_id": batch.imdb_id,
+        "role": job.role,
+        "extra_type": job.extra_type,
+        "extra_name": job.extra_name,
+        "episode_titles": {str(k): v for k, v in (batch.episode_titles or {}).items()},
+    }
+    try:
+        meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return meta_path
+    except OSError:
+        return None
+
+
+def read_staging_job_meta(mkv_path: str | Path) -> Optional[dict]:
+    """Read job_meta.json from a staged MKV's folder or parent run folder, if present."""
+    p = Path(mkv_path)
+    for cand in (p.parent / "job_meta.json", p.parent.parent / "job_meta.json"):
+        try:
+            if cand.is_file():
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
 
 
 @dataclass
@@ -177,6 +220,7 @@ class PostProcessItem:
     device_path: str = ""
     library_kind: str = ""  # "TV" | "Movie"
     trim_end_chapter: Optional[int] = None
+    compress: bool = False
 
     @property
     def is_movie_library(self) -> bool:
@@ -306,6 +350,12 @@ class DiscInfoWorker(QThread):
                 return
             disc_name, titles = parse_disc_info(out)
             if rc != 0 and not titles:
+                if has_on_the_fly_decryption_warning(out):
+                    self.error_occurred.emit(
+                        f"XREVEAL_CONFLICT:MakeMKV detected on-the-fly decryption software (e.g. Xreveal / AnyDVD) "
+                        f"and exited with code {rc} while opening the disc."
+                    )
+                    return
                 self.error_occurred.emit(f"Disc scan failed (exit code {rc}). Check log console.")
                 return
             self.disc_scanned.emit(disc_name, titles)
@@ -421,16 +471,23 @@ class DriveRipWorker(QThread):
     log_line = Signal(str)
     drive_progress = Signal(str, int, str)  # disc_spec, pct, status_text
     item_ready = Signal(object)  # PostProcessItem
+    direct_completed = Signal(object)  # TitleOutcome (for Direct Rip skipping mkvmerge)
     rip_failed = Signal(object)  # TitleOutcome
     drive_finished = Signal(str, bool)  # disc_spec, was_cancelled
+    queue_changed = Signal()
 
     def __init__(self, batch: DiscRipBatch, parent=None) -> None:
         super().__init__(parent)
         self.batch = batch
         self.was_ejected: bool = False
         self.cancel_event = threading.Event()
+        self._skip_current_event = threading.Event()
+        self._title_stop_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_proc: Optional[subprocess.Popen[str]] = None
+        self._queue_lock = threading.Lock()
+        self._pending_jobs: list[ModeAJob] = list(batch.jobs)
+        self._active_job: Optional[ModeAJob] = None
 
     def _set_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
         with self._proc_lock:
@@ -439,26 +496,80 @@ class DriveRipWorker(QThread):
     def cancel(self) -> None:
         with self._proc_lock:
             proc = self._active_proc
+            self._title_stop_event.set()
         _terminate_worker_proc(self.cancel_event, proc)
+
+    def skip_current_title(self) -> bool:
+        """Abort only the currently ripping title and continue with the remaining titles on the disc."""
+        with self._queue_lock:
+            if self._active_job is None:
+                return False
+            title_id = self._active_job.title.title_id
+        self.log_line.emit(f"[ui] Skipping active rip Title {title_id} on {self.batch.disc_spec}...")
+        with self._proc_lock:
+            proc = self._active_proc
+            self._skip_current_event.set()
+            self._title_stop_event.set()
+        if proc is not None:
+            terminate_process_tree(proc)
+        return True
+
+    def skip_pending_title(self, title_id: int) -> bool:
+        """Remove a waiting title from this drive's remaining rip batch."""
+        removed = False
+        with self._queue_lock:
+            for idx, job in enumerate(self._pending_jobs):
+                if job.title.title_id == title_id:
+                    del self._pending_jobs[idx]
+                    removed = True
+                    break
+        if removed:
+            self.log_line.emit(f"[ui] Removed waiting Title {title_id} from {self.batch.disc_spec} rip queue.")
+            self.queue_changed.emit()
+        return removed
+
+    def snapshot_jobs(self) -> tuple[Optional[ModeAJob], list[ModeAJob]]:
+        with self._queue_lock:
+            return self._active_job, list(self._pending_jobs)
 
     def run(self) -> None:
         b = self.batch
-        total = len(b.jobs)
         stamp = int(time.time())
         drive_tag = b.disc_spec.replace(":", "_")
+        completed_count = 0
+        succeeded_count = 0
+        aborted_disc_error = False
 
-        for idx, job in enumerate(b.jobs, start=1):
+        while True:
             if self.cancel_event.is_set():
                 break
+            with self._queue_lock:
+                if not self._pending_jobs:
+                    self._active_job = None
+                    break
+                job = self._pending_jobs.pop(0)
+                self._active_job = job
+                remaining_after = len(self._pending_jobs)
+            self._skip_current_event.clear()
+            self._title_stop_event.clear()
+            self.queue_changed.emit()
 
+            completed_count += 1
+            total_now = completed_count + remaining_after
             t = job.title
             title_label = f"[{b.disc_spec}] Title {t.title_id} ({t.duration_str})"
-            stage_dir = b.staging_dir / f"run_{stamp}_{drive_tag}_t{t.title_id}"
-            rip_dir = stage_dir / "rip"
+            direct_dest = b.extras_output_dir if job.role == "Extra" else b.main_output_dir
+            if b.direct_rip:
+                stage_dir = direct_dest / f"_animemkv_direct_{stamp}_{drive_tag}_t{t.title_id}"
+                rip_dir = stage_dir
+            else:
+                stage_dir = b.staging_dir / f"run_{stamp}_{drive_tag}_t{t.title_id}"
+                rip_dir = stage_dir / "rip"
             rip_dir.mkdir(parents=True, exist_ok=True)
+            write_staging_job_meta(stage_dir, b, job)
 
             try:
-                self.drive_progress.emit(b.disc_spec, 0, f"Ripping {idx}/{total}: Title {t.title_id}...")
+                self.drive_progress.emit(b.disc_spec, 0, f"Ripping {completed_count}/{total_now}: Title {t.title_id}...")
                 cmd = build_rip_cmd(
                     b.makemkv_exe,
                     b.disc_spec,
@@ -471,16 +582,37 @@ class DriveRipWorker(QThread):
 
                 def on_prog(cur: int, tot: int, max_val: int, status: str) -> None:
                     pct = int((tot / max_val) * 100) if max_val > 0 else 0
-                    msg = f"Ripping {idx}/{total}: {status or f'Title {t.title_id}'}"
+                    msg = f"Ripping {completed_count}/{total_now}: {status or f'Title {t.title_id}'}"
                     self.drive_progress.emit(b.disc_spec, max(0, min(100, pct)), msg)
 
-                rc, _out = run_makemkv_command(
+                abort_reasons: list[str] = []
+                rc, out = run_makemkv_command(
                     cmd,
                     log_callback=self.log_line.emit,
                     progress_callback=on_prog,
-                    cancel_event=self.cancel_event,
+                    cancel_event=self._title_stop_event,
                     process_callback=self._set_proc,
+                    expected_disc_spec=b.disc_spec,
+                    expected_device_path=b.device_path,
+                    stall_timeout_seconds=180.0,
+                    abort_reason_out=abort_reasons,
                 )
+                if self._skip_current_event.is_set() and not self.cancel_event.is_set():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    self.rip_failed.emit(
+                        TitleOutcome(
+                            title_label=title_label,
+                            intended_episodes=job.extra_name if job.role == "Extra" else f"S{b.season:02d}E{job.assigned_start_episode:02d}",
+                            status="skipped",
+                            error_message="Skipped by user during rip.",
+                            finished_at=datetime.now().strftime("%H:%M:%S"),
+                            series_title=b.series_title,
+                            is_extra=job.role == "Extra",
+                            compress=job.compress,
+                        )
+                    )
+                    continue
+
                 if self.cancel_event.is_set() or rc == -1:
                     self.rip_failed.emit(
                         TitleOutcome(
@@ -488,17 +620,132 @@ class DriveRipWorker(QThread):
                             intended_episodes=f"S{b.season:02d}E{job.assigned_start_episode:02d}",
                             status="cancelled",
                             error_message="Rip cancelled by user.",
+                            finished_at=datetime.now().strftime("%H:%M:%S"),
+                            series_title=b.series_title,
+                            is_extra=job.role == "Extra",
+                            compress=job.compress,
                         )
                     )
                     break
 
+                if rc == -2 and abort_reasons:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    err_msg = abort_reasons[0]
+                    self.log_line.emit(f"[ERROR:{b.disc_spec}] {err_msg}")
+                    self.drive_progress.emit(b.disc_spec, 0, f"Aborted: {err_msg[:90]}")
+                    self.rip_failed.emit(
+                        TitleOutcome(
+                            title_label=title_label,
+                            intended_episodes=job.extra_name if job.role == "Extra" else f"S{b.season:02d}E{job.assigned_start_episode:02d}",
+                            status="failed",
+                            error_message=err_msg,
+                            finished_at=datetime.now().strftime("%H:%M:%S"),
+                            series_title=b.series_title,
+                            is_extra=job.role == "Extra",
+                            compress=job.compress,
+                        )
+                    )
+                    aborted_disc_error = True
+                    break
+
                 if rc != 0:
+                    if has_on_the_fly_decryption_warning(out):
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                        err_msg = (
+                            f"MakeMKV detected on-the-fly decryption software (e.g. Xreveal / AnyDVD) and crashed "
+                            f"(exit code {rc}) — pause Xreveal for {b.disc_spec} and retry."
+                        )
+                        self.log_line.emit(f"[ERROR:{b.disc_spec}] {err_msg}")
+                        self.rip_failed.emit(
+                            TitleOutcome(
+                                title_label=title_label,
+                                intended_episodes=job.extra_name if job.role == "Extra" else f"S{b.season:02d}E{job.assigned_start_episode:02d}",
+                                status="failed",
+                                error_message=err_msg,
+                                finished_at=datetime.now().strftime("%H:%M:%S"),
+                                series_title=b.series_title,
+                                is_extra=job.role == "Extra",
+                                compress=job.compress,
+                            )
+                        )
+                        aborted_disc_error = True
+                        break
+                    if "Failed to open disc" in out or "MSG:5010," in out:
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                        err_msg = "MakeMKV failed to open disc (drive not ready or disc locked) — aborted remaining titles."
+                        self.log_line.emit(f"[ERROR:{b.disc_spec}] {err_msg}")
+                        self.rip_failed.emit(
+                            TitleOutcome(
+                                title_label=title_label,
+                                intended_episodes=job.extra_name if job.role == "Extra" else f"S{b.season:02d}E{job.assigned_start_episode:02d}",
+                                status="failed",
+                                error_message=err_msg,
+                                finished_at=datetime.now().strftime("%H:%M:%S"),
+                                series_title=b.series_title,
+                                is_extra=job.role == "Extra",
+                                compress=job.compress,
+                            )
+                        )
+                        aborted_disc_error = True
+                        break
                     raise RuntimeError(f"makemkvcon64 exited with code {rc}.")
 
                 ripped_files = sorted(rip_dir.glob("*.mkv"))
                 if not ripped_files:
                     raise FileNotFoundError(f"No .mkv produced in {rip_dir}")
                 ripped_mkv = ripped_files[0]
+
+                if b.direct_rip:
+                    is_extra = job.role == "Extra"
+                    is_movie = b.is_movie_library and not is_extra
+                    if is_extra:
+                        produced = collect_and_rename_extra_output(
+                            temp_mux_dir=rip_dir,
+                            base_stem=ripped_mkv.stem,
+                            output_dir=b.extras_output_dir,
+                            extra_type=job.extra_type,
+                            extra_name=job.extra_name or f"Extra Title {t.title_id}",
+                        )
+                        intended = str(format_extra_relative_path(job.extra_type, job.extra_name or f"Extra Title {t.title_id}"))
+                    elif is_movie or job.role == "Feature Film":
+                        produced = collect_and_rename_movie_output(
+                            temp_mux_dir=rip_dir,
+                            base_stem=ripped_mkv.stem,
+                            output_dir=b.main_output_dir,
+                            movie_title=b.series_title,
+                            year=b.movie_year,
+                            imdb_id=b.imdb_id,
+                            media_server=b.media_server,
+                        )
+                        intended = produced[0].stem if produced else b.series_title
+                    else:
+                        produced = collect_and_rename_outputs(
+                            temp_mux_dir=rip_dir,
+                            base_stem=ripped_mkv.stem,
+                            output_dir=b.main_output_dir,
+                            series_title=b.series_title,
+                            season=b.season,
+                            start_episode=job.assigned_start_episode,
+                            episode_titles=b.episode_titles,
+                        )
+                        intended = f"S{b.season:02d}E{job.assigned_start_episode:02d}"
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    succeeded_count += 1
+                    self.drive_progress.emit(b.disc_spec, 100, f"Direct-ripped Title {t.title_id} -> {produced[0].name}")
+                    self.direct_completed.emit(
+                        TitleOutcome(
+                            title_label=title_label,
+                            intended_episodes=intended,
+                            status="succeeded",
+                            output_files=[str(p) for p in produced],
+                            finished_at=datetime.now().strftime("%H:%M:%S"),
+                            series_title=b.series_title,
+                            is_extra=is_extra,
+                            source_mode="disc",
+                            compress=job.compress,
+                        )
+                    )
+                    continue
 
                 playitem_durs: list[int] = []
                 if b.device_path and t.source_file.lower().endswith(".mpls"):
@@ -542,7 +789,9 @@ class DriveRipWorker(QThread):
                     disc_spec=b.disc_spec,
                     device_path=b.device_path,
                     library_kind=b.library_kind,
+                    compress=job.compress,
                 )
+                succeeded_count += 1
                 self.item_ready.emit(item)
             except Exception as exc:
                 self.log_line.emit(f"[ERROR:{b.disc_spec}] {title_label} rip failed: {exc}")
@@ -554,19 +803,28 @@ class DriveRipWorker(QThread):
                         error_message=str(exc),
                         finished_at=datetime.now().strftime("%H:%M:%S"),
                         series_title=b.series_title,
+                        is_extra=job.role == "Extra",
+                        compress=job.compress,
                     )
                 )
                 continue
 
-        if not self.cancel_event.is_set() and b.auto_eject and b.device_path:
+        with self._queue_lock:
+            self._active_job = None
+            self._pending_jobs.clear()
+        self.queue_changed.emit()
+
+        if not self.cancel_event.is_set() and not aborted_disc_error and succeeded_count > 0 and b.auto_eject and b.device_path:
             self.was_ejected = True
             ejected = eject_optical_drive(b.device_path)
             if ejected:
                 self.log_line.emit(f"[eject] Ejected optical drive {b.device_path} ({b.disc_spec}).")
             else:
                 self.log_line.emit(f"[eject] Auto-eject attempted for {b.device_path} ({b.disc_spec}).")
+        elif b.auto_eject and not self.cancel_event.is_set() and succeeded_count == 0:
+            self.log_line.emit(f"[eject] Skipped auto-eject on {b.disc_spec} because 0 titles succeeded.")
 
-        self.drive_finished.emit(b.disc_spec, self.cancel_event.is_set())
+        self.drive_finished.emit(b.disc_spec, self.cancel_event.is_set() or aborted_disc_error)
 
 
 # ------------------------------------------------------------------ Sequential Post-Processing Queue Worker
@@ -815,6 +1073,7 @@ class PostProcessQueueWorker(QThread):
                 series_title=item.series_title,
                 is_extra=is_extra,
                 source_mode=item.mode,
+                compress=item.compress,
             )
 
         try:
@@ -1113,6 +1372,7 @@ class EncodeJob:
     custom_preset_name: str = ""
     encoder_override: str = ""
     quality_rf: Optional[int] = None
+    preserve_grain: bool = False
     output_dir: str = ""
     replace_original: bool = False
     origin_label: str = "Batch"  # "Batch" | "Auto (Extra)" | "Auto (Rip)"
@@ -1281,6 +1541,7 @@ class EncodeQueueWorker(QThread):
                 custom_preset_name=job.custom_preset_name,
                 encoder_override=job.encoder_override,
                 quality_rf=job.quality_rf,
+                preserve_grain=job.preserve_grain,
             )
             self.log_line.emit(f"[{job.short_tag}] {' '.join(cmd)}")
             with self._cond:
@@ -1323,8 +1584,28 @@ class EncodeQueueWorker(QThread):
                 raise RuntimeError("HandBrakeCLI finished without producing a valid non-empty MKV.")
 
             after_bytes = temp_out.stat().st_size
-            move_file_with_progress(temp_out, final_target)
             savings = format_size_savings(before_bytes, after_bytes)
+            if job.replace_original and before_bytes > 0 and after_bytes >= before_bytes:
+                temp_out.unlink(missing_ok=True)
+                self.progress_changed.emit(100)
+                self.log_line.emit(
+                    f"[{job.short_tag}] Compressed file was not smaller ({savings}); kept original lossless file."
+                )
+                return EncodeOutcome(
+                    job_id=job.job_id,
+                    source_mkv=str(src),
+                    output_mkv=str(src),
+                    origin_label=job.origin_label,
+                    preset_label=preset_disp,
+                    status="skipped",
+                    before_bytes=before_bytes,
+                    after_bytes=after_bytes,
+                    savings_text=f"Kept original ({savings})",
+                    error_message="Compressed output was not smaller than original.",
+                    finished_at=datetime.now().strftime("%H:%M:%S"),
+                )
+
+            move_file_with_progress(temp_out, final_target)
             self.progress_changed.emit(100)
             self.log_line.emit(f"[{job.short_tag}] Finished -> {final_target.name} ({savings})")
             return EncodeOutcome(
@@ -1368,6 +1649,8 @@ class QueueManager(QObject):
     log_line = Signal(str)
     busy_drives_changed = Signal(set)  # set[str] of disc_specs currently ripping
     drive_cleared = Signal(str)  # disc_spec finished ripping (ready to clear scan cache)
+    drive_completed = Signal(str, bool)  # disc_spec, was_cancelled
+    rip_queue_changed = Signal()
     drive_progress = Signal(str, int, str)  # disc_spec, pct, status_text
     process_status = Signal(str)
     process_progress = Signal(int)
@@ -1384,6 +1667,7 @@ class QueueManager(QObject):
         super().__init__(parent)
         self._rip_workers: dict[str, DriveRipWorker] = {}
         self._ejected_drives: set[str] = set()
+        self._cancelled_drives: set[str] = set()
         self._process_worker = PostProcessQueueWorker(self)
         self._process_worker.log_line.connect(self.log_line)
         self._process_worker.status_changed.connect(self.process_status)
@@ -1410,6 +1694,29 @@ class QueueManager(QObject):
 
     def was_drive_ejected(self, disc_spec: str) -> bool:
         return disc_spec in self._ejected_drives
+
+    def was_drive_cancelled(self, disc_spec: str) -> bool:
+        return disc_spec in self._cancelled_drives
+
+    def snapshot_rip_queues(self) -> list[tuple[str, Optional[ModeAJob], list[ModeAJob]]]:
+        """Return [(disc_spec, active_job, waiting_jobs)] for all active optical drive rip workers."""
+        snap: list[tuple[str, Optional[ModeAJob], list[ModeAJob]]] = []
+        for disc_spec, worker in sorted(self._rip_workers.items()):
+            active, waiting = worker.snapshot_jobs()
+            snap.append((disc_spec, active, waiting))
+        return snap
+
+    def skip_pending_rip_title(self, disc_spec: str, title_id: int) -> bool:
+        worker = self._rip_workers.get(disc_spec)
+        if not worker:
+            return False
+        return worker.skip_pending_title(title_id)
+
+    def skip_active_rip_title(self, disc_spec: str) -> bool:
+        worker = self._rip_workers.get(disc_spec)
+        if not worker:
+            return False
+        return worker.skip_current_title()
 
     def has_active_work(self) -> bool:
         return bool(self._rip_workers) or self._process_worker.is_busy() or self._encode_worker.is_busy()
@@ -1439,22 +1746,26 @@ class QueueManager(QObject):
         if batch.disc_spec in self._rip_workers:
             raise RuntimeError(f"Drive {batch.disc_spec} is already busy ripping.")
         self._ejected_drives.discard(batch.disc_spec)
+        self._cancelled_drives.discard(batch.disc_spec)
 
         worker = DriveRipWorker(batch, self)
         worker.log_line.connect(self.log_line)
         worker.drive_progress.connect(self.drive_progress)
         worker.item_ready.connect(self._process_worker.enqueue)
+        worker.direct_completed.connect(self.outcome_recorded)
         worker.rip_failed.connect(self.outcome_recorded)
         worker.drive_finished.connect(self._on_drive_finished)
+        worker.queue_changed.connect(self.rip_queue_changed)
 
         self._rip_workers[batch.disc_spec] = worker
         self.busy_drives_changed.emit(self.busy_drives())
+        self.rip_queue_changed.emit()
         worker.start()
 
     def enqueue_mode_b(self, item: PostProcessItem) -> None:
         self._process_worker.enqueue(item)
 
-    def _on_drive_finished(self, disc_spec: str, _cancelled: bool) -> None:
+    def _on_drive_finished(self, disc_spec: str, cancelled: bool) -> None:
         worker = self._rip_workers.pop(disc_spec, None)
         ejected = False
         if worker:
@@ -1464,8 +1775,14 @@ class QueueManager(QObject):
             self._ejected_drives.add(disc_spec)
         else:
             self._ejected_drives.discard(disc_spec)
+        if cancelled:
+            self._cancelled_drives.add(disc_spec)
+        else:
+            self._cancelled_drives.discard(disc_spec)
         self.drive_progress.emit(disc_spec, 100, "Drive idle (ready for next disc).")
         self.busy_drives_changed.emit(self.busy_drives())
+        self.rip_queue_changed.emit()
+        self.drive_completed.emit(disc_spec, cancelled)
         self.drive_cleared.emit(disc_spec)
 
     def submit_review(

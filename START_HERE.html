@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RipDeck — Easy Mac Setup Guide</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --card: #ffffff;
+      --text: #1c2430;
+      --muted: #5a6577;
+      --border: #dce3ee;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --warn-bg: #fffbeb;
+      --warn-border: #f59e0b;
+      --tip-bg: #ecfdf5;
+      --tip-border: #10b981;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141d;
+        --card: #171f2e;
+        --text: #e6edf7;
+        --muted: #9aa8bd;
+        --border: #2a364b;
+        --accent: #60a5fa;
+        --accent-soft: #172554;
+        --code-bg: #090d16;
+        --code-text: #e2e8f0;
+        --warn-bg: #2b210e;
+        --warn-border: #d97706;
+        --tip-bg: #0d2820;
+        --tip-border: #10b981;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 18px 60px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    header {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px 28px;
+      margin-bottom: 20px;
+    }
+    header h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      letter-spacing: -0.02em;
+    }
+    header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .pill {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .step {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 26px;
+      margin-bottom: 18px;
+    }
+    .step-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .step-num {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+    .step h2 {
+      margin: 0;
+      font-size: 19px;
+    }
+    p { margin: 10px 0; }
+    ol, ul { padding-left: 22px; margin: 10px 0; }
+    li { margin: 6px 0; }
+    kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      font-size: 12.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      box-shadow: 0 1px 0 var(--border);
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      background: var(--bg);
+      padding: 2px 5px;
+      border-radius: 5px;
+    }
+    .cmd-box {
+      position: relative;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border-radius: 10px;
+      padding: 14px 86px 14px 16px;
+      margin: 12px 0;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      line-height: 1.5;
+      white-space: pre;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: #2563eb;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .copy-btn:hover { opacity: 0.9; }
+    .copy-btn.copied { background: #10b981; }
+    .callout {
+      border-radius: 10px;
+      padding: 12px 15px;
+      margin: 12px 0;
+      font-size: 14px;
+    }
+    .callout.warn {
+      background: var(--warn-bg);
+      border-left: 4px solid var(--warn-border);
+    }
+    .callout.tip {
+      background: var(--tip-bg);
+      border-left: 4px solid var(--tip-border);
+    }
+    .callout strong { display: inline; }
+    a { color: var(--accent); }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 26px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>RipDeck — Easy Mac Setup Guide</h1>
+      <p>No coding or Terminal experience needed. Just follow these 5 one-time steps (~10 minutes total) — after that, you just double-click <code>Run_Mac.command</code> to open RipDeck.</p>
+      <div class="pill-row">
+        <span class="pill">Works on Apple Silicon (M1–M4) &amp; Intel Macs</span>
+        <span class="pill">English &amp; Danish Supported</span>
+        <span class="pill">One-Time Setup</span>
+      </div>
+    </header>
+
+    <!-- STEP 1 -->
+    <section class="step">
+      <div class="step-header">
+        <span class="step-num">1</span>
+        <h2>Move the RipDeck Folder Somewhere Permanent</h2>
+      </div>
+      <p>First, drag this unzipped <strong>RipDeck</strong> folder out of your Downloads folder and put it somewhere you won't accidentally delete it — for example, inside your <strong>Applications</strong> folder or your Home folder.</p>
+    </section>
+
+    <!-- STEP 2 -->
+    <section class="step">
+      <div class="step-header">
+        <span class="step-num">2</span>
+        <h2>Install Homebrew (Mac's Free Tool Installer)</h2>
+      </div>
+      <p>RipDeck relies on two free disc tools (<strong>MakeMKV</strong> and <strong>MKVToolNix</strong>) plus <strong>Python</strong>. The easiest way to install them cleanly on a Mac is through <strong>Homebrew</strong>, a trusted Mac package installer.</p>
+      <ol>
+        <li>Open the <strong>Terminal</strong> app: open <strong>Finder → Applications → Utilities → Terminal</strong> (or press <kbd>Cmd</kbd> + <kbd>Space</kbd>, type <code>Terminal.app</code>, and click the black <code>&gt;_</code> icon).</li>
+        <li>Click <strong>Copy</strong> below, paste it into Terminal (<kbd>Cmd</kbd> + <kbd>V</kbd>), and press <kbd>Return</kbd>:</li>
+      </ol>
+      <div class="cmd-box"><button class="copy-btn" onclick="copyCmd(this)">Copy</button>/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"</div>
+
+      <div class="callout warn">
+        <strong>Three totally normal things that will happen here (don't panic!):</strong>
+        <ul>
+          <li><strong>Password looks invisible:</strong> Terminal will ask for your Mac login password. <em>Nothing will appear on screen while you type</em> (not even dots or stars) — that's normal on Mac. Just type your password and press <kbd>Return</kbd>.</li>
+          <li><strong>"Press RETURN/ENTER to continue":</strong> Press <kbd>Return</kbd> when it asks. If Apple pops up a box to install <em>Command Line Tools</em>, click Install and give it a few minutes.</li>
+          <li><strong>Important for M1 / M2 / M3 / M4 Macs:</strong> When it finishes, look at the very bottom of the Terminal output for a section called <code>==&gt; Next steps:</code> with two short lines to run. Copy-paste those two lines and press <kbd>Return</kbd> — or just run the helper line below:</li>
+        </ul>
+      </div>
+      <div class="cmd-box"><button class="copy-btn" onclick="copyCmd(this)">Copy</button>echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' &gt;&gt; ~/.zprofile &amp;&amp; eval "$(/opt/homebrew/bin/brew shellenv)"</div>
+      <p style="font-size: 13.5px; color: var(--muted);">*(If you have an older Intel Mac and that line says "No such file or directory", you can safely ignore it — Intel Macs don't need that line.)*</p>
+    </section>
+
+    <!-- STEP 3 -->
+    <section class="step">
+      <div class="step-header">
+        <span class="step-num">3</span>
+        <h2>Install the Disc Tools (One Copy-Paste)</h2>
+      </div>
+      <p>Still in Terminal, copy and paste this line and press <kbd>Return</kbd>. This installs Python, MKVToolNix, and MakeMKV:</p>
+      <div class="cmd-box"><button class="copy-btn" onclick="copyCmd(this)">Copy</button>brew install python@3.12 mkvtoolnix &amp;&amp; brew install --cask makemkv</div>
+
+      <p><strong>Optional:</strong> If you also want RipDeck to compress videos smaller (HandBrake) or convert uncompressed PCM audio to FLAC (FFmpeg), run this too (you can always add it later):</p>
+      <div class="cmd-box"><button class="copy-btn" onclick="copyCmd(this)">Copy</button>brew install ffmpeg handbrake</div>
+      <p>When that finishes, you can close Terminal!</p>
+    </section>
+
+    <!-- STEP 4 -->
+    <section class="step">
+      <div class="step-header">
+        <span class="step-num">4</span>
+        <h2>Open &amp; Activate MakeMKV Once</h2>
+      </div>
+      <ol>
+        <li>Open your <strong>Applications</strong> folder and double-click <strong>MakeMKV</strong>.</li>
+        <li>If macOS says <em>"MakeMKV cannot be opened because it is from an unidentified developer"</em>, open <strong>System Settings → Privacy &amp; Security</strong>, scroll down, and click <strong>Open Anyway</strong>.</li>
+        <li>MakeMKV requires either a paid license or the free monthly beta key from the official forum (<a href="https://forum.makemkv.com" target="_blank" rel="noopener">forum.makemkv.com</a> → search <em>"MakeMKV is free while in beta"</em>).</li>
+        <li>In MakeMKV's top menu bar, click <strong>Help → Register</strong>, paste the key, click <strong>OK</strong>, and quit MakeMKV.</li>
+      </ol>
+    </section>
+
+    <!-- STEP 5 -->
+    <section class="step">
+      <div class="step-header">
+        <span class="step-num">5</span>
+        <h2>Launch RipDeck!</h2>
+      </div>
+      <ol>
+        <li>Go back to your <strong>RipDeck</strong> folder and double-click <strong><code>Run_Mac.command</code></strong>.</li>
+        <li><strong>First-time Mac security check:</strong> If macOS blocks <code>Run_Mac.command</code> because it came from a zip file, <strong>Right-Click (or Control-Click) <code>Run_Mac.command</code> → Open → Open</strong>.</li>
+        <li>On the very first launch, a Terminal window will spend ~30 seconds downloading the UI library (<code>PySide6</code>) into a private folder, and then <strong>RipDeck will open automatically</strong>. Every launch after that takes just a couple of seconds.</li>
+      </ol>
+
+      <div class="callout tip">
+        <strong>Inside RipDeck's First-Run Wizard:</strong>
+        <ul>
+          <li><strong>Language:</strong> Pick <strong>English</strong> or <strong>Danish (<code>dan</code>)</strong> — both are built in!</li>
+          <li><strong>Output Folders:</strong> Defaults cleanly to <code>Movies/Anime</code>, <code>Movies/TV Shows</code>, and <code>Movies/Movies</code> (or pick any external drive / NAS).</li>
+          <li><strong>Verify Tools:</strong> Click <strong>Settings...</strong> (top-right) and make sure <strong>MakeMKV</strong> and <strong>MKVToolNix</strong> show green <strong>Found</strong> badges. If not, click <strong>Auto-Detect Tools</strong> and then <strong>Save</strong>.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- TIPS -->
+    <section class="step">
+      <div class="step-header">
+        <span class="step-num">★</span>
+        <h2>Good-to-Know Mac Tips</h2>
+      </div>
+      <ul>
+        <li><strong>Automatic Episode &amp; Movie Names (Optional, Free):</strong> Create a free account at <a href="https://www.themoviedb.org/" target="_blank" rel="noopener">themoviedb.org</a> → <strong>Settings → API</strong>, then paste your key into RipDeck's <strong>Settings... → TMDB API Key</strong>. <em>(TVMaze and MyAnimeList/Jikan work out of the box with no key.)</em></li>
+        <li><strong>Saving to a NAS:</strong> Connect to your NAS in Finder (<kbd>Cmd</kbd> + <kbd>K</kbd> → <code>smb://server/share</code>), then pick <code>/Volumes/YourShare</code> as your library folder in RipDeck. Keep <em>Local Staging Folder</em> on your Mac's internal SSD for speed.</li>
+        <li><strong>USB Blu-ray Drives:</strong> Blu-ray drives use a lot of power. Plug the drive directly into your Mac (or a powered USB hub) instead of an unpowered dongle if it ever disconnects mid-rip.</li>
+        <li><strong>Video Compression (Tab 3):</strong> Stick to the <strong>Software CPU (<code>x265</code>, <code>x265_10bit</code>, <code>x264</code>)</strong> options (the AMD/NVIDIA/Intel GPU entries are for Windows/Linux).</li>
+      </ul>
+    </section>
+
+    <footer>
+      Stuck on a step? Open the <code>docs/</code> folder for full guides, or send a screenshot of the Terminal window and we'll get you sorted right away.
+    </footer>
+  </div>
+
+  <script>
+    function copyCmd(btn) {
+      const box = btn.parentElement;
+      const text = box.innerText.replace(/^Copy\s*|^Copied!\s*/, '').trim();
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied!';
+        btn.classList.add('copied');
+        setTimeout(() => {
+          btn.textContent = 'Copy';
+          btn.classList.remove('copied');
+        }, 1800);
+      });
+    }
+  </script>
+</body>
+</html>

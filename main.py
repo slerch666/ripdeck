@@ -55,10 +55,25 @@ def main(argv: list[str] | None = None) -> int:
         assert window.start_ep_spin.minimum() == 0
         assert window.mode_b_start_ep_spin.minimum() == 0
         assert window.library_mode_combo.count() >= 3
-        assert window.mode_tabs.count() == 4
+        assert window.mode_tabs.count() == 6
         assert window.mode_tabs.tabText(0) == "1. Rip Optical Disc"
-        assert window.mode_tabs.tabText(3) == "4. Compress Video"
-        assert window.titles_table.columnCount() == 11
+        assert window.mode_tabs.tabText(1) == "2. Review Queue"
+        assert window.mode_tabs.tabText(2) == "3. Compress Video"
+        assert window.mode_tabs.tabText(3) == "4. Process Existing MKV"
+        assert window.mode_tabs.tabText(4) == "5. Batch Rename"
+        assert "Jobs" in window.mode_tabs.tabText(5)
+        assert window.compress_preserve_grain_cb is not None
+        assert not window.compress_preserve_grain_cb.isChecked()
+        assert window.rename_table is not None
+        assert window.rename_table.columnCount() == 6
+        assert window.rename_library_combo.count() >= 3
+        assert window.titles_table.columnCount() == 12
+        assert window.footer_compress_bar is not None
+        assert window.footer_compress_bar.isHidden()
+        assert window.selected_totals_label is not None
+        assert window.jobs_active_table is not None
+        assert window.jobs_done_table is not None
+        assert window.log_filter_combo is not None
         assert window.review_track_widget.table.columnCount() == 10
         assert window.review_chapter_widget.table.columnCount() == 7
         assert window.mode_b_track_widget.table.columnCount() == 10
@@ -99,9 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         window.compress_preset_combo.setCurrentIndex(custom_idx)
         assert not window.compress_custom_row.isHidden()
         assert window.compress_enc_row.isHidden()
+        assert window.compress_preserve_grain_cb.isHidden()
         window.compress_preset_combo.setCurrentIndex(0)
         assert window.compress_custom_row.isHidden()
         assert not window.compress_enc_row.isHidden()
+        assert not window.compress_preserve_grain_cb.isHidden()
 
         # Exercise SettingsDialog HandBrakeCLI field without mutating disk files
         sdlg = SettingsDialog(cfg, profile_mgr, parent=window)
@@ -200,10 +217,75 @@ def main(argv: list[str] | None = None) -> int:
         ]
         window._on_disc_scanned("disc:0", "NEW_DISC", d3_titles)
         assert window.discovered_drives[0].disc_name == "NEW_DISC"
+
+        # Regression guard: cancelling a rip keeps cached disc titles; ejecting clears them
+        window.queue_manager._cancelled_drives.add("disc:0")
+        window.queue_manager._ejected_drives.discard("disc:0")
+        window._on_drive_cleared("disc:0")
+        assert "disc:0" in window.drive_states
+        assert len(window.drive_states["disc:0"].titles) == 2
+
+        window.queue_manager._cancelled_drives.discard("disc:0")
         window.queue_manager._ejected_drives.add("disc:0")
         window._on_drive_cleared("disc:0")
         assert window.discovered_drives[0].disc_name == ""
         assert window.discovered_drives[0].visible == 0
+        assert "disc:0" not in window.drive_states
+
+        # Regression guard: selecting Feature Film / Movie auto-switches Library -> Movies & enables Direct Rip
+        window.library_mode_combo.setCurrentText("Anime TV")
+        assert not window.direct_rip_cb.isEnabled()
+        window.profile_combo.setCurrentText("Feature Film / Movie")
+        assert window._is_movie_library(window.library_mode_combo.currentText())
+        assert window.direct_rip_cb.isEnabled()
+        movie_disc = [
+            DiscTitle(title_id=0, duration_seconds=5400, duration_str="1:30:00", size_bytes=18_000_000_000, chapter_count=12),
+            DiscTitle(title_id=1, duration_seconds=1200, duration_str="0:20:00", size_bytes=3_000_000_000, chapter_count=1),
+        ]
+        window._on_disc_scanned(window._active_drive_spec, "HARRYHAUSEN", movie_disc)
+        assert window._get_title_role(movie_disc[0]) == "Feature Film"
+        assert window._get_title_role(movie_disc[1]) == "Extra"
+        assert not window.pause_chapters_cb.isChecked()
+        assert "Selected:" in window.selected_totals_label.text()
+
+        # Regression guard: _clear_review_banner clears review track and chapter tables
+        from mkvmerge_backend import ChapterInfo, MkvInspection, TrackInfo
+
+        window.review_track_widget.set_tracks([TrackInfo(track_id=0, track_type="video", codec="AVC")])
+        window.review_chapter_widget.set_chapters([ChapterInfo(chapter_number=1, start_ns=0, end_ns=1_000_000_000)])
+        assert window.review_track_widget.table.rowCount() == 1
+        assert window.review_chapter_widget.table.rowCount() == 1
+        window._clear_review_banner()
+        assert window.review_track_widget.table.rowCount() == 0
+        assert window.review_chapter_widget.table.rowCount() == 0
+
+        # Regression guard: switching away from Manual (Full Review) unchecks Manual Review
+        window.profile_combo.setCurrentText("Manual (Full Review)")
+        assert window.manual_review_cb.isChecked()
+        window.profile_combo.setCurrentText("General TV — Dual Audio")
+        assert not window.manual_review_cb.isChecked()
+
+        # Regression guard: single-episode vs multi-episode Review Queue clarity
+        single_insp = MkvInspection(
+            file_path="ep1.mkv",
+            duration_ns=1440 * 1_000_000_000,
+            tracks=[TrackInfo(track_id=0, track_type="video", codec="AVC")],
+            chapters=[ChapterInfo(chapter_number=1, start_ns=0, end_ns=1440 * 1_000_000_000)],
+        )
+        window._on_review_requested(single_insp, single_insp.tracks, [], ["Audio drift (AC-3)"], "Title 0", 1, item=None)
+        assert "S01E01" in window.review_banner_label.text()
+        assert "starting S01E01" not in window.review_banner_label.text()
+        assert "No chapter splits scheduled" in window.review_tip_label.text()
+        assert window.review_chapter_widget.isHidden()
+        assert not window.review_chapters_toggle_btn.isHidden()
+        window.review_chapters_toggle_btn.setChecked(True)
+        assert not window.review_chapter_widget.isHidden()
+
+        window._on_review_requested(single_insp, single_insp.tracks, [6, 11], ["Multi-Episode"], "Title 0", 1, item=None)
+        assert "starting S01E01" in window.review_banner_label.text()
+        assert not window.review_chapter_widget.isHidden()
+        assert window.review_chapters_toggle_btn.isHidden()
+        window._clear_review_banner()
 
         # Exercise all theme modes and Sakura / Custom accents without QSS warnings
         for mode in ("Dark", "Light", "High Contrast Dark", "High Contrast Light"):

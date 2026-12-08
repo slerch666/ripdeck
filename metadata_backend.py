@@ -164,6 +164,16 @@ def extract_imdb_id(text: str) -> str:
 # ------------------------------------------------------------------ HTTP Helper
 
 
+def _redact_url_secrets(url: str) -> str:
+    """Mask API key query parameters so secrets never leak into UI popups or log files."""
+    return re.sub(
+        r"([?&](?:api_key|apikey|token)=)[^&#]+",
+        r"\1***",
+        url or "",
+        flags=re.IGNORECASE,
+    )
+
+
 def _http_json(
     url: str,
     headers: Optional[dict[str, str]] = None,
@@ -179,6 +189,7 @@ def _http_json(
         req_headers["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=data_bytes, headers=req_headers)
+    safe_url = _redact_url_secrets(url)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -188,9 +199,9 @@ def _http_json(
             body = exc.read().decode("utf-8", errors="replace")[:250]
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body or exc.reason}") from exc
+        raise RuntimeError(f"HTTP {exc.code} from {safe_url}: {body or exc.reason}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error reaching {url}: {exc.reason}") from exc
+        raise RuntimeError(f"Network error reaching {safe_url}: {exc.reason}") from exc
 
 
 # ------------------------------------------------------------------ IMDb / Movie Lookup

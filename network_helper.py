@@ -59,6 +59,59 @@ def build_windows_net_use_cmd(
     return cmd
 
 
+def _map_windows_drive_win32(
+    drive_letter: str,
+    unc_path: str,
+    username: str = "",
+    password: str = "",
+    persistent: bool = True,
+) -> tuple[bool, str]:
+    """Map a Windows network drive via Win32 WNetAddConnection2W (keeps passwords off CLI)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class NETRESOURCEW(ctypes.Structure):
+        _fields_ = [
+            ("dwScope", wintypes.DWORD),
+            ("dwType", wintypes.DWORD),
+            ("dwDisplayType", wintypes.DWORD),
+            ("dwUsage", wintypes.DWORD),
+            ("lpLocalName", wintypes.LPWSTR),
+            ("lpRemoteName", wintypes.LPWSTR),
+            ("lpComment", wintypes.LPWSTR),
+            ("lpProvider", wintypes.LPWSTR),
+        ]
+
+    RESOURCETYPE_DISK = 0x00000001
+    CONNECT_UPDATE_PROFILE = 0x00000001
+
+    nr = NETRESOURCEW()
+    nr.dwType = RESOURCETYPE_DISK
+    nr.lpLocalName = drive_letter
+    nr.lpRemoteName = unc_path
+
+    mpr = ctypes.WinDLL("mpr")
+    mpr.WNetAddConnection2W.argtypes = [
+        ctypes.POINTER(NETRESOURCEW),
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+    ]
+    mpr.WNetAddConnection2W.restype = wintypes.DWORD
+
+    user_arg = username.strip() if (username and username.strip()) else None
+    pass_arg = password if password else None
+    flags = CONNECT_UPDATE_PROFILE if persistent else 0
+    rc = int(mpr.WNetAddConnection2W(ctypes.byref(nr), pass_arg, user_arg, flags))
+    if rc == 0:
+        return True, f"Mapped {drive_letter} -> {unc_path}"
+    try:
+        err_msg = ctypes.FormatError(rc).strip()
+    except Exception:
+        err_msg = f"Win32 error {rc}"
+    return False, f"Failed to map {drive_letter} ({rc}): {err_msg}"
+
+
 def map_windows_drive(
     drive_letter: str,
     unc_path: str,
@@ -66,32 +119,44 @@ def map_windows_drive(
     password: str = "",
     persistent: bool = True,
 ) -> tuple[bool, str]:
-    """Execute 'net use' on Windows to map a network drive. Never logs passwords."""
+    """Map a Windows network drive using Win32 WNetAddConnection2W (never logs or passes passwords on CLI)."""
     if sys.platform != "win32":
-        return False, "Windows 'net use' drive mapping is only supported on Windows."
+        return False, "Windows drive mapping is only supported on Windows."
 
     try:
-        cmd = build_windows_net_use_cmd(
-            drive_letter=drive_letter,
-            unc_path=unc_path,
+        drv = normalize_drive_letter(drive_letter)
+        unc = normalize_unc_path(unc_path)
+    except ValueError as exc:
+        return False, str(exc)
+
+    try:
+        return _map_windows_drive_win32(
+            drive_letter=drv,
+            unc_path=unc,
             username=username,
             password=password,
             persistent=persistent,
         )
-    except ValueError as exc:
-        return False, str(exc)
-
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=creationflags,
-    )
-    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    return proc.returncode == 0, output.strip() or f"Exited with code {proc.returncode}"
+    except Exception:
+        # Fallback to 'net use' only if mpr.dll is unavailable
+        cmd = build_windows_net_use_cmd(
+            drive_letter=drv,
+            unc_path=unc,
+            username=username,
+            password=password,
+            persistent=persistent,
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return proc.returncode == 0, output.strip() or f"Exited with code {proc.returncode}"
 
 
 def generate_linux_mount_snippets(

@@ -1,13 +1,25 @@
-# AnimeMKV Studio
+# RipDeck
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/GUI-PySide6%20(Qt%206)-41CD52?logo=qt&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6)
 ![Media Servers](https://img.shields.io/badge/Naming-Plex%20%7C%20Jellyfin-E5A00D)
 
-**AnimeMKV Studio** is a dark-mode Windows desktop GUI that unifies **MakeMKV** disc ripping, **FFmpeg** lossless PCM-to-FLAC conversion, **MKVToolNix** smart track triage & chapter splitting, and **TMDB / TVDB / IMDb** episode & movie naming into a single multi-drive workflow.
+**RipDeck** is a desktop GUI that unifies **MakeMKV** multi-drive disc ripping, **MKVToolNix** smart track triage & chapter splitting, optional **FFmpeg** lossless PCM-to-FLAC conversion, optional **HandBrakeCLI** video compression, and **TMDB / OMDb / Jikan / TVMaze** episode & movie naming into a single parallel pipeline.
 
-Instead of babysitting one disc at a time and running FileBot afterward, scan a disc, queue the rip, and immediately swap or scan your next optical drive while finished titles are triaged, split, and muxed directly to your media library in parallel.
+Scan a disc, queue the rip, and immediately swap or scan your next optical drive while finished titles are triaged, split, muxed, and optionally compressed straight into your Plex or Jellyfin library.
+
+> **New to RipDeck?** Start with the **[5-Minute Quick Start Guide](docs/QUICKSTART.md)**.
+
+---
+
+## Documentation
+
+- **[Quick Start (5-Minute Guide)](docs/QUICKSTART.md)** — Bare-minimum path to rip your first disc: install MakeMKV + MKVToolNix, launch, run the 3-step Setup Wizard, scan, and click **Queue Rip**.
+- **[Setup, Configuration & Credits](docs/SETUP.md)** — Windows / macOS / Linux installation, Python `.venv`, optional FFmpeg & HandBrakeCLI, TMDB/OMDb API keys, Docker status note, and full third-party tool acknowledgments.
+- **[Usage & Workflow Reference](docs/USAGE.md)** — Full jump-linked guide to all 6 tabs (`Rip Optical Disc`, `Review Queue`, `Compress Video`, `Process Existing MKV`, `Batch Rename`, `Jobs & Log`), themes, notification sounds, and backups.
+- **[Profiles & Profile Builder Guide](docs/PROFILES.md)** — Built-in profiles, ISO-639-2 language rules, cloning, **Save to Profile**, and JSON Import/Export.
+- **[Homelab, NAS & Docker Guide](docs/HOMELAB_DOCKER.md)** — Windows network drive mapping (`net use`), Samba `._*` veto avoidance, and Linux CIFS/fstab mount snippets *(official Docker image planned)*.
 
 ---
 
@@ -15,25 +27,28 @@ Instead of babysitting one disc at a time and running FileBot afterward, scan a 
 
 ```mermaid
 flowchart LR
-    D0["Optical Drive 0..N<br/>(MakeMKV Parallel Rip + Auto-Eject)"] --> ST["Local SSD Staging<br/>(Fast Temp Rip)"]
+    D0["Optical Drives 0..N<br/>(MakeMKV Parallel Rip + Auto-Eject)"] --> ST["Local SSD Staging<br/>(Fast Temp Rip)"]
     ST --> Q["Sequential Post-Processing Queue"]
-    MB["Existing .mkv<br/>(Isolated Mode B)"] --> Q
+    MB["Existing .mkv<br/>(Tab 4 Mode B)"] --> Q
     Q --> INSP["Inspect & Triage<br/>(mkvmerge -J + mkvextract)"]
-    INSP -->|Multi-Ep / Drift / Manual| REV["Review Queue<br/>(Apply to Rest of Disc)"]
+    INSP -->|Multi-Ep / Drift / Manual| REV["Tab 2 Review Queue<br/>(Trim End / Apply to Rest)"]
     INSP -->|Clean Match| FLAC["Optional PCM -> FLAC<br/>(ffmpeg audio-only)"]
     REV --> FLAC
     FLAC --> MUX["Direct-to-Destination Mux & Split<br/>(MPLS / DP Best-Fit / Pattern)"]
     MUX --> LIB["Plex / Jellyfin Library<br/>(Series - SxxExx - Title.mkv)"]
+    LIB -.->|Optional Per-Title / Auto| COMP["Tab 3 Compress Video<br/>(HandBrakeCLI CPU/GPU + Film Grain)"]
 ```
 
 ---
 
-## Single-Drive Quick Start
+## Key Highlights
 
-1. **Install prerequisites:** [MakeMKV](https://www.makemkv.com/) (`makemkvcon64.exe`), [MKVToolNix](https://mkvtoolnix.download/) (`mkvmerge.exe` + `mkvextract.exe`), Python 3.10+, and optionally [FFmpeg](https://ffmpeg.org/) (`ffmpeg.exe`).
-2. **Launch:** Double-click `Run.bat` — it creates `.venv`, installs `PySide6`, and launches the **First-Run Setup Wizard**.
-3. **Pick your starter style** (Subbed, Dubbed, or Dual Audio) and confirm your local `Videos\Anime` and `Videos\Movies` folders.
-4. **Rip & Mux:** On **Tab 1 (`1. Rip Optical Disc`)**, click **Detect Drives** → **Scan Disc** → verify title & **Start Ep #** → **Queue Rip**.
+- **6-Tab Workflow Order:** `1. Rip Optical Disc`, `2. Review Queue`, `3. Compress Video`, `4. Process Existing MKV`, `5. Batch Rename`, and `6. Jobs & Log` with a unified live progress footer.
+- **Multi-Drive Parallel Ripping:** Scan all loaded drives, cache per-drive scans, lock busy drives, skip individual titles mid-rip, and cancel a rip without losing your cached scan.
+- **Smart Track Triage & Chapter Splitting:** MPLS PlayItem detection, DP best-fit chapter splits, SD-on-BD pattern generator, **Trim End From Ch**, and **Apply to Rest of Disc**.
+- **Optional Video Compression (HandBrakeCLI):** 5 built-in presets, custom `.json` preset import, 10-bit CPU (`x265_10bit`) & GPU (AMD VCE / NVIDIA NVENC / Intel QSV) encoders, **Preserve Film Grain** toggle (`no-sao` / `--encoder-tune film`), batch mode, and a **keep original if larger** safety guard.
+- **FileBot-Style Batch Rename:** Drop existing video files or folders, auto-detect episode numbers, run TMDB / OMDb / Jikan / TVMaze / IMDb lookups, preview exact Plex/Jellyfin filenames, move into library folders or rename in place, and **Undo Last Batch**.
+- **Built-In Customization:** Accent-tinted Dark/Light/High-Contrast themes, custom library destinations, notification sounds, and config/profile backup & restore.
 
 ---
 
@@ -52,29 +67,16 @@ flowchart LR
 
 ---
 
-## Screenshots
-
-- *Tab 1 — Multi-Drive Ripper & Per-Drive Scan Cache:* `<!-- docs/images/tab1_rip_discs.png -->`
-- *Tab 2 — Review Queue & SD-on-BD Chapter Pattern Generator:* `<!-- docs/images/tab2_review_queue.png -->`
-- *Tab 3 — Isolated Existing MKV (Mode B) & Profile Builder:* `<!-- docs/images/tab3_mode_b.png -->`
-
----
-
-## Documentation Guides
-
-- **[Setup & First-Run Guide](docs/SETUP.md)** — Prerequisites, First-Run Wizard, Settings, and free TMDB / TVDB / TVMaze / Jikan metadata setup.
-- **[Usage & Workflow Guide](docs/USAGE.md)** — Multi-drive parallel ripping, per-drive scan cache, Track Triage, "Apply to rest of disc", SD-on-BD Chapter Pattern Generator, and Mode B.
-- **[Profiles & Profile Builder Guide](docs/PROFILES.md)** — Layman's guide to built-in profiles, ISO-639-2 language codes, cloning, Save to Profile, and JSON Import/Export.
-- **[Homelab, NAS & Docker Guide](docs/HOMELAB_DOCKER.md)** — Windows network drive mapping (`net use`), Samba `._*` veto avoidance, and 3-drive Linux/Docker/noVNC deployment.
-
----
-
 ## Running Unit Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-## Attribution
+---
+
+## Credits & Attribution
+
+RipDeck relies on **MakeMKV**, **MKVToolNix**, **PySide6**, and optionally **FFmpeg** and **HandBrakeCLI** — see **[Third-Party Tools & Acknowledgments](docs/SETUP.md#7-third-party-tools--acknowledgments)** for full project links and licenses.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.

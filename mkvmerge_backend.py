@@ -15,6 +15,7 @@ from typing import Callable, Optional
 import xml.etree.ElementTree as ET
 
 from config_manager import PLEX_EXTRA_TYPES, PublisherProfile, find_mkvextract_path
+from makemkv_backend import terminate_process_tree
 
 
 LOSSLESS_AUDIO_MARKERS = (
@@ -554,16 +555,21 @@ def triage_tracks(
 
     elif profile.audio_mode == "dual":
         p_cands = [t for t in audio_pool if t.language == p_lang]
+        s_all = [t for t in audio_pool if s_lang and t.language == s_lang]
         chosen_primary = _pick_by_quality(p_cands, profile.audio_quality)
-        if chosen_primary is None and audio_pool:
-            chosen_primary = _pick_by_quality(audio_pool, profile.audio_quality)
-            drift_reasons.append(f"No {p_lang.upper()} audio track found — verify primary audio selection.")
+        chosen_secondary: Optional[TrackInfo] = None
 
-        s_cands = [
-            t for t in audio_pool
-            if s_lang and t.language == s_lang and (chosen_primary is None or t.track_id != chosen_primary.track_id)
-        ]
-        chosen_secondary = _pick_by_quality(s_cands, profile.audio_quality)
+        if chosen_primary is not None:
+            s_cands = [t for t in s_all if t.track_id != chosen_primary.track_id]
+            chosen_secondary = _pick_by_quality(s_cands, profile.audio_quality)
+        elif s_all:
+            # Primary language absent, but configured secondary language (e.g. JPN on a JP-only BD) is present:
+            # cleanly promote the best secondary-language track to primary without false drift or duplicate pick.
+            chosen_primary = _pick_by_quality(s_all, profile.audio_quality)
+        elif audio_pool:
+            chosen_primary = _pick_by_quality(audio_pool, profile.audio_quality)
+            expected_langs = f"{p_lang.upper()}/{s_lang.upper()}" if s_lang else p_lang.upper()
+            drift_reasons.append(f"No {expected_langs} audio track found — verify primary audio selection.")
 
         if chosen_primary is None and chosen_secondary is None:
             drift_reasons.append("No audio track found.")
@@ -1223,11 +1229,23 @@ def parse_split_chapter_list(text: str, total_chapters: int) -> list[int]:
     return sorted(nums)
 
 
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+})
+
+
 def sanitize_filename(name: str) -> str:
-    """Strip Windows-illegal characters from a series title or filename component."""
-    cleaned = re.sub(r'[<>:"/\\|?*]', "", name or "")
+    """Strip Windows-illegal characters, control chars, and reserved device names."""
+    cleaned = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "", name or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(".")
-    return cleaned or "Untitled"
+    if not cleaned:
+        return "Untitled"
+    stem_upper = cleaned.split(".", 1)[0].strip().upper()
+    if stem_upper in _WIN_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
 
 
 def format_episode_filename(
@@ -1580,25 +1598,29 @@ def run_ffmpeg_command(
     cancelled = False
     try:
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
+        try:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    _terminate_process(proc)
+                    break
+
+                # ffmpeg -stats uses \r updates
+                for segment in raw_line.replace("\r", "\n").splitlines():
+                    seg = segment.strip()
+                    if not seg:
+                        continue
+                    lines.append(seg)
+                    pct = parse_ffmpeg_time_progress(seg, total_duration_ns)
+                    if pct is not None:
+                        if progress_callback:
+                            progress_callback(pct)
+                        continue
+                    if log_callback:
+                        log_callback(seg)
+        except (ValueError, OSError):
             if cancel_event and cancel_event.is_set():
                 cancelled = True
-                _terminate_process(proc)
-                break
-
-            # ffmpeg -stats uses \r updates
-            for segment in raw_line.replace("\r", "\n").splitlines():
-                seg = segment.strip()
-                if not seg:
-                    continue
-                lines.append(seg)
-                pct = parse_ffmpeg_time_progress(seg, total_duration_ns)
-                if pct is not None:
-                    if progress_callback:
-                        progress_callback(pct)
-                    continue
-                if log_callback:
-                    log_callback(seg)
 
         if cancel_event and cancel_event.is_set() and not cancelled:
             cancelled = True
@@ -1623,17 +1645,7 @@ def parse_mkvmerge_progress(line: str) -> Optional[int]:
 
 
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        proc.terminate()
-        proc.wait(timeout=4)
-    except Exception:
-        try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except Exception:
-            pass
+    terminate_process_tree(proc)
 
 
 def run_mkvmerge_command(
@@ -1661,28 +1673,32 @@ def run_mkvmerge_command(
     cancelled = False
     try:
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
+        try:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    _terminate_process(proc)
+                    break
+
+                line = raw_line.rstrip("\r\n")
+                lines.append(line)
+
+                pct = parse_mkvmerge_progress(line)
+                if pct is not None:
+                    if progress_callback:
+                        progress_callback(pct)
+                    continue
+
+                if line.startswith("#GUI#begin_scanning") or line.startswith("#GUI#warning"):
+                    if log_callback:
+                        log_callback(line)
+                    continue
+
+                if log_callback and line:
+                    log_callback(line)
+        except (ValueError, OSError):
             if cancel_event and cancel_event.is_set():
                 cancelled = True
-                _terminate_process(proc)
-                break
-
-            line = raw_line.rstrip("\r\n")
-            lines.append(line)
-
-            pct = parse_mkvmerge_progress(line)
-            if pct is not None:
-                if progress_callback:
-                    progress_callback(pct)
-                continue
-
-            if line.startswith("#GUI#begin_scanning") or line.startswith("#GUI#warning"):
-                if log_callback:
-                    log_callback(line)
-                continue
-
-            if log_callback and line:
-                log_callback(line)
 
         if cancel_event and cancel_event.is_set() and not cancelled:
             cancelled = True
@@ -1726,20 +1742,29 @@ def move_file_with_progress(
     except OSError:
         pass
 
-    # Cross-drive fallback: copy in 8 MB chunks so UI shows live progress instead of freezing
+    # Cross-drive fallback: copy to a temporary .part file in dst.parent and atomically os.replace()
     total = src.stat().st_size if src.is_file() else 0
     copied = 0
     chunk_size = 8 * 1024 * 1024
-    with src.open("rb") as f_in, dst.open("wb") as f_out:
-        while True:
-            buf = f_in.read(chunk_size)
-            if not buf:
-                break
-            f_out.write(buf)
-            copied += len(buf)
-            if progress_callback and total > 0:
-                pct = max(0, min(100, int((copied / total) * 100)))
-                progress_callback(pct, copied, total)
+    part_path = dst.parent / f".{dst.name}.part"
+    try:
+        with src.open("rb") as f_in, part_path.open("wb") as f_out:
+            while True:
+                buf = f_in.read(chunk_size)
+                if not buf:
+                    break
+                f_out.write(buf)
+                copied += len(buf)
+                if progress_callback and total > 0:
+                    pct = max(0, min(100, int((copied / total) * 100)))
+                    progress_callback(pct, copied, total)
+        os.replace(str(part_path), str(dst))
+    except Exception:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     try:
         src.unlink(missing_ok=True)
     except OSError:

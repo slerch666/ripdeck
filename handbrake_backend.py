@@ -88,6 +88,7 @@ def detect_handbrake_gui_presets_json() -> Optional[Path]:
     if appdata:
         candidates.append(Path(appdata) / "HandBrake" / "presets.json")
     candidates.append(Path.home() / "AppData" / "Roaming" / "HandBrake" / "presets.json")
+    candidates.append(Path.home() / "Library" / "Application Support" / "HandBrake" / "presets.json")
     candidates.append(Path.home() / ".config" / "ghb" / "presets.json")
     for cand in candidates:
         try:
@@ -150,6 +151,7 @@ def _apply_encoder_and_rf(
     base_args: tuple[str, ...],
     encoder_override: str = "",
     quality_rf: Optional[int] = None,
+    preserve_grain: bool = False,
 ) -> list[str]:
     args = list(base_args)
     enc = (encoder_override or "").strip()
@@ -172,6 +174,24 @@ def _apply_encoder_and_rf(
                 args[idx + 1] = rf_str
         else:
             args.extend(["-q", rf_str])
+    if preserve_grain:
+        active_enc = ""
+        if "-e" in args:
+            idx = args.index("-e")
+            if idx + 1 < len(args):
+                active_enc = args[idx + 1].strip().lower()
+        if active_enc in ("x265", "x265_10bit"):
+            grain_opts = "no-sao=1:strong-intra-smoothing=0:deblock=-1,-1"
+            if "--encopts" in args:
+                idx = args.index("--encopts")
+                if idx + 1 < len(args):
+                    existing = args[idx + 1].strip()
+                    args[idx + 1] = f"{existing}:{grain_opts}" if existing else grain_opts
+            else:
+                args.extend(["--encopts", grain_opts])
+        elif active_enc in ("x264", "x264_10bit"):
+            if "--encoder-tune" not in args:
+                args.extend(["--encoder-tune", "film"])
     return args
 
 
@@ -186,8 +206,9 @@ def build_handbrake_cmd(
     custom_preset_name: str = "",
     encoder_override: str = "",
     quality_rf: Optional[int] = None,
+    preserve_grain: bool = False,
 ) -> list[str]:
-    """Build a complete HandBrakeCLI command honoring preset, GPU encoder, RF, audio mode, subtitles, and chapters."""
+    """Build a complete HandBrakeCLI command honoring preset, GPU encoder, RF, grain retention, audio mode, subtitles, and chapters."""
     cmd: list[str] = [handbrake_exe, "-i", str(input_path), "-o", str(output_path)]
 
     if preset_key == CUSTOM_JSON_PRESET_KEY and custom_json_path.strip():
@@ -196,7 +217,14 @@ def build_handbrake_cmd(
             cmd.extend(["-Z", custom_preset_name.strip()])
     else:
         preset = get_compression_preset(preset_key)
-        cmd.extend(_apply_encoder_and_rf(preset.extra_args, encoder_override=encoder_override, quality_rf=quality_rf))
+        cmd.extend(
+            _apply_encoder_and_rf(
+                preset.extra_args,
+                encoder_override=encoder_override,
+                quality_rf=quality_rf,
+                preserve_grain=preserve_grain,
+            )
+        )
         cmd.append("--markers")
 
     if audio_mode == "copy_all":

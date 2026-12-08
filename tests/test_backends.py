@@ -40,10 +40,14 @@ from makemkv_backend import (
     build_rip_cmd,
     build_scan_disc_cmd,
     build_scan_drives_cmd,
+    classify_makemkv_hardware_error,
+    detect_drive_identity_mismatch,
+    normalize_device_path,
     parse_disc_info,
     parse_drives,
     parse_mpls_playitem_durations_ns,
     parse_progress_line,
+    run_makemkv_command,
     select_recommended_titles,
 )
 from metadata_backend import (
@@ -1436,6 +1440,340 @@ class TestMkvmergeBackend(unittest.TestCase):
             parse_pasted_episode_list(plain, start_episode=25),
             {25: "It Even Attracts Airplanes!!", 26: "In the Care of a Clock?"},
         )
+
+    def test_v33_hardening_theme_tints_movie_defaults_and_atomic_move(self) -> None:
+        from config_manager import BUILTIN_PROFILES
+        from metadata_backend import _redact_url_secrets
+        from mkvmerge_backend import move_file_with_progress, sanitize_filename
+        from theme_manager import resolve_theme_tokens
+
+        # 1. API key redaction in HTTP error URLs
+        redacted = _redact_url_secrets("https://api.themoviedb.org/3/search/movie?query=test&api_key=SECRET123")
+        self.assertNotIn("SECRET123", redacted)
+        self.assertIn("api_key=***", redacted)
+        redacted_omdb = _redact_url_secrets("https://www.omdbapi.com/?apikey=MYOMDBKEY&s=Ray")
+        self.assertNotIn("MYOMDBKEY", redacted_omdb)
+        self.assertIn("apikey=***", redacted_omdb)
+
+        # 2. Windows reserved device names & control characters in sanitize_filename
+        self.assertEqual(sanitize_filename("CON"), "_CON")
+        self.assertEqual(sanitize_filename("nul.txt"), "_nul.txt")
+        self.assertEqual(sanitize_filename("Ray\x00Harryhausen\x1f"), "RayHarryhausen")
+
+        # 3. Theme-tinted backgrounds differ by accent in Dark/Light, while HC stays pure black/white
+        dark_blue = resolve_theme_tokens("dark", "#3b82f6")
+        dark_sakura = resolve_theme_tokens("dark", "#f472b6")
+        self.assertNotEqual(dark_blue["window"], dark_sakura["window"])
+        self.assertNotEqual(dark_blue["surface"], dark_sakura["surface"])
+
+        light_blue = resolve_theme_tokens("light", "#3b82f6")
+        light_emerald = resolve_theme_tokens("light", "#10b981")
+        self.assertNotEqual(light_blue["window"], light_emerald["window"])
+
+        hc_dark_sakura = resolve_theme_tokens("hc_dark", "#f472b6")
+        hc_light_sakura = resolve_theme_tokens("hc_light", "#f472b6")
+        self.assertEqual(hc_dark_sakura["window"], "#000000")
+        self.assertEqual(hc_light_sakura["window"], "#ffffff")
+
+        # 4. Built-in Feature Film / Movie profile defaults to Movies library & sound/direct_rip toggles persist
+        from makemkv_backend import has_on_the_fly_decryption_warning
+
+        self.assertTrue(has_on_the_fly_decryption_warning('MSG:3334,1288,0,"It appears that you have on-the-fly decryption software enabled."'))
+        self.assertFalse(has_on_the_fly_decryption_warning('MSG:5010,0,0,"Failed to open disc"'))
+        self.assertEqual(BUILTIN_PROFILES["Feature Film / Movie"].default_library, "Movies")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            mgr = ConfigManager(cfg_path)
+            cfg = AppConfig(enable_notification_sounds=False, direct_rip_skip_remux=True)
+            mgr.save(cfg)
+            reloaded = mgr.load()
+            self.assertFalse(reloaded.enable_notification_sounds)
+            self.assertTrue(reloaded.direct_rip_skip_remux)
+
+            # 5. move_file_with_progress leaves no .part file behind
+            src = Path(tmp) / "source.mkv"
+            dst = Path(tmp) / "out" / "final.mkv"
+            src.write_bytes(b"hello mkv")
+            move_file_with_progress(src, dst)
+            self.assertTrue(dst.is_file())
+            self.assertEqual(dst.read_bytes(), b"hello mkv")
+            self.assertFalse(src.exists())
+            self.assertFalse((dst.parent / ".final.mkv.part").exists())
+
+    def test_preserve_film_grain_and_batch_renamer(self) -> None:
+        from handbrake_backend import build_handbrake_cmd
+        from renamer_backend import (
+            RenamePlanItem,
+            compute_rename_plan,
+            detect_episode_from_filename,
+            execute_rename_plan,
+            guess_series_and_season,
+            undo_rename_batch,
+        )
+
+        # 1. Preserve film grain flags per encoder
+        cmd_x265 = build_handbrake_cmd(
+            "HandBrakeCLI.exe", "in.mkv", "out.mkv",
+            preset_key="high_quality_1080p_hevc", preserve_grain=True,
+        )
+        self.assertIn("--encopts", cmd_x265)
+        self.assertIn("no-sao=1:strong-intra-smoothing=0:deblock=-1,-1", cmd_x265)
+
+        cmd_x264 = build_handbrake_cmd(
+            "HandBrakeCLI.exe", "in.mkv", "out.mkv",
+            preset_key="compatible_1080p_h264", preserve_grain=True,
+        )
+        self.assertIn("--encoder-tune", cmd_x264)
+        self.assertIn("film", cmd_x264)
+
+        cmd_gpu = build_handbrake_cmd(
+            "HandBrakeCLI.exe", "in.mkv", "out.mkv",
+            preset_key="balanced_1080p_hevc", encoder_override="nvenc_h265", preserve_grain=True,
+        )
+        self.assertNotIn("--encopts", cmd_gpu)
+        self.assertNotIn("--encoder-tune", cmd_gpu)
+
+        # 2. Config persistence for compress_preserve_grain
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = ConfigManager(Path(tmp) / "config.json")
+            mgr.save(AppConfig(compress_preserve_grain=True))
+            self.assertTrue(mgr.load().compress_preserve_grain)
+
+        # 3. Episode detection & series/season guessing
+        self.assertEqual(detect_episode_from_filename("Cowboy.Bebop.S01E05.1080p.mkv"), (1, 5))
+        self.assertEqual(detect_episode_from_filename("Show_2x11_BluRay.mkv"), (2, 11))
+        self.assertEqual(detect_episode_from_filename("Trigun - Ep 03.mkv"), (None, 3))
+        self.assertIsNone(detect_episode_from_filename("title_t00.mkv"))
+
+        # 4. Batch rename execute + undo round-trip
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "Cowboy Bebop" / "Season 01"
+            src_dir.mkdir(parents=True)
+            f1 = src_dir / "title_t00.mkv"
+            f2 = src_dir / "title_t01.mkv"
+            f1.write_bytes(b"ep1")
+            f2.write_bytes(b"ep2")
+
+            series_guess, season_guess = guess_series_and_season([f1, f2])
+            self.assertEqual(series_guess, "Cowboy Bebop")
+            self.assertEqual(season_guess, 1)
+
+            items = [
+                RenamePlanItem(source_path=f1, episode_number=1, episode_title="Asteroid Blues"),
+                RenamePlanItem(source_path=f2, episode_number=2, episode_title="Stray Dog Strut"),
+            ]
+            lib_root = root / "Library"
+            compute_rename_plan(
+                items,
+                is_movie_library=False,
+                library_root=str(lib_root),
+                series_or_movie_title="Cowboy Bebop",
+                season=1,
+                move_to_library=True,
+            )
+            self.assertEqual([it.status for it in items], ["Ready", "Ready"])
+            completed, errors = execute_rename_plan(items)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(completed), 2)
+            self.assertTrue((lib_root / "Cowboy Bebop" / "Season 01" / "Cowboy Bebop - S01E01 - Asteroid Blues.mkv").is_file())
+            self.assertFalse(f1.exists())
+
+            reverted, undo_errs = undo_rename_batch(completed)
+            self.assertEqual(undo_errs, [])
+            self.assertEqual(reverted, 2)
+            self.assertTrue(f1.is_file())
+            self.assertTrue(f2.is_file())
+
+        # 5. Staging job_meta.json sidecar round-trip for leftover staged Extras
+        from config_manager import BUILTIN_PROFILES
+        from makemkv_backend import DiscTitle
+        from pipeline_worker import DiscRipBatch, ModeAJob, read_staging_job_meta, write_staging_job_meta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp) / "run_123_disc_0_t31"
+            rip_dir = stage_dir / "rip"
+            rip_dir.mkdir(parents=True)
+            staged_mkv = rip_dir / "RAY_t31.mkv"
+            staged_mkv.write_bytes(b"mkv")
+            job = ModeAJob(
+                title=DiscTitle(title_id=31, duration_seconds=600, duration_str="0:10:00", size_bytes=500_000_000, chapter_count=1),
+                assigned_start_episode=1,
+                role="Extra",
+                extra_type="Featurettes",
+                extra_name="Ray Harryhausen Featurette",
+            )
+            batch = DiscRipBatch(
+                batch_id="b1",
+                disc_spec="disc:0",
+                device_path="D:",
+                makemkv_exe="makemkvcon64.exe",
+                mkvmerge_exe="mkvmerge.exe",
+                ffmpeg_exe="",
+                makemkv_profile_path="",
+                staging_dir=Path(tmp),
+                auto_eject=False,
+                library_mode="Movies",
+                media_server="Plex",
+                series_title="Ray Harryhausen Special Effects Titan",
+                season=1,
+                movie_year="2011",
+                imdb_id="tt1697655",
+                episode_titles={},
+                main_output_dir=Path(tmp),
+                extras_output_dir=Path(tmp),
+                profile=BUILTIN_PROFILES["Feature Film / Movie"],
+                keep_signs_and_songs=True,
+                force_manual_review=False,
+                pause_chapters_on_multi=False,
+                convert_pcm_to_flac=False,
+                jobs=[job],
+                library_kind="Movie",
+            )
+            write_staging_job_meta(stage_dir, batch, job)
+            loaded = read_staging_job_meta(staged_mkv)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["library_mode"], "Movies")
+            self.assertEqual(loaded["role"], "Extra")
+            self.assertEqual(loaded["extra_type"], "Featurettes")
+            self.assertEqual(loaded["extra_name"], "Ray Harryhausen Featurette")
+            self.assertEqual(loaded["movie_year"], "2011")
+            self.assertEqual(loaded["imdb_id"], "tt1697655")
+
+    def test_drive_swap_scsi_timeout_and_stall_guards(self) -> None:
+        # 1. Path normalization & DRV identity mismatch helper
+        self.assertEqual(normalize_device_path("A:\\"), "a:")
+        self.assertEqual(normalize_device_path("b:"), "b:")
+        self.assertEqual(normalize_device_path("/dev/rdisk4/"), "/dev/rdisk4")
+
+        drv_a = 'DRV:0,0,999,0,"BD-RE HL-DT-ST WH14NS40","","A:"'
+        drv_b = 'DRV:0,0,999,0,"BD-RE ASUS BW-16D1HT","","B:"'
+        drv_slot1 = 'DRV:1,0,999,0,"BD-RE ASUS BW-16D1HT","","B:"'
+        self.assertIsNone(detect_drive_identity_mismatch(drv_a, "disc:0", "A:"))
+        self.assertIsNone(detect_drive_identity_mismatch(drv_slot1, "disc:0", "A:"))
+        mismatch = detect_drive_identity_mismatch(drv_b, "disc:0", "A:")
+        self.assertIsNotNone(mismatch)
+        assert mismatch is not None
+        self.assertIn("switched from A: to B:", mismatch)
+
+        # 2. Hardware error classification
+        self.assertEqual(
+            classify_makemkv_hardware_error(
+                'MSG:2003,0,3,"Error \'Scsi error - HARDWARE ERROR:TIMEOUT ON LOGICAL UNIT\' occurred"'
+            ),
+            "timeout",
+        )
+        self.assertEqual(
+            classify_makemkv_hardware_error(
+                'MSG:2003,0,3,"Error \'OS error - STATUS_DEVICE_NOT_CONNECTED\' occurred"'
+            ),
+            "disconnect",
+        )
+        self.assertIsNone(classify_makemkv_hardware_error('MSG:5011,0,0,"Operation successfully completed"'))
+
+        # 3. Live run_makemkv_command abort on drive-index swap
+        reasons: list[str] = []
+        rc, _ = run_makemkv_command(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                'import time; print(\'DRV:0,0,999,0,"BD-RE ASUS BW-16D1HT","","B:"\', flush=True); time.sleep(10)',
+            ],
+            expected_disc_spec="disc:0",
+            expected_device_path="A:",
+            abort_reason_out=reasons,
+        )
+        self.assertEqual(rc, -2)
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("switched from A: to B:", reasons[0])
+
+        # 4. Live run_makemkv_command abort on consecutive SCSI hardware timeouts
+        reasons_to: list[str] = []
+        rc_to, _ = run_makemkv_command(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                (
+                    "import time\n"
+                    "for _ in range(3):\n"
+                    "    print('MSG:2003,0,3,\"Error Scsi error - HARDWARE ERROR:TIMEOUT ON LOGICAL UNIT\"', flush=True)\n"
+                    "time.sleep(10)\n"
+                ),
+            ],
+            expected_disc_spec="disc:1",
+            expected_device_path="B:",
+            max_scsi_timeouts=3,
+            abort_reason_out=reasons_to,
+        )
+        self.assertEqual(rc_to, -2)
+        self.assertEqual(len(reasons_to), 1)
+        self.assertIn("SCSI hardware timeouts", reasons_to[0])
+
+        # 5. Live run_makemkv_command stall watchdog during silent hang
+        reasons_stall: list[str] = []
+        rc_stall, _ = run_makemkv_command(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                'import time; print(\'PRGC:5057,0,"Analyzing seamless segments"\', flush=True); time.sleep(10)',
+            ],
+            stall_timeout_seconds=0.4,
+            abort_reason_out=reasons_stall,
+        )
+        self.assertEqual(rc_stall, -2)
+        self.assertEqual(len(reasons_stall), 1)
+        self.assertIn("Analyzing seamless segments", reasons_stall[0])
+
+    def test_dual_audio_japanese_only_movie_and_macos_helpers(self) -> None:
+        from config_manager import BUILTIN_PROFILES, resolve_tool_executable_path
+        from renamer_backend import collect_video_files
+
+        movie_prof = BUILTIN_PROFILES["Feature Film / Movie"]
+
+        # 1. Japanese-only BD with 2 JPN audio tracks + ENG full subs:
+        #    promotes best JPN lossless track without false ENG-missing drift or duplicate JPN pick.
+        jp_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="HEVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="DTS-HD Master Audio", language="jpn"),
+            TrackInfo(track_id=2, track_type="audio", codec="AC-3", language="jpn"),
+            TrackInfo(track_id=3, track_type="subtitles", codec="HDMV PGS", language="eng", num_frames=1100),
+        ]
+        jp_triage = triage_tracks(jp_tracks, movie_prof, keep_signs_and_songs=True)
+        kept_audio = [t for t in jp_triage.tracks if t.track_type == "audio" and t.keep]
+        self.assertEqual([t.track_id for t in kept_audio], [1])
+        self.assertTrue(kept_audio[0].default_track)
+        self.assertFalse(any("No ENG" in r for r in jp_triage.drift_reasons))
+
+        # 2. French-only BD (neither ENG nor JPN): still keeps FRE fallback AND flags drift for review.
+        fr_tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="DTS-HD Master Audio", language="fre"),
+            TrackInfo(track_id=2, track_type="subtitles", codec="HDMV PGS", language="eng", num_frames=900),
+        ]
+        fr_triage = triage_tracks(fr_tracks, movie_prof, keep_signs_and_songs=True)
+        fr_audio = [t for t in fr_triage.tracks if t.track_type == "audio" and t.keep]
+        self.assertEqual([t.track_id for t in fr_audio], [1])
+        self.assertTrue(any("No ENG/JPN audio track found" in r for r in fr_triage.drift_reasons))
+
+        # 3. macOS .app bundle resolution + AppleDouble ._ dotfile filtering
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "MakeMKV.app"
+            inner_bin = app_dir / "Contents" / "MacOS" / "makemkvcon"
+            inner_bin.parent.mkdir(parents=True, exist_ok=True)
+            inner_bin.write_bytes(b"bin")
+            self.assertEqual(resolve_tool_executable_path(str(app_dir), "makemkvcon"), str(inner_bin))
+
+            vid_dir = Path(tmp) / "vids"
+            vid_dir.mkdir()
+            real_mkv = vid_dir / "Ep01.mkv"
+            dot_mkv = vid_dir / "._Ep01.mkv"
+            real_mkv.write_bytes(b"real")
+            dot_mkv.write_bytes(b"appledouble")
+            self.assertEqual(collect_video_files([str(vid_dir)]), [real_mkv])
 
 
 if __name__ == "__main__":

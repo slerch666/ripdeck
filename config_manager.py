@@ -21,11 +21,21 @@ from theme_manager import ACCENT_PRESETS, THEME_MODES, normalize_hex_color
 DEFAULT_MAKEMKV_PATHS = (
     r"C:\Program Files (x86)\MakeMKV\makemkvcon64.exe",
     r"C:\Program Files\MakeMKV\makemkvcon64.exe",
+    "/Applications/MakeMKV.app/Contents/MacOS/makemkvcon",
+    str(Path.home() / "Applications" / "MakeMKV.app" / "Contents" / "MacOS" / "makemkvcon"),
+    "/opt/homebrew/bin/makemkvcon",
+    "/usr/local/bin/makemkvcon",
+    "/usr/bin/makemkvcon",
 )
 
 DEFAULT_MKVMERGE_PATHS = (
     r"C:\Program Files\MKVToolNix\mkvmerge.exe",
     r"C:\Program Files (x86)\MKVToolNix\mkvmerge.exe",
+    "/opt/homebrew/bin/mkvmerge",
+    "/usr/local/bin/mkvmerge",
+    "/Applications/MKVToolNix.app/Contents/MacOS/mkvmerge",
+    str(Path.home() / "Applications" / "MKVToolNix.app" / "Contents" / "MacOS" / "mkvmerge"),
+    "/usr/bin/mkvmerge",
 )
 
 DEFAULT_FFMPEG_PATHS = (
@@ -33,6 +43,9 @@ DEFAULT_FFMPEG_PATHS = (
     r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
     r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
     str(Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"),
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
 )
 
 DEFAULT_HANDBRAKE_PATHS = (
@@ -40,6 +53,9 @@ DEFAULT_HANDBRAKE_PATHS = (
     r"C:\Program Files (x86)\HandBrake\HandBrakeCLI.exe",
     r"C:\HandBrake\HandBrakeCLI.exe",
     str(Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / "HandBrakeCLI.exe"),
+    "/opt/homebrew/bin/HandBrakeCLI",
+    "/usr/local/bin/HandBrakeCLI",
+    "/usr/bin/HandBrakeCLI",
 )
 
 # Official Plex / Jellyfin TV & Movie local extra folder names
@@ -415,6 +431,7 @@ BUILTIN_PROFILES: dict[str, PublisherProfile] = {
         pause_chapters_for_mega=False,
         pause_on_drift=True,
         always_manual_review=False,
+        default_library="Movies",
     ),
     "General TV — Dual Audio": PublisherProfile(
         name="General TV — Dual Audio",
@@ -600,16 +617,20 @@ def get_profile(name: str, profile_manager: Optional[ProfileManager] = None) -> 
     return BUILTIN_PROFILES.get(resolved, BUILTIN_PROFILES["General TV — Dual Audio"])
 
 
+def _default_media_home() -> Path:
+    return Path.home() / ("Movies" if sys.platform == "darwin" else "Videos")
+
+
 def neutral_default_tv_root() -> str:
-    return str(Path.home() / "Videos" / "Anime")
+    return str(_default_media_home() / "Anime")
 
 
 def neutral_default_tv_shows_root() -> str:
-    return str(Path.home() / "Videos" / "TV Shows")
+    return str(_default_media_home() / "TV Shows")
 
 
 def neutral_default_movie_root() -> str:
-    return str(Path.home() / "Videos" / "Movies")
+    return str(_default_media_home() / "Movies")
 
 
 @dataclass
@@ -656,6 +677,7 @@ class AppConfig:
     compress_preset: str = "balanced_1080p_hevc"
     compress_encoder: str = ""
     compress_quality_rf: int = 20
+    compress_preserve_grain: bool = False
     compress_audio_mode: str = "copy_all"
     compress_keep_all_subs: bool = True
     compress_custom_json_path: str = ""
@@ -665,6 +687,8 @@ class AppConfig:
     auto_compress_extras: bool = False
     auto_compress_all_rips: bool = False
     remind_compress_settings: bool = True
+    enable_notification_sounds: bool = True
+    direct_rip_skip_remux: bool = False
 
     def __post_init__(self) -> None:
         if not self.libraries:
@@ -779,9 +803,15 @@ class AppConfig:
         anime_root = neutral_default_tv_root()
         tv_root = neutral_default_tv_shows_root()
         mv_root = neutral_default_movie_root()
+        fallback_makemkv = (
+            DEFAULT_MAKEMKV_PATHS[0]
+            if sys.platform == "win32"
+            else ("/Applications/MakeMKV.app/Contents/MacOS/makemkvcon" if sys.platform == "darwin" else "")
+        )
+        fallback_mkvmerge = DEFAULT_MKVMERGE_PATHS[0] if sys.platform == "win32" else ""
         return cls(
-            makemkv_path=detect_makemkv_path() or DEFAULT_MAKEMKV_PATHS[0],
-            mkvmerge_path=detect_mkvmerge_path() or DEFAULT_MKVMERGE_PATHS[0],
+            makemkv_path=detect_makemkv_path() or fallback_makemkv,
+            mkvmerge_path=detect_mkvmerge_path() or fallback_mkvmerge,
             ffmpeg_path=detect_ffmpeg_path() or "",
             handbrake_path=detect_handbrake_path() or "",
             makemkv_profile_path="",
@@ -824,6 +854,7 @@ class AppConfig:
             compress_preset="balanced_1080p_hevc",
             compress_encoder="",
             compress_quality_rf=20,
+            compress_preserve_grain=False,
             compress_audio_mode="copy_all",
             compress_keep_all_subs=True,
             compress_custom_json_path="",
@@ -833,7 +864,25 @@ class AppConfig:
             auto_compress_extras=False,
             auto_compress_all_rips=False,
             remind_compress_settings=True,
+            enable_notification_sounds=True,
+            direct_rip_skip_remux=False,
         )
+
+
+def resolve_tool_executable_path(raw_path: str, unix_binary_name: str) -> str:
+    """Resolve macOS .app bundle paths (e.g. /Applications/MakeMKV.app) to their inner CLI binary."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return ""
+    p = Path(cleaned)
+    if p.suffix.lower() == ".app":
+        inner = p / "Contents" / "MacOS" / unix_binary_name
+        try:
+            if inner.is_file():
+                return str(inner)
+        except OSError:
+            pass
+    return cleaned
 
 
 def _find_executable(candidates: tuple[str, ...], exe_names: tuple[str, ...]) -> Optional[str]:
@@ -876,10 +925,19 @@ def find_mkvextract_path(mkvmerge_path: str) -> Optional[str]:
         sibling_unix = Path(mkvmerge_path).parent / "mkvextract"
         if sibling_unix.is_file():
             return str(sibling_unix)
-    for default_dir in (r"C:\Program Files\MKVToolNix", r"C:\Program Files (x86)\MKVToolNix"):
-        candidate = Path(default_dir) / "mkvextract.exe"
-        if candidate.is_file():
-            return str(candidate)
+    for default_dir in (
+        r"C:\Program Files\MKVToolNix",
+        r"C:\Program Files (x86)\MKVToolNix",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/Applications/MKVToolNix.app/Contents/MacOS",
+        str(Path.home() / "Applications" / "MKVToolNix.app" / "Contents" / "MacOS"),
+        "/usr/bin",
+    ):
+        for exe_name in ("mkvextract.exe", "mkvextract"):
+            candidate = Path(default_dir) / exe_name
+            if candidate.is_file():
+                return str(candidate)
     return shutil.which("mkvextract.exe") or shutil.which("mkvextract")
 
 
@@ -1003,6 +1061,7 @@ class ConfigManager:
             compress_preset=str(raw.get("compress_preset", defaults.compress_preset) or defaults.compress_preset),
             compress_encoder=str(raw.get("compress_encoder", defaults.compress_encoder) or ""),
             compress_quality_rf=max(0, min(51, int(raw.get("compress_quality_rf", defaults.compress_quality_rf) or 20))),
+            compress_preserve_grain=bool(raw.get("compress_preserve_grain", defaults.compress_preserve_grain)),
             compress_audio_mode=str(raw.get("compress_audio_mode", defaults.compress_audio_mode) or defaults.compress_audio_mode),
             compress_keep_all_subs=bool(raw.get("compress_keep_all_subs", defaults.compress_keep_all_subs)),
             compress_custom_json_path=str(raw.get("compress_custom_json_path", defaults.compress_custom_json_path)),
@@ -1012,6 +1071,8 @@ class ConfigManager:
             auto_compress_extras=bool(raw.get("auto_compress_extras", defaults.auto_compress_extras)),
             auto_compress_all_rips=bool(raw.get("auto_compress_all_rips", defaults.auto_compress_all_rips)),
             remind_compress_settings=bool(raw.get("remind_compress_settings", defaults.remind_compress_settings)),
+            enable_notification_sounds=bool(raw.get("enable_notification_sounds", defaults.enable_notification_sounds)),
+            direct_rip_skip_remux=bool(raw.get("direct_rip_skip_remux", defaults.direct_rip_skip_remux)),
         )
 
         valid_profiles = (

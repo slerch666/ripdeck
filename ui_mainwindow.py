@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import shutil
+import sys
 import time
 from typing import Optional
 import urllib.parse
@@ -84,8 +85,15 @@ from config_manager import (
     list_settings_backups,
     neutral_default_tv_shows_root,
     resolve_language_input,
+    resolve_tool_executable_path,
     restore_settings_backup,
 )
+
+_IS_WINDOWS = sys.platform == "win32"
+_MAKEMKV_EXE_LABEL = "makemkvcon64.exe" if _IS_WINDOWS else "makemkvcon"
+_MKVMERGE_EXE_LABEL = "mkvmerge.exe" if _IS_WINDOWS else "mkvmerge"
+_FFMPEG_EXE_LABEL = "ffmpeg.exe" if _IS_WINDOWS else "ffmpeg"
+_HANDBRAKE_EXE_LABEL = "HandBrakeCLI.exe" if _IS_WINDOWS else "HandBrakeCLI"
 from handbrake_backend import (
     BUILTIN_COMPRESSION_PRESETS,
     COMPRESSION_AUDIO_MODES,
@@ -153,6 +161,17 @@ from pipeline_worker import (
     PostProcessItem,
     QueueManager,
     TitleOutcome,
+    read_staging_job_meta,
+)
+from renamer_backend import (
+    RenamePlanItem,
+    VIDEO_EXTENSIONS,
+    collect_video_files,
+    compute_rename_plan,
+    detect_episode_from_filename,
+    execute_rename_plan,
+    guess_series_and_season,
+    undo_rename_batch,
 )
 from theme_manager import (
     ACCENT_PRESETS,
@@ -217,6 +236,7 @@ class DriveScanState:
     roles: dict[int, str] = field(default_factory=dict)
     extra_types: dict[int, str] = field(default_factory=dict)
     extra_names: dict[int, str] = field(default_factory=dict)
+    compress_ids: set[int] = field(default_factory=set)
     series_title: str = ""
     season: int = 1
     start_ep: int = 1
@@ -729,8 +749,15 @@ class MultiMkvDropZone(QFrame):
 
     files_dropped = Signal(list)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(
+        self,
+        parent=None,
+        *,
+        extensions: frozenset[str] = frozenset({".mkv"}),
+        prompt_text: str = "Drag and drop one or more .mkv files (or folders) here to add them to the compression list.",
+    ) -> None:
         super().__init__(parent)
+        self._extensions = extensions
         self.setObjectName("dropZone")
         self.setAcceptDrops(True)
         self.setMinimumHeight(58)
@@ -739,28 +766,25 @@ class MultiMkvDropZone(QFrame):
         layout.setContentsMargins(14, 8, 14, 8)
         layout.setSpacing(10)
 
-        self.info_label = QLabel(
-            "Drag and drop one or more .mkv files (or folders) here to add them to the compression list."
-        )
+        self.info_label = QLabel(prompt_text)
         self.info_label.setWordWrap(True)
         _set_style_role(self.info_label, "dropZoneLabel")
         layout.addWidget(self.info_label, 1)
 
-    @staticmethod
-    def _collect_mkvs(paths: list[str]) -> list[str]:
+    def _collect_files(self, paths: list[str]) -> list[str]:
         found: list[str] = []
         seen: set[str] = set()
         for raw in paths:
             p = Path(raw)
             try:
-                if p.is_file() and p.suffix.lower() == ".mkv":
+                if p.is_file() and not p.name.startswith("._") and p.suffix.lower() in self._extensions:
                     norm = str(p.resolve())
                     if norm.lower() not in seen:
                         seen.add(norm.lower())
                         found.append(str(p))
                 elif p.is_dir():
-                    for child in sorted(p.rglob("*.mkv")):
-                        if child.is_file():
+                    for child in sorted(p.rglob("*"), key=lambda x: str(x).lower()):
+                        if child.is_file() and not child.name.startswith("._") and child.suffix.lower() in self._extensions:
                             norm = str(child.resolve())
                             if norm.lower() not in seen:
                                 seen.add(norm.lower())
@@ -775,7 +799,7 @@ class MultiMkvDropZone(QFrame):
                 local = url.toLocalFile()
                 p = Path(local)
                 try:
-                    if p.is_dir() or (p.is_file() and p.suffix.lower() == ".mkv"):
+                    if p.is_dir() or (p.is_file() and p.suffix.lower() in self._extensions):
                         event.acceptProposedAction()
                         return
                 except OSError:
@@ -784,9 +808,9 @@ class MultiMkvDropZone(QFrame):
 
     def dropEvent(self, event: QDropEvent) -> None:
         urls = [url.toLocalFile() for url in event.mimeData().urls() if url.toLocalFile()]
-        mkvs = self._collect_mkvs(urls)
-        if mkvs:
-            self.files_dropped.emit(mkvs)
+        matched = self._collect_files(urls)
+        if matched:
+            self.files_dropped.emit(matched)
             event.acceptProposedAction()
             return
         event.ignore()
@@ -2093,46 +2117,26 @@ class SettingsDialog(QDialog):
 
         self.makemkv_edit = QLineEdit(config.makemkv_path)
         self.makemkv_status = QLabel()
-        form.addRow("makemkvcon64.exe:", self._path_row(self.makemkv_edit, self.makemkv_status, self._browse_makemkv))
+        form.addRow(f"{_MAKEMKV_EXE_LABEL}:", self._path_row(self.makemkv_edit, self.makemkv_status, self._browse_makemkv))
 
         self.mkvmerge_edit = QLineEdit(config.mkvmerge_path)
         self.mkvmerge_status = QLabel()
-        form.addRow("mkvmerge.exe:", self._path_row(self.mkvmerge_edit, self.mkvmerge_status, self._browse_mkvmerge))
+        form.addRow(f"{_MKVMERGE_EXE_LABEL}:", self._path_row(self.mkvmerge_edit, self.mkvmerge_status, self._browse_mkvmerge))
 
         self.ffmpeg_edit = QLineEdit(config.ffmpeg_path)
-        self.ffmpeg_edit.setPlaceholderText("Optional ffmpeg.exe (needed only when 'PCM -> FLAC' is enabled)")
+        self.ffmpeg_edit.setPlaceholderText(f"Optional {_FFMPEG_EXE_LABEL} (needed only when 'PCM -> FLAC' is enabled)")
         self.ffmpeg_status = QLabel()
-        form.addRow("ffmpeg.exe:", self._path_row(self.ffmpeg_edit, self.ffmpeg_status, self._browse_ffmpeg))
+        form.addRow(f"{_FFMPEG_EXE_LABEL}:", self._path_row(self.ffmpeg_edit, self.ffmpeg_status, self._browse_ffmpeg))
 
         self.handbrake_edit = QLineEdit(config.handbrake_path)
-        self.handbrake_edit.setPlaceholderText("Optional HandBrakeCLI.exe (needed only for Tab 4 'Compress Video')")
+        self.handbrake_edit.setPlaceholderText(f"Optional {_HANDBRAKE_EXE_LABEL} (needed only for Tab 3 'Compress Video')")
         self.handbrake_status = QLabel()
-        form.addRow("HandBrakeCLI.exe:", self._path_row(self.handbrake_edit, self.handbrake_status, self._browse_handbrake))
+        form.addRow(f"{_HANDBRAKE_EXE_LABEL}:", self._path_row(self.handbrake_edit, self.handbrake_status, self._browse_handbrake))
 
         self.mmcp_edit = QLineEdit(config.makemkv_profile_path)
         self.mmcp_edit.setPlaceholderText("Optional custom .mmcp.xml profile")
         self.mmcp_status = QLabel()
         form.addRow("Custom .mmcp.xml:", self._path_row(self.mmcp_edit, self.mmcp_status, self._browse_mmcp))
-
-        directio_wrap = QWidget()
-        directio_layout = QVBoxLayout(directio_wrap)
-        directio_layout.setContentsMargins(0, 2, 0, 2)
-        directio_layout.setSpacing(2)
-        self.directio_cb = QCheckBox("Force MakeMKV Direct Disc Access (--directio=true)")
-        self.directio_cb.setChecked(config.makemkv_directio)
-        self.directio_cb.setToolTip(
-            "Passes --directio=true to makemkvcon64 so MakeMKV bypasses Windows filesystem handles. "
-            "Helpful if background media players (e.g. JRiver) or Explorer fight over optical drives while ripping. "
-            "Off by default; if Windows Controlled Folder Access is enabled, allow makemkvcon64.exe."
-        )
-        directio_layout.addWidget(self.directio_cb)
-        directio_desc = QLabel(
-            "Bypasses Windows filesystem handles to reduce drive fights with background apps (e.g. JRiver/Explorer). Off by default."
-        )
-        directio_desc.setWordWrap(True)
-        directio_desc.setObjectName("mutedSmall")
-        directio_layout.addWidget(directio_desc)
-        form.addRow("Optical Drive I/O:", directio_wrap)
 
         self.staging_edit = QLineEdit(config.staging_dir)
         self.staging_status = QLabel()
@@ -2214,6 +2218,15 @@ class SettingsDialog(QDialog):
             "Check this box anytime to re-enable the reminder if you previously dismissed it."
         )
         form.addRow("Metadata Reminder:", self.remind_metadata_cb)
+
+        self.sound_alerts_cb = QCheckBox(
+            "Play notification sound when a disc finishes ripping or pauses for manual review"
+        )
+        self.sound_alerts_cb.setChecked(config.enable_notification_sounds)
+        self.sound_alerts_cb.setToolTip(
+            "Uncheck to silence all completion and manual-review audio notifications."
+        )
+        form.addRow("Notification Sounds:", self.sound_alerts_cb)
 
         scroll.setWidget(scroll_inner)
         layout.addWidget(scroll, 1)
@@ -2348,21 +2361,22 @@ class SettingsDialog(QDialog):
         _set_style_role(label, "successText" if ok else "errorText")
 
     def _refresh_badges(self) -> None:
-        mk_ok = _safe_is_file(self.makemkv_edit.text())
+        mk_ok = _safe_is_file(resolve_tool_executable_path(self.makemkv_edit.text(), "makemkvcon"))
         self._set_badge(self.makemkv_status, mk_ok, "Found" if mk_ok else "Missing")
-        mm_ok = _safe_is_file(self.mkvmerge_edit.text())
+        mm_ok = _safe_is_file(resolve_tool_executable_path(self.mkvmerge_edit.text(), "mkvmerge"))
         self._set_badge(self.mkvmerge_status, mm_ok, "Found" if mm_ok else "Missing")
-        for edit, badge in (
-            (self.ffmpeg_edit, self.ffmpeg_status),
-            (self.handbrake_edit, self.handbrake_status),
-            (self.mmcp_edit, self.mmcp_status),
+        for edit, badge, bin_name in (
+            (self.ffmpeg_edit, self.ffmpeg_status, "ffmpeg"),
+            (self.handbrake_edit, self.handbrake_status, "HandBrakeCLI"),
+            (self.mmcp_edit, self.mmcp_status, ""),
         ):
             val = edit.text().strip()
             if not val:
                 badge.setText("Optional")
                 _set_style_role(badge, "mutedText")
             else:
-                ok = _safe_is_file(val)
+                resolved = resolve_tool_executable_path(val, bin_name) if bin_name else val
+                ok = _safe_is_file(resolved)
                 self._set_badge(badge, ok, "Found" if ok else "Missing")
 
         self._set_badge(self.staging_status, bool(self.staging_edit.text().strip()), "Ready" if self.staging_edit.text().strip() else "Required")
@@ -2378,25 +2392,31 @@ class SettingsDialog(QDialog):
             self.handbrake_edit.setText(hb)
         self._refresh_badges()
 
+    @staticmethod
+    def _exe_file_filter() -> str:
+        import sys as _sys
+
+        return "Executables (*.exe);;All Files (*.*)" if _sys.platform == "win32" else "All Files (*)"
+
     def _browse_makemkv(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Locate makemkvcon64.exe", "", "Executables (*.exe);;All Files (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, f"Locate MakeMKV ({_MAKEMKV_EXE_LABEL})", "", self._exe_file_filter())
         if path:
-            self.makemkv_edit.setText(path)
+            self.makemkv_edit.setText(resolve_tool_executable_path(path, "makemkvcon"))
 
     def _browse_mkvmerge(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Locate mkvmerge.exe", "", "Executables (*.exe);;All Files (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, f"Locate MKVToolNix ({_MKVMERGE_EXE_LABEL})", "", self._exe_file_filter())
         if path:
-            self.mkvmerge_edit.setText(path)
+            self.mkvmerge_edit.setText(resolve_tool_executable_path(path, "mkvmerge"))
 
     def _browse_ffmpeg(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Locate ffmpeg.exe", "", "Executables (*.exe);;All Files (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, f"Locate FFmpeg ({_FFMPEG_EXE_LABEL})", "", self._exe_file_filter())
         if path:
-            self.ffmpeg_edit.setText(path)
+            self.ffmpeg_edit.setText(resolve_tool_executable_path(path, "ffmpeg"))
 
     def _browse_handbrake(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Locate HandBrakeCLI.exe", "", "Executables (*.exe);;All Files (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, f"Locate {_HANDBRAKE_EXE_LABEL}", "", self._exe_file_filter())
         if path:
-            self.handbrake_edit.setText(path)
+            self.handbrake_edit.setText(resolve_tool_executable_path(path, "HandBrakeCLI"))
 
     def _browse_mmcp(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Select Custom MakeMKV Profile", "", "MakeMKV Profile (*.mmcp.xml);;XML (*.xml);;All Files (*.*)")
@@ -2409,12 +2429,12 @@ class SettingsDialog(QDialog):
             self.staging_edit.setText(path)
 
     def apply_to_config(self, cfg: AppConfig) -> AppConfig:
-        cfg.makemkv_path = self.makemkv_edit.text().strip()
-        cfg.mkvmerge_path = self.mkvmerge_edit.text().strip()
-        cfg.ffmpeg_path = self.ffmpeg_edit.text().strip()
-        cfg.handbrake_path = self.handbrake_edit.text().strip()
+        cfg.makemkv_path = resolve_tool_executable_path(self.makemkv_edit.text(), "makemkvcon")
+        cfg.mkvmerge_path = resolve_tool_executable_path(self.mkvmerge_edit.text(), "mkvmerge")
+        cfg.ffmpeg_path = resolve_tool_executable_path(self.ffmpeg_edit.text(), "ffmpeg")
+        cfg.handbrake_path = resolve_tool_executable_path(self.handbrake_edit.text(), "HandBrakeCLI")
         cfg.makemkv_profile_path = self.mmcp_edit.text().strip()
-        cfg.makemkv_directio = self.directio_cb.isChecked()
+        cfg.makemkv_directio = False
         cfg.staging_dir = self.staging_edit.text().strip() or cfg.staging_dir
         cfg.libraries = [
             {
@@ -2432,6 +2452,7 @@ class SettingsDialog(QDialog):
         cfg.tmdb_api_key = self.tmdb_key_edit.text().strip()
         cfg.omdb_api_key = self.omdb_key_edit.text().strip()
         cfg.remind_metadata_lookup = self.remind_metadata_cb.isChecked()
+        cfg.enable_notification_sounds = self.sound_alerts_cb.isChecked()
         return cfg
 
 
@@ -2560,7 +2581,7 @@ class JobsDialog(QDialog):
         self.summary_label.setText(
             f"Mux Queue: {running_n} running, {len(waiting)} waiting in FIFO{enc_note}  •  "
             f"Completed: {succeeded} succeeded, {failed} failed, {skipped} skipped. "
-            "Preserved staging MKVs can be loaded into Tab 3 (Process Existing)."
+            "Preserved staging MKVs can be loaded into Tab 4 (Process Existing)."
         )
 
         self.done_table.setRowCount(len(self.outcomes))
@@ -2648,7 +2669,7 @@ class StagedRipsDialog(QDialog):
         layout.setSpacing(8)
         intro = QLabel(
             "Found leftover ripped MKV file(s) in your staging folder from a previous failed, skipped, or cancelled run.\n"
-            "You can load one into Tab 3 (Process Existing MKV) to finish splitting/muxing without re-ripping, or delete them to free disk space."
+            "You can load one into Tab 4 (Process Existing MKV) to finish splitting/muxing without re-ripping, or delete them to free disk space."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -2666,7 +2687,7 @@ class StagedRipsDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         btns = QHBoxLayout()
-        self.load_btn = QPushButton("Load into Tab 3 (Process Existing)")
+        self.load_btn = QPushButton("Load into Tab 4 (Process Existing)")
         self.load_btn.setObjectName("primaryBtn")
         self.load_btn.clicked.connect(self._load_selected)
         btns.addWidget(self.load_btn)
@@ -3261,6 +3282,7 @@ class MainWindow(QMainWindow):
 
         self.disc_titles: list[DiscTitle] = []
         self.title_checked_ids: set[int] = set()
+        self.title_compress_ids: set[int] = set()
         self.title_roles: dict[int, str] = {}
         self.title_extra_types: dict[int, str] = {}
         self.title_extra_names: dict[int, str] = {}
@@ -3278,16 +3300,31 @@ class MainWindow(QMainWindow):
         self._review_season = 1
         self._review_title = "Untitled"
 
-        # Mode B state (Tab 3 — Isolated)
+        # Tab index constants (workflow order: Rip -> Review -> Compress -> Existing MKV -> Batch Rename -> Jobs)
+        self.TAB_RIP = 0
+        self.TAB_REVIEW = 1
+        self.TAB_COMPRESS = 2
+        self.TAB_EXISTING = 3
+        self.TAB_RENAME = 4
+        self.TAB_JOBS = 5
+
+        # Mode B state (Tab 4 — Isolated Existing MKV)
         self.mode_b_inspection: Optional[MkvInspection] = None
         self.mode_b_episode_titles: dict[int, str] = {}
 
-        # Compress Video state (Tab 4 — HandBrakeCLI)
+        # Compress Video state (Tab 3 — HandBrakeCLI)
         self._compress_staged_files: list[Path] = []
         self.encode_outcomes: list[EncodeOutcome] = []
 
+        # Batch Rename state (Tab 5 — FileBot-style Drop & Rename)
+        self._rename_items: list[RenamePlanItem] = []
+        self._rename_episode_titles: dict[int, str] = {}
+        self._rename_last_undo: list[tuple[Path, Path]] = []
+        self._rename_updating_table: bool = False
+
         # Session & worker state
         self.session_outcomes: list[TitleOutcome] = []
+        self._log_entries: list[str] = []
         self._active_drive_statuses: dict[str, tuple[int, str]] = {}
         self._drive_cards: dict[str, DriveProgressCard] = {}
         self._drive_series_map: dict[str, str] = {}
@@ -3307,6 +3344,8 @@ class MainWindow(QMainWindow):
         self.queue_manager.log_line.connect(self.append_log)
         self.queue_manager.busy_drives_changed.connect(self._on_busy_drives_changed)
         self.queue_manager.drive_cleared.connect(self._on_drive_cleared)
+        self.queue_manager.drive_completed.connect(self._on_drive_completed)
+        self.queue_manager.rip_queue_changed.connect(self._on_rip_queue_changed)
         self.queue_manager.drive_progress.connect(self._on_drive_rip_progress)
         self.queue_manager.process_status.connect(self._on_process_status)
         self.queue_manager.process_progress.connect(self._on_process_progress)
@@ -3384,6 +3423,7 @@ class MainWindow(QMainWindow):
             self.profile_manager.visible_profile_names(hide_builtins=self.config.hide_builtin_profiles)
         )
         self.profile_combo.currentTextChanged.connect(self._on_profile_changed)
+        self.profile_combo.activated.connect(lambda _idx: self._on_profile_changed(self.profile_combo.currentText()))
         _, prof_pair = _pair("Profile:", self.profile_combo)
         top_bar.addWidget(prof_pair)
 
@@ -3425,7 +3465,7 @@ class MainWindow(QMainWindow):
         ro_layout.addWidget(self.keep_signs_cb)
 
         self.pcm_to_flac_cb = QCheckBox("PCM -> FLAC")
-        self.pcm_to_flac_cb.setToolTip("Losslessly convert kept uncompressed PCM/LPCM audio tracks to smaller FLAC (requires ffmpeg.exe).")
+        self.pcm_to_flac_cb.setToolTip(f"Losslessly convert kept uncompressed PCM/LPCM audio tracks to smaller FLAC (requires {_FFMPEG_EXE_LABEL}).")
         self.pcm_to_flac_cb.toggled.connect(self._save_ui_prefs)
         ro_layout.addWidget(self.pcm_to_flac_cb)
 
@@ -3435,7 +3475,7 @@ class MainWindow(QMainWindow):
         ro_layout.addWidget(self.auto_eject_cb)
 
         self.top_compress_extras_cb = QCheckBox("Compress Extras")
-        self.top_compress_extras_cb.setToolTip("Auto-compress newly ripped Extras in the background using Tab 4 (Compress Video) settings.")
+        self.top_compress_extras_cb.setToolTip("Auto-compress newly ripped Extras in the background using Tab 3 (Compress Video) settings.")
         self.top_compress_extras_cb.toggled.connect(lambda checked: self._on_auto_compress_toggled("extras", checked, from_top=True))
         ro_layout.addWidget(self.top_compress_extras_cb)
 
@@ -3443,6 +3483,14 @@ class MainWindow(QMainWindow):
         self.top_compress_all_cb.setToolTip("Auto-compress ALL newly ripped episodes, movies, and extras in the background using Tab 4 settings.")
         self.top_compress_all_cb.toggled.connect(lambda checked: self._on_auto_compress_toggled("all", checked, from_top=True))
         ro_layout.addWidget(self.top_compress_all_cb)
+
+        self.direct_rip_cb = QCheckBox("Direct Rip (Skip Remux)")
+        self.direct_rip_cb.setToolTip(
+            "Movies & Manual (Full Review) only: write MakeMKV directly to the destination share (hidden temp folder -> atomic rename) "
+            "and skip mkvmerge post-processing."
+        )
+        self.direct_rip_cb.toggled.connect(self._on_direct_rip_toggled)
+        ro_layout.addWidget(self.direct_rip_cb)
 
         ro_layout.addStretch(1)
 
@@ -3528,10 +3576,11 @@ class MainWindow(QMainWindow):
         eh_layout.addWidget(eh_lbl)
         tab_a_layout.addWidget(self.empty_hint_frame)
 
-        self.titles_table = QTableWidget(0, 11)
+        self.titles_table = QTableWidget(0, 12)
         self.titles_table.setHorizontalHeaderLabels(
             [
                 "Keep",
+                "Compress",
                 "Title ID",
                 "Role",
                 "Extra Type",
@@ -3550,9 +3599,9 @@ class MainWindow(QMainWindow):
         self.titles_table.verticalHeader().setVisible(False)
         self.titles_table.itemChanged.connect(self._on_title_item_changed)
         th = self.titles_table.horizontalHeader()
-        th.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-        th.setSectionResizeMode(9, QHeaderView.ResizeMode.ResizeToContents)
+        th.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
         th.setSectionResizeMode(10, QHeaderView.ResizeMode.ResizeToContents)
+        th.setSectionResizeMode(11, QHeaderView.ResizeMode.ResizeToContents)
         tab_a_layout.addWidget(self.titles_table, 1)
 
         title_actions = QHBoxLayout()
@@ -3572,6 +3621,10 @@ class MainWindow(QMainWindow):
         title_actions.addWidget(self.auto_select_btn)
         title_actions.addWidget(self.select_all_titles_btn)
         title_actions.addWidget(self.clear_titles_btn)
+        self.selected_totals_label = QLabel("Selected: 0 titles")
+        self.selected_totals_label.setObjectName("accentText")
+        title_actions.addSpacing(8)
+        title_actions.addWidget(self.selected_totals_label)
         title_actions.addStretch(1)
 
         self.show_extras_cols_cb = QCheckBox("Show Extra Columns")
@@ -3732,6 +3785,15 @@ class MainWindow(QMainWindow):
         self.apply_review_to_disc_cb.setObjectName("reviewBannerCheck")
         rb_layout.addWidget(self.apply_review_to_disc_cb)
 
+        self.review_chapters_toggle_btn = QPushButton("Chapters / Trim End (Optional) ▸")
+        self.review_chapters_toggle_btn.setCheckable(True)
+        self.review_chapters_toggle_btn.setVisible(False)
+        self.review_chapters_toggle_btn.setToolTip(
+            "Single-file output (no chapter splits scheduled). Click to expand chapters if you want to inspect them or set Trim End From Ch."
+        )
+        self.review_chapters_toggle_btn.toggled.connect(self._on_review_chapters_toggled)
+        rb_layout.addWidget(self.review_chapters_toggle_btn)
+
         self.approve_review_btn = QPushButton("Approve & Continue")
         self.approve_review_btn.setObjectName("approveBtn")
         self.approve_review_btn.clicked.connect(self._on_approve_review)
@@ -3742,15 +3804,15 @@ class MainWindow(QMainWindow):
         rb_layout.addWidget(self.skip_review_btn)
         rev_layout.addWidget(self.review_banner)
 
-        rev_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.rev_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.review_track_widget = TrackTriageWidget("Review Track Triage")
         self.review_track_widget.retriage_requested.connect(self._reapply_review_triage)
         self.review_chapter_widget = ChapterMapperWidget("Review Chapter-to-Episode Mapper")
-        rev_splitter.addWidget(self.review_track_widget)
-        rev_splitter.addWidget(self.review_chapter_widget)
-        rev_splitter.setStretchFactor(0, 1)
-        rev_splitter.setStretchFactor(1, 1)
-        rev_layout.addWidget(rev_splitter, 1)
+        self.rev_splitter.addWidget(self.review_track_widget)
+        self.rev_splitter.addWidget(self.review_chapter_widget)
+        self.rev_splitter.setStretchFactor(0, 1)
+        self.rev_splitter.setStretchFactor(1, 1)
+        rev_layout.addWidget(self.rev_splitter, 1)
 
         self.mode_tabs.addTab(tab_rev, "2. Review Queue")
 
@@ -3786,6 +3848,9 @@ class MainWindow(QMainWindow):
             self.profile_manager.visible_profile_names(hide_builtins=self.config.hide_builtin_profiles)
         )
         self.mode_b_profile_combo.currentTextChanged.connect(self._on_mode_b_profile_changed)
+        self.mode_b_profile_combo.activated.connect(
+            lambda _idx: self._on_mode_b_profile_changed(self.mode_b_profile_combo.currentText())
+        )
         _, prof_pair_b = _pair("Profile:", self.mode_b_profile_combo)
         ob_row0.addWidget(prof_pair_b)
 
@@ -3905,9 +3970,7 @@ class MainWindow(QMainWindow):
         b_splitter.setStretchFactor(1, 1)
         tab_b_layout.addWidget(b_splitter, 1)
 
-        self.mode_tabs.addTab(tab_b, "3. Process Existing MKV")
-
-        # ---------------- TAB 4: Compress Video (Optional HandBrakeCLI Post-Encode & Batch) ----------------
+        # ---------------- TAB 3: Compress Video (Optional HandBrakeCLI Post-Encode & Batch) ----------------
         tab_c = QWidget()
         tab_c_outer = QVBoxLayout(tab_c)
         tab_c_outer.setContentsMargins(0, 0, 0, 0)
@@ -3926,7 +3989,7 @@ class MainWindow(QMainWindow):
         tb_layout = QHBoxLayout(self.compress_tool_banner)
         tb_layout.setContentsMargins(10, 6, 10, 6)
         tb_lbl = QLabel(
-            "<b>Optional Video Compression Engine Not Found:</b> Point RipDeck to <b>HandBrakeCLI.exe</b> in Settings to shrink MKVs here or auto-compress after ripping."
+            f"<b>Optional Video Compression Engine Not Found:</b> Point RipDeck to <b>{_HANDBRAKE_EXE_LABEL}</b> in Settings to shrink MKVs here or auto-compress after ripping."
         )
         tb_lbl.setWordWrap(True)
         tb_layout.addWidget(tb_lbl, 1)
@@ -3994,6 +4057,18 @@ class MainWindow(QMainWindow):
         _, rf_pair = _pair("Quality (RF):", self.compress_rf_spin)
         enc_h.addWidget(rf_pair)
         cf.addRow("Video Encoder:", self.compress_enc_row)
+
+        self.compress_preserve_grain_cb = QCheckBox(
+            "Preserve Film Grain (disable smoothing / no-sao — best with CPU x265 / x265 10-bit or x264)"
+        )
+        self.compress_preserve_grain_cb.setToolTip(
+            "Retains natural 35mm film grain on older movies and film-shot extras.\n"
+            "• Software x265 / x265 10-bit: applies no-sao=1:strong-intra-smoothing=0:deblock=-1,-1.\n"
+            "• Software x264: applies --encoder-tune film.\n"
+            "• Hardware GPU encoders ignore software grain-tuning flags."
+        )
+        self.compress_preserve_grain_cb.toggled.connect(self._save_ui_prefs)
+        cf.addRow("Film Grain:", self.compress_preserve_grain_cb)
 
         self.compress_custom_row = QWidget()
         self.compress_custom_row.setObjectName("pairWrap")
@@ -4148,10 +4223,280 @@ class MainWindow(QMainWindow):
 
         tab_c_scroll.setWidget(tab_c_inner)
         tab_c_outer.addWidget(tab_c_scroll)
-        self.mode_tabs.addTab(tab_c, "4. Compress Video")
+
+        # ---------------- TAB 5: Batch Rename (FileBot-Style Drop & Name) ----------------
+        tab_ren = QWidget()
+        tab_ren_layout = QVBoxLayout(tab_ren)
+        tab_ren_layout.setContentsMargins(10, 10, 10, 10)
+        tab_ren_layout.setSpacing(8)
+
+        ren_ctrl = QGroupBox("Naming && Lookup (Drop Existing Rips -> Preview -> Apply)")
+        rc_v = QVBoxLayout(ren_ctrl)
+        rc_v.setSpacing(6)
+
+        rc_row1 = QHBoxLayout()
+        rc_row1.setSpacing(10)
+        self.rename_library_combo = QComboBox()
+        self.rename_library_combo.addItems(self.config.library_names())
+        self.rename_library_combo.currentTextChanged.connect(self._on_rename_library_changed)
+        _, ren_lib_pair = _pair("Library:", self.rename_library_combo)
+        rc_row1.addWidget(ren_lib_pair)
+
+        self.rename_move_cb = QCheckBox("Move into Library folder")
+        self.rename_move_cb.setToolTip(
+            "Unchecked (default): rename files safely in their current folder.\n"
+            "Checked: organize into <Library Root>\\<Series>\\Season XX\\ or <Movie> (Year) {imdb-tt...}\\."
+        )
+        self.rename_move_cb.toggled.connect(self._refresh_rename_preview)
+        rc_row1.addWidget(self.rename_move_cb)
+
+        self.rename_autodetect_cb = QCheckBox("Auto-detect Ep # from filename")
+        self.rename_autodetect_cb.setChecked(True)
+        self.rename_autodetect_cb.setToolTip(
+            "Automatically read SxxExx, NxNN, or Ep ## from dropped filenames; falls back to sequential numbering from Start Ep #."
+        )
+        self.rename_autodetect_cb.toggled.connect(self._reapply_rename_episode_numbers)
+        rc_row1.addWidget(self.rename_autodetect_cb)
+        rc_row1.addStretch(1)
+        rc_v.addLayout(rc_row1)
+
+        rc_row2 = QHBoxLayout()
+        rc_row2.setSpacing(8)
+        self.rename_series_edit = QLineEdit()
+        self.rename_series_edit.setPlaceholderText("Series or Movie Title (auto-guessed from folder when dropped)")
+        self.rename_series_edit.textChanged.connect(self._refresh_rename_preview)
+        self.rename_title_label, ren_title_pair = _pair("Series:", self.rename_series_edit, expand_widget=True)
+        rc_row2.addWidget(ren_title_pair, 3)
+
+        self.rename_season_spin = QSpinBox()
+        self.rename_season_spin.setRange(0, 99)
+        self.rename_season_spin.setValue(1)
+        self.rename_season_spin.valueChanged.connect(self._refresh_rename_preview)
+        _, self.rename_season_pair = _pair("Season:", self.rename_season_spin)
+        rc_row2.addWidget(self.rename_season_pair)
+
+        self.rename_start_ep_spin = QSpinBox()
+        self.rename_start_ep_spin.setRange(0, 999)
+        self.rename_start_ep_spin.setValue(1)
+        self.rename_start_ep_spin.valueChanged.connect(self._reapply_rename_episode_numbers)
+        _, self.rename_start_ep_pair = _pair("Start Ep:", self.rename_start_ep_spin)
+        rc_row2.addWidget(self.rename_start_ep_pair)
+
+        self.rename_lookup_tv_btn = QPushButton("Lookup Episodes")
+        self.rename_lookup_tv_btn.setToolTip("Fetch episode titles using TMDB, OMDb, Jikan, or TVMaze")
+        self.rename_lookup_tv_btn.clicked.connect(lambda: self._start_tv_lookup("rename"))
+        rc_row2.addWidget(self.rename_lookup_tv_btn)
+
+        self.rename_custom_search_btn = QPushButton("Custom Search / Paste...")
+        self.rename_custom_search_btn.setToolTip("Search alternate show names or paste an episode list from any webpage")
+        self.rename_custom_search_btn.clicked.connect(lambda: self._open_custom_search("rename"))
+        rc_row2.addWidget(self.rename_custom_search_btn)
+
+        self.rename_year_edit = QLineEdit()
+        self.rename_year_edit.setPlaceholderText("Year")
+        self.rename_year_edit.setMaximumWidth(70)
+        self.rename_year_edit.textChanged.connect(self._refresh_rename_preview)
+        _, self.rename_year_pair = _pair("Year:", self.rename_year_edit)
+        rc_row2.addWidget(self.rename_year_pair)
+
+        self.rename_imdb_edit = QLineEdit()
+        self.rename_imdb_edit.setPlaceholderText("tt1234567")
+        self.rename_imdb_edit.setMaximumWidth(110)
+        self.rename_imdb_edit.textChanged.connect(self._refresh_rename_preview)
+        _, self.rename_imdb_pair = _pair("IMDb:", self.rename_imdb_edit)
+        rc_row2.addWidget(self.rename_imdb_pair)
+
+        self.rename_lookup_imdb_btn = QPushButton("Lookup IMDb")
+        self.rename_lookup_imdb_btn.clicked.connect(lambda: self._start_movie_lookup("rename"))
+        rc_row2.addWidget(self.rename_lookup_imdb_btn)
+        rc_v.addLayout(rc_row2)
+
+        tab_ren_layout.addWidget(ren_ctrl)
+
+        self.rename_drop_zone = MultiMkvDropZone(
+            extensions=VIDEO_EXTENSIONS,
+            prompt_text="Drag and drop video files or folders here (.mkv, .mp4, .m4v, .avi, .ts, .mov) to preview Plex/Jellyfin names.",
+        )
+        self.rename_drop_zone.files_dropped.connect(self._add_rename_files)
+        tab_ren_layout.addWidget(self.rename_drop_zone)
+
+        ren_btns = QHBoxLayout()
+        ren_btns.setSpacing(8)
+        ren_add_files = QPushButton("Add Files...")
+        ren_add_files.clicked.connect(self._browse_rename_files)
+        ren_add_folder = QPushButton("Add Folder...")
+        ren_add_folder.clicked.connect(self._browse_rename_folder)
+        ren_rm_btn = QPushButton("Remove Selected")
+        ren_rm_btn.clicked.connect(self._remove_selected_rename_rows)
+        ren_clr_btn = QPushButton("Clear List")
+        ren_clr_btn.clicked.connect(self._clear_rename_list)
+        self.rename_undo_btn = QPushButton("Undo Last Batch")
+        self.rename_undo_btn.setEnabled(False)
+        self.rename_undo_btn.setToolTip("Revert the most recent batch rename back to its original filenames/locations")
+        self.rename_undo_btn.clicked.connect(self._undo_last_rename_batch)
+        self.rename_apply_btn = QPushButton("Apply Renames")
+        self.rename_apply_btn.setObjectName("approveBtn")
+        self.rename_apply_btn.setMinimumWidth(140)
+        self.rename_apply_btn.setEnabled(False)
+        self.rename_apply_btn.clicked.connect(self._apply_rename_batch)
+
+        ren_btns.addWidget(ren_add_files)
+        ren_btns.addWidget(ren_add_folder)
+        ren_btns.addWidget(ren_rm_btn)
+        ren_btns.addWidget(ren_clr_btn)
+        ren_btns.addStretch(1)
+        ren_btns.addWidget(self.rename_undo_btn)
+        ren_btns.addWidget(self.rename_apply_btn)
+        tab_ren_layout.addLayout(ren_btns)
+
+        self.rename_table = QTableWidget(0, 6)
+        self.rename_table.setHorizontalHeaderLabels(
+            ["Use", "Current File", "Role", "Ep # / Extra Name", "New Filename / Destination", "Status"]
+        )
+        self.rename_table.setAlternatingRowColors(True)
+        self.rename_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.rename_table.verticalHeader().setVisible(False)
+        self.rename_table.itemChanged.connect(self._on_rename_table_item_changed)
+        rh = self.rename_table.horizontalHeader()
+        rh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        rh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        rh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        rh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        rh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        rh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        tab_ren_layout.addWidget(self.rename_table, 1)
+
+        self.rename_summary_label = QLabel("Drop video files or folders above to preview clean Plex/Jellyfin filenames.")
+        self.rename_summary_label.setObjectName("accentText")
+        self.rename_summary_label.setWordWrap(True)
+        tab_ren_layout.addWidget(self.rename_summary_label)
+
+        # ---------------- TAB 6: Unified Jobs Dashboard & Filterable Live Log ----------------
+        tab_j = QWidget()
+        tab_j_layout = QVBoxLayout(tab_j)
+        tab_j_layout.setContentsMargins(10, 10, 10, 10)
+        tab_j_layout.setSpacing(8)
+
+        self.jobs_summary_label = QLabel("All queues idle.")
+        self.jobs_summary_label.setObjectName("accentText")
+        self.jobs_summary_label.setWordWrap(True)
+        tab_j_layout.addWidget(self.jobs_summary_label)
+
+        jobs_splitter = QSplitter(Qt.Orientation.Vertical)
+
+        # Top pane: Active & Queued Work (Rips + Mux + Compression)
+        active_box = QGroupBox("Active && Queued Work (Rip / Mux / Compress)")
+        ab_layout = QVBoxLayout(active_box)
+        ab_layout.setSpacing(6)
+        self.jobs_active_table = QTableWidget(0, 5)
+        self.jobs_active_table.setHorizontalHeaderLabels(
+            ["Stage", "Status", "Source / Drive", "Title / Target", "Details"]
+        )
+        self.jobs_active_table.setAlternatingRowColors(True)
+        self.jobs_active_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.jobs_active_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.jobs_active_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.jobs_active_table.verticalHeader().setVisible(False)
+        jah = self.jobs_active_table.horizontalHeader()
+        jah.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        jah.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        ab_layout.addWidget(self.jobs_active_table, 1)
+
+        ab_btns = QHBoxLayout()
+        self.jobs_skip_btn = QPushButton("Remove / Skip Selected")
+        self.jobs_skip_btn.setToolTip(
+            "Drop a waiting Rip title, skip the actively ripping title, remove a waiting Mux/Compress job, or cancel the active encode."
+        )
+        self.jobs_skip_btn.setEnabled(False)
+        self.jobs_skip_btn.clicked.connect(self._on_jobs_skip_selected)
+        ab_btns.addWidget(self.jobs_skip_btn)
+        ab_btns.addStretch(1)
+        ab_layout.addLayout(ab_btns)
+        jobs_splitter.addWidget(active_box)
+
+        # Middle pane: Completed / Session History
+        done_box = QGroupBox("Completed && Session History")
+        db_layout = QVBoxLayout(done_box)
+        db_layout.setSpacing(6)
+        self.jobs_done_table = QTableWidget(0, 6)
+        self.jobs_done_table.setHorizontalHeaderLabels(
+            ["Time", "Stage", "Title", "Status", "Output / Savings", "Destination"]
+        )
+        self.jobs_done_table.setAlternatingRowColors(True)
+        self.jobs_done_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.jobs_done_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.jobs_done_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.jobs_done_table.verticalHeader().setVisible(False)
+        jdh = self.jobs_done_table.horizontalHeader()
+        jdh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        jdh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        db_layout.addWidget(self.jobs_done_table, 1)
+
+        db_btns = QHBoxLayout()
+        self.jobs_open_folder_btn = QPushButton("Open Output Folder")
+        self.jobs_open_folder_btn.setToolTip("Open the selected completed item's destination folder in Explorer")
+        self.jobs_open_folder_btn.clicked.connect(self._on_jobs_open_output_folder)
+        self.jobs_load_staging_btn = QPushButton("Load Staged MKV in Tab 4")
+        self.jobs_load_staging_btn.setToolTip("Load a preserved staging MKV into Tab 4 (Process Existing MKV)")
+        self.jobs_load_staging_btn.clicked.connect(self._on_jobs_load_staging)
+        db_btns.addWidget(self.jobs_open_folder_btn)
+        db_btns.addWidget(self.jobs_load_staging_btn)
+        db_btns.addStretch(1)
+        db_layout.addLayout(db_btns)
+        jobs_splitter.addWidget(done_box)
+
+        # Bottom pane: Shared Filterable Live Log
+        log_box = QGroupBox("Live Log (All Tabs)")
+        lb_layout = QVBoxLayout(log_box)
+        lb_layout.setSpacing(6)
+        log_bar = QHBoxLayout()
+        self.log_filter_combo = QComboBox()
+        self.log_filter_combo.addItems(
+            [
+                "All",
+                "Important (Done / Warnings / Errors)",
+                "Rip (MakeMKV)",
+                "Mux (mkvmerge / ffmpeg)",
+                "Compress (HandBrake)",
+            ]
+        )
+        self.log_filter_combo.currentTextChanged.connect(self._rebuild_filtered_log)
+        _, lf_pair = _pair("Filter:", self.log_filter_combo)
+        log_bar.addWidget(lf_pair)
+        log_bar.addStretch(1)
+        self.clear_log_btn = QPushButton("Clear")
+        self.clear_log_btn.clicked.connect(self._clear_log)
+        self.copy_log_btn = QPushButton("Copy")
+        self.copy_log_btn.clicked.connect(self._copy_log)
+        self.open_logs_btn = QPushButton("Open Logs Folder")
+        self.open_logs_btn.setToolTip("Open the rotating file logs folder for troubleshooting")
+        self.open_logs_btn.clicked.connect(self._open_log_folder)
+        log_bar.addWidget(self.clear_log_btn)
+        log_bar.addWidget(self.copy_log_btn)
+        log_bar.addWidget(self.open_logs_btn)
+        lb_layout.addLayout(log_bar)
+
+        self.log_console = QPlainTextEdit()
+        self.log_console.setReadOnly(True)
+        self.log_console.setMaximumBlockCount(4000)
+        self.log_console.setFont(QFont("Consolas", 10))
+        lb_layout.addWidget(self.log_console, 1)
+        jobs_splitter.addWidget(log_box)
+
+        jobs_splitter.setStretchFactor(0, 3)
+        jobs_splitter.setStretchFactor(1, 3)
+        jobs_splitter.setStretchFactor(2, 4)
+        tab_j_layout.addWidget(jobs_splitter, 1)
+
+        # Add remaining tabs in workflow order:
+        # 1. Rip Optical Disc | 2. Review Queue | 3. Compress Video | 4. Process Existing MKV | 5. Batch Rename | 6. Jobs & Log
+        self.mode_tabs.addTab(tab_c, "3. Compress Video")
+        self.mode_tabs.addTab(tab_b, "4. Process Existing MKV")
+        self.mode_tabs.addTab(tab_ren, "5. Batch Rename")
+        self.mode_tabs.addTab(tab_j, "6. Jobs && Log")
         root.addWidget(self.mode_tabs, 1)
 
-        # 3. Auto-Growing 2-Column Active Rips Grid + Post-Process Footer
+        # 3. Auto-Growing 2-Column Active Rips Grid + Post-Process & Auto-Hiding Compress Footer
         footer_frame = QFrame()
         fl = QGridLayout(footer_frame)
         fl.setContentsMargins(0, 4, 0, 0)
@@ -4187,7 +4532,7 @@ class MainWindow(QMainWindow):
         fl.addWidget(rips_holder, 0, 1, 1, 3)
 
         self.report_btn = QPushButton("Jobs (0)")
-        self.report_btn.setToolTip("View running post-process job, waiting FIFO queue, and session history")
+        self.report_btn.setToolTip("Switch to Tab 6 (Jobs & Log) to view all active, queued, and completed work")
         self.report_btn.clicked.connect(self._open_session_report)
         fl.addWidget(self.report_btn, 0, 4)
 
@@ -4208,36 +4553,23 @@ class MainWindow(QMainWindow):
 
         self.process_status_label = QLabel("Queue idle (0 pending).")
         self.process_status_label.setObjectName("successText")
-        fl.addWidget(self.process_status_label, 1, 2, 1, 2)
+        fl.addWidget(self.process_status_label, 1, 2, 1, 4)
 
-        log_btns = QHBoxLayout()
-        self.log_toggle_btn = QToolButton()
-        self.log_toggle_btn.setText("▼ Live Log")
-        self.log_toggle_btn.setCheckable(True)
-        self.log_toggle_btn.setChecked(False)
-        self.log_toggle_btn.toggled.connect(self._toggle_log_console)
-        self.clear_log_btn = QPushButton("Clear")
-        self.clear_log_btn.clicked.connect(lambda: self.log_console.clear())
-        self.copy_log_btn = QPushButton("Copy")
-        self.copy_log_btn.clicked.connect(self._copy_log)
-        self.open_logs_btn = QPushButton("Open Logs")
-        self.open_logs_btn.setToolTip("Open the rotating file logs folder for troubleshooting")
-        self.open_logs_btn.clicked.connect(self._open_log_folder)
-        log_btns.addWidget(self.log_toggle_btn)
-        log_btns.addWidget(self.clear_log_btn)
-        log_btns.addWidget(self.copy_log_btn)
-        log_btns.addWidget(self.open_logs_btn)
-        fl.addLayout(log_btns, 1, 4, 1, 2)
+        # Row 2: Auto-Hiding Video Compression Progress (only visible while encoding or queued)
+        self.footer_compress_label = QLabel("Compress:")
+        self.footer_compress_bar = QProgressBar()
+        self.footer_compress_bar.setRange(0, 100)
+        self.footer_compress_bar.setValue(0)
+        self.footer_compress_bar.setMinimumWidth(200)
+        self.footer_compress_status = QLabel("Compression queue idle.")
+        self.footer_compress_status.setObjectName("accentText")
+        fl.addWidget(self.footer_compress_label, 2, 0)
+        fl.addWidget(self.footer_compress_bar, 2, 1)
+        fl.addWidget(self.footer_compress_status, 2, 2, 1, 4)
+        for w in (self.footer_compress_label, self.footer_compress_bar, self.footer_compress_status):
+            w.setVisible(False)
 
         root.addWidget(footer_frame)
-
-        self.log_console = QPlainTextEdit()
-        self.log_console.setReadOnly(True)
-        self.log_console.setMaximumBlockCount(4000)
-        self.log_console.setFont(QFont("Consolas", 10))
-        self.log_console.setMaximumHeight(155)
-        self.log_console.setVisible(False)
-        root.addWidget(self.log_console)
 
     # ------------------------------------------------------------------ Config, Profiles & Visibility
 
@@ -4249,7 +4581,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_library_combos(self) -> None:
         names = self.config.library_names()
-        for combo in (self.library_mode_combo, self.mode_b_library_combo):
+        for combo in (self.library_mode_combo, self.mode_b_library_combo, self.rename_library_combo):
             cur = combo.currentText()
             combo.blockSignals(True)
             combo.clear()
@@ -4268,6 +4600,7 @@ class MainWindow(QMainWindow):
             self.auto_eject_cb,
             self.top_compress_extras_cb,
             self.top_compress_all_cb,
+            self.direct_rip_cb,
             self.series_edit,
             self.season_spin,
             self.start_ep_spin,
@@ -4276,11 +4609,13 @@ class MainWindow(QMainWindow):
             self.output_dir_edit,
             self.mode_b_library_combo,
             self.mode_b_profile_combo,
+            self.rename_library_combo,
             self.auto_compress_extras_cb,
             self.auto_compress_all_cb,
             self.compress_preset_combo,
             self.compress_encoder_combo,
             self.compress_rf_spin,
+            self.compress_preserve_grain_cb,
             self.compress_json_edit,
             self.compress_json_preset_combo,
             self.compress_audio_combo,
@@ -4293,12 +4628,13 @@ class MainWindow(QMainWindow):
         try:
             lib_names = self.config.library_names()
             visible = self.profile_manager.visible_profile_names(hide_builtins=self.config.hide_builtin_profiles)
-            for combo in (self.library_mode_combo, self.mode_b_library_combo):
+            for combo in (self.library_mode_combo, self.mode_b_library_combo, self.rename_library_combo):
                 combo.clear()
                 combo.addItems(lib_names)
             resolved_lib = self.config.get_library(self.config.last_library_mode).name
             self.library_mode_combo.setCurrentText(resolved_lib)
             self.mode_b_library_combo.setCurrentText(resolved_lib)
+            self.rename_library_combo.setCurrentText(resolved_lib)
             prof_name = self.profile_manager.get(self.config.active_profile).name
             for combo in (self.profile_combo, self.mode_b_profile_combo):
                 combo.clear()
@@ -4307,11 +4643,19 @@ class MainWindow(QMainWindow):
                     combo.setCurrentText(prof_name)
                 elif visible:
                     combo.setCurrentIndex(0)
+            active_prof = self.profile_manager.get(self.profile_combo.currentText())
+            reconciled_lib = self._resolve_target_library_for_profile(active_prof, resolved_lib)
+            if reconciled_lib and reconciled_lib != resolved_lib:
+                resolved_lib = reconciled_lib
+                self.library_mode_combo.setCurrentText(resolved_lib)
+                self.mode_b_library_combo.setCurrentText(resolved_lib)
+                self.config.last_library_mode = resolved_lib
             self.rip_options_frame.setVisible(True)
             self.manual_review_cb.setChecked(self.config.force_manual_review)
             self.keep_signs_cb.setChecked(self.config.keep_signs_and_songs)
             self.pcm_to_flac_cb.setChecked(self.config.convert_pcm_to_flac)
             self.auto_eject_cb.setChecked(self.config.auto_eject_after_rip)
+            self.direct_rip_cb.setChecked(self.config.direct_rip_skip_remux)
             self.series_edit.setText(self.config.last_series_title)
             self.season_spin.setValue(max(1, self.config.last_season))
             self.start_ep_spin.setValue(max(0, self.config.last_start_episode))
@@ -4328,6 +4672,7 @@ class MainWindow(QMainWindow):
             e_idx = self.compress_encoder_combo.findData(self.config.compress_encoder)
             self.compress_encoder_combo.setCurrentIndex(e_idx if e_idx >= 0 else 0)
             self.compress_rf_spin.setValue(max(14, min(30, int(self.config.compress_quality_rf or 20))))
+            self.compress_preserve_grain_cb.setChecked(bool(self.config.compress_preserve_grain))
             a_idx = self.compress_audio_combo.findData(self.config.compress_audio_mode)
             self.compress_audio_combo.setCurrentIndex(a_idx if a_idx >= 0 else 0)
             self.compress_keep_subs_cb.setChecked(self.config.compress_keep_all_subs)
@@ -4344,6 +4689,7 @@ class MainWindow(QMainWindow):
             for w in widgets:
                 w.blockSignals(False)
         self._sync_compress_preset_ui()
+        self._on_rename_library_changed()
 
     def _save_ui_prefs(self) -> None:
         self.config.last_library_mode = self.library_mode_combo.currentText()
@@ -4353,6 +4699,7 @@ class MainWindow(QMainWindow):
         self.config.keep_signs_and_songs = self.keep_signs_cb.isChecked()
         self.config.convert_pcm_to_flac = self.pcm_to_flac_cb.isChecked()
         self.config.auto_eject_after_rip = self.auto_eject_cb.isChecked()
+        self.config.direct_rip_skip_remux = self.direct_rip_cb.isChecked()
         self.config.last_series_title = self.series_edit.text().strip()
         self.config.last_season = self.season_spin.value()
         self.config.last_start_episode = self.start_ep_spin.value()
@@ -4364,6 +4711,7 @@ class MainWindow(QMainWindow):
         self.config.compress_preset = str(self.compress_preset_combo.currentData() or "balanced_1080p_hevc")
         self.config.compress_encoder = str(self.compress_encoder_combo.currentData() or "")
         self.config.compress_quality_rf = self.compress_rf_spin.value()
+        self.config.compress_preserve_grain = self.compress_preserve_grain_cb.isChecked()
         self.config.compress_audio_mode = str(self.compress_audio_combo.currentData() or "copy_all")
         self.config.compress_keep_all_subs = self.compress_keep_subs_cb.isChecked()
         self.config.compress_custom_json_path = self.compress_json_edit.text().strip()
@@ -4392,9 +4740,10 @@ class MainWindow(QMainWindow):
         for combo in (self.profile_combo, self.mode_b_profile_combo):
             for idx in range(combo.count()):
                 prof = self.profile_manager.get(combo.itemText(idx))
-                tip = f"{prof.description}"
-                if prof.examples:
-                    tip = f"Best for: {prof.examples}\n{tip}"
+                parts = [p.strip() for p in prof.summary_text().split("  |  ") if p.strip()]
+                tip = "\n".join(parts)
+                if prof.description and prof.built_in:
+                    tip = f"{tip}\n{prof.description}"
                 combo.setItemData(idx, tip, Qt.ItemDataRole.ToolTipRole)
 
     def _refresh_profile_combos(self, select_name: str) -> None:
@@ -4495,6 +4844,42 @@ class MainWindow(QMainWindow):
         self.imdb_pair_a.setVisible(is_movie)
         self.lookup_imdb_btn.setVisible(is_movie)
         self.open_imdb_btn.setVisible(is_movie)
+        self._sync_direct_rip_availability()
+
+    def _sync_direct_rip_availability(self) -> None:
+        if not hasattr(self, "direct_rip_cb"):
+            return
+        is_movie = self._is_movie_library(self.library_mode_combo.currentText())
+        profile = self.profile_manager.get(self.profile_combo.currentText())
+        allowed = is_movie or bool(profile.always_manual_review)
+        self.direct_rip_cb.setEnabled(allowed)
+        if not allowed:
+            if self.direct_rip_cb.isChecked():
+                self.direct_rip_cb.blockSignals(True)
+                self.direct_rip_cb.setChecked(False)
+                self.direct_rip_cb.blockSignals(False)
+            self.direct_rip_cb.setToolTip(
+                "Unavailable for TV libraries: TV shows need mkvmerge for track triage, Forced/Default subtitle flags, "
+                "and chapter splitting. Switch to a Movie library or Manual (Full Review) to enable Direct Rip."
+            )
+        else:
+            self.direct_rip_cb.setToolTip(
+                "Write MakeMKV directly to a hidden temp folder on the destination share and rename atomically on finish "
+                "(skips local staging and mkvmerge track stripping / flag fixes)."
+            )
+
+    def _on_direct_rip_toggled(self, checked: bool) -> None:
+        self._save_ui_prefs()
+        if checked:
+            QMessageBox.information(
+                self,
+                "Direct Rip (Skip Remux) Enabled",
+                "MakeMKV will rip straight to a hidden temp folder on your destination share and rename cleanly on finish "
+                "(zero local SSD staging).\n\n"
+                "Note: Because this skips mkvmerge, profile track stripping, Forced/Default subtitle flags, PCM -> FLAC, "
+                "and chapter splitting are bypassed. That's why Direct Rip is restricted to Movies and Manual (Full Review) "
+                "rather than TV libraries.",
+            )
 
     def _apply_mode_b_visibility(self) -> None:
         is_movie = self._is_movie_library(self.mode_b_library_combo.currentText())
@@ -4523,6 +4908,8 @@ class MainWindow(QMainWindow):
         )
         if hasattr(self, "compress_tool_banner"):
             self.compress_tool_banner.setVisible(not hb_ok)
+        if hasattr(self, "titles_table"):
+            self._update_extra_columns_visibility()
 
     def _reload_all_from_disk(self) -> None:
         self.profile_manager.load()
@@ -4613,16 +5000,47 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Logging & Dual Progress Footer
 
+    def _log_matches_filter(self, text: str) -> bool:
+        mode = self.log_filter_combo.currentText() if hasattr(self, "log_filter_combo") else "All"
+        if mode == "All":
+            return True
+        low = text.lower()
+        if mode.startswith("Important"):
+            if text.startswith(("MSG:3307", "DRV:", "PRGC:", "PRGT:")):
+                return False
+            return any(
+                tag in low
+                for tag in ("[done]", "[error]", "[compress]", "[queue]", "[scan]", "[ui]", "[review]", "warning", "failed", "skipped", "cancelled")
+            )
+        if mode.startswith("Rip"):
+            return "[makemkv" in low or "[mpls" in low or "[scan]" in low or text.startswith(("MSG:", "PRG", "DRV:"))
+        if mode.startswith("Mux"):
+            return "[mkvmerge]" in low or "[ffmpeg]" in low or "[done]" in low or "[review]" in low
+        if mode.startswith("Compress"):
+            return "[compress]" in low or "[enc" in low or "handbrake" in low
+        return True
+
+    def _rebuild_filtered_log(self) -> None:
+        filtered = [line for line in self._log_entries if self._log_matches_filter(line)]
+        self.log_console.setPlainText("\n".join(filtered))
+        sb = self.log_console.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    def _clear_log(self) -> None:
+        self._log_entries.clear()
+        self.log_console.clear()
+
     def append_log(self, text: str) -> None:
-        self.log_console.appendPlainText(text)
+        self._log_entries.append(text)
+        if len(self._log_entries) > 4000:
+            self._log_entries = self._log_entries[-4000:]
+        if self._log_matches_filter(text):
+            self.log_console.appendPlainText(text)
         try:
             self._file_logger.info("%s", text)
         except OSError:
             pass
-
-    def _toggle_log_console(self, checked: bool) -> None:
-        self.log_console.setVisible(checked)
-        self.log_toggle_btn.setText("▲ Live Log" if checked else "▼ Live Log")
 
     def _copy_log(self) -> None:
         QApplication.clipboard().setText(self.log_console.toPlainText())
@@ -4676,6 +5094,20 @@ class MainWindow(QMainWindow):
 
         is_busy = self.queue_manager.has_active_work()
         self.cancel_btn.setEnabled(bool(busy) or is_busy or self._review_active)
+        self._refresh_compress_footer()
+
+    def _refresh_compress_footer(self) -> None:
+        if not hasattr(self, "footer_compress_bar"):
+            return
+        enc_active, enc_waiting, detail = self.queue_manager.snapshot_encode_queue()
+        show = (enc_active is not None) or bool(enc_waiting)
+        for w in (self.footer_compress_label, self.footer_compress_bar, self.footer_compress_status):
+            w.setVisible(show)
+        if show and enc_active is not None:
+            suffix = f"  •  {len(enc_waiting)} queued" if enc_waiting else ""
+            self.footer_compress_status.setText(f"{enc_active.source_mkv.name} — {detail or 'Encoding...'}{suffix}")
+        elif show and enc_waiting:
+            self.footer_compress_status.setText(f"{len(enc_waiting)} file(s) queued for compression...")
 
     def _cancel_single_drive(self, disc_spec: str) -> None:
         if self.queue_manager.cancel_drive(disc_spec):
@@ -4744,18 +5176,58 @@ class MainWindow(QMainWindow):
         self._restore_scan_buttons()
         self._refresh_rip_footer()
 
+    def _play_notification_sound(self, kind: str = "done") -> None:
+        """Play a subtle Windows/Qt notification sound unless disabled in Settings."""
+        if not getattr(self.config, "enable_notification_sounds", True):
+            return
+        try:
+            import sys as _sys
+
+            if _sys.platform == "win32":
+                import winsound
+
+                flag = winsound.MB_ICONEXCLAMATION if kind == "review" else winsound.MB_OK
+                winsound.MessageBeep(flag)
+            else:
+                QApplication.beep()
+        except Exception:
+            pass
+
+    def _on_drive_completed(self, disc_spec: str, was_cancelled: bool) -> None:
+        if not was_cancelled:
+            self._play_notification_sound("done")
+
+    def _on_rip_queue_changed(self) -> None:
+        self._refresh_jobs_button()
+        self._refresh_jobs_tab()
+
     def _on_drive_cleared(self, disc_spec: str) -> None:
-        self.drive_states.pop(disc_spec, None)
-        self._drive_series_map.pop(disc_spec, None)
-        if self.queue_manager.was_drive_ejected(disc_spec):
+        ejected = self.queue_manager.was_drive_ejected(disc_spec)
+        cancelled = self.queue_manager.was_drive_cancelled(disc_spec)
+        if ejected:
+            self.drive_states.pop(disc_spec, None)
+            self._drive_series_map.pop(disc_spec, None)
             for drv in self.discovered_drives:
                 if drv.spec == disc_spec:
                     drv.disc_name = ""
                     drv.visible = 0
                     break
+            if self._active_drive_spec == disc_spec:
+                self._clear_mode_a_view()
+        elif not cancelled:
+            # Completed without eject: clear completed batch state as before
+            self.drive_states.pop(disc_spec, None)
+            self._drive_series_map.pop(disc_spec, None)
+            if self._active_drive_spec == disc_spec:
+                self._clear_mode_a_view()
+        else:
+            # Cancelled while disc is still in the drive: keep cached scan titles so user doesn't have to rescan
+            self._drive_series_map.pop(disc_spec, None)
+            cached = self.drive_states.get(disc_spec)
+            if cached is not None and self._active_drive_spec == disc_spec:
+                self._restore_drive_state(cached, is_fresh=False)
+                self.append_log(f"[scan] [{disc_spec}] Rip cancelled — retained cached disc titles (no rescan needed).")
         self._refresh_drive_combo_labels()
-        if self._active_drive_spec == disc_spec:
-            self._clear_mode_a_view()
 
     def _drive_base_label(self, disc_spec: str) -> str:
         for drv in self.discovered_drives:
@@ -4769,10 +5241,13 @@ class MainWindow(QMainWindow):
         self._refresh_rip_footer()
 
     def _refresh_jobs_button(self) -> None:
+        rip_snaps = self.queue_manager.snapshot_rip_queues()
+        rip_count = sum((1 if act is not None else 0) + len(wait) for _, act, wait in rip_snaps)
         active_item, waiting, _stage = self.queue_manager.snapshot_queue()
         enc_active, enc_waiting, _ = self.queue_manager.snapshot_encode_queue()
         live_count = (
-            (1 if active_item is not None else 0)
+            rip_count
+            + (1 if active_item is not None else 0)
             + len(waiting)
             + (1 if enc_active is not None else 0)
             + len(enc_waiting)
@@ -4780,12 +5255,17 @@ class MainWindow(QMainWindow):
         done_count = len(self.session_outcomes) + len(self.encode_outcomes)
         if live_count > 0:
             self.report_btn.setText(f"Jobs ({live_count} active / {done_count} done)")
+            if hasattr(self, "mode_tabs") and self.mode_tabs.count() > self.TAB_JOBS:
+                self.mode_tabs.setTabText(self.TAB_JOBS, f"6. Jobs && Log ({live_count})")
         else:
             self.report_btn.setText(f"Jobs ({done_count})")
+            if hasattr(self, "mode_tabs") and self.mode_tabs.count() > self.TAB_JOBS:
+                self.mode_tabs.setTabText(self.TAB_JOBS, "6. Jobs && Log")
 
     def _on_jobs_changed(self) -> None:
         self._refresh_jobs_button()
         self._refresh_rip_footer()
+        self._refresh_jobs_tab()
 
     def _on_process_status(self, status: str) -> None:
         active_item, waiting, _stage = self.queue_manager.snapshot_queue()
@@ -4812,17 +5292,11 @@ class MainWindow(QMainWindow):
     def _on_outcome_recorded(self, outcome: TitleOutcome) -> None:
         self.session_outcomes.append(outcome)
         self._refresh_jobs_button()
+        self._refresh_jobs_tab()
         if outcome.status == "succeeded":
             names = ", ".join(Path(p).name for p in outcome.output_files)
             self.append_log(f"[done] {outcome.title_label} -> {names}")
-            should_auto = (
-                outcome.source_mode == "disc"
-                and outcome.output_files
-                and (
-                    self.config.auto_compress_all_rips
-                    or (self.config.auto_compress_extras and outcome.is_extra)
-                )
-            )
+            should_auto = outcome.source_mode == "disc" and outcome.output_files and bool(outcome.compress)
             if should_auto:
                 if _safe_is_file(self.config.handbrake_path):
                     preset_key = str(self.compress_preset_combo.currentData() or self.config.compress_preset)
@@ -4842,6 +5316,7 @@ class MainWindow(QMainWindow):
                             custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
                             encoder_override=enc_ov,
                             quality_rf=rf_val,
+                            preserve_grain=self.compress_preserve_grain_cb.isChecked(),
                             output_dir="",
                             replace_original=True,
                             origin_label=origin,
@@ -4850,15 +5325,205 @@ class MainWindow(QMainWindow):
                         self.append_log(f"[compress] Auto-queued {Path(out_file).name} ({origin})")
                 else:
                     self.append_log(
-                        "[compress] Auto-compress enabled but HandBrakeCLI.exe is not configured in Settings — kept lossless file(s)."
+                        f"[compress] Auto-compress enabled but {_HANDBRAKE_EXE_LABEL} is not configured in Settings — kept lossless file(s)."
                     )
         else:
             self.append_log(f"[{outcome.status}] {outcome.title_label}: {outcome.error_message}")
 
     def _open_session_report(self) -> None:
-        dlg = JobsDialog(self.queue_manager, self.session_outcomes, self)
-        dlg.load_in_mode_b_requested.connect(self.load_existing_mkv)
-        dlg.exec()
+        self._refresh_jobs_tab()
+        if self.mode_tabs.count() > self.TAB_JOBS:
+            self.mode_tabs.setCurrentIndex(self.TAB_JOBS)
+
+    def _refresh_jobs_tab(self) -> None:
+        if not hasattr(self, "jobs_active_table"):
+            return
+        rip_snaps = self.queue_manager.snapshot_rip_queues()
+        mux_active, mux_waiting, mux_stage = self.queue_manager.snapshot_queue()
+        enc_active, enc_waiting, enc_detail = self.queue_manager.snapshot_encode_queue()
+
+        # Build unified Active & Queued rows
+        active_rows: list[tuple[str, str, str, str, str, tuple, str]] = []
+        for disc_spec, act_job, wait_jobs in rip_snaps:
+            series = self._drive_series_map.get(disc_spec, disc_spec)
+            if act_job is not None:
+                t = act_job.title
+                comp_tag = " • Compress" if act_job.compress else ""
+                active_rows.append(
+                    (
+                        "Rip",
+                        "RIPPING",
+                        disc_spec,
+                        f"{series} — Title {t.title_id} ({act_job.role})",
+                        f"{t.duration_str} • {t.size_gb:.2f} GB{comp_tag}",
+                        ("rip_active", disc_spec, t.title_id),
+                        "#38bdf8",
+                    )
+                )
+            for idx, wjob in enumerate(wait_jobs, start=1):
+                t = wjob.title
+                comp_tag = " • Compress" if wjob.compress else ""
+                active_rows.append(
+                    (
+                        "Rip",
+                        f"QUEUED #{idx}",
+                        disc_spec,
+                        f"{series} — Title {t.title_id} ({wjob.role})",
+                        f"{t.duration_str} • {t.size_gb:.2f} GB{comp_tag}",
+                        ("rip_wait", disc_spec, t.title_id),
+                        "#f59e0b",
+                    )
+                )
+
+        if mux_active is not None:
+            src_txt = mux_active.disc_spec or ("Tab 4" if mux_active.mode == "mkv" else mux_active.title_label)
+            active_rows.append(
+                (
+                    "Mux",
+                    f"RUNNING ({mux_stage or 'Working...'})",
+                    src_txt,
+                    mux_active.target_summary,
+                    str(mux_active.extras_output_dir if mux_active.role == "Extra" else mux_active.main_output_dir),
+                    ("mux_active", mux_active.item_id, ""),
+                    "#38bdf8",
+                )
+            )
+        for idx, it in enumerate(mux_waiting, start=1):
+            src_txt = it.disc_spec or ("Tab 4" if it.mode == "mkv" else it.title_label)
+            active_rows.append(
+                (
+                    "Mux",
+                    f"QUEUED #{idx}",
+                    src_txt,
+                    it.target_summary,
+                    str(it.extras_output_dir if it.role == "Extra" else it.main_output_dir),
+                    ("mux_wait", it.item_id, ""),
+                    "#f59e0b",
+                )
+            )
+
+        if enc_active is not None:
+            preset_lbl = enc_active.custom_preset_name or get_compression_preset(enc_active.preset_key).label.split("—")[0].strip()
+            active_rows.append(
+                (
+                    "Compress",
+                    "ENCODING",
+                    enc_active.origin_label,
+                    enc_active.source_mkv.name,
+                    f"{preset_lbl} • {enc_detail or 'Encoding...'}",
+                    ("enc_active", enc_active.job_id, ""),
+                    "#38bdf8",
+                )
+            )
+        for idx, ejob in enumerate(enc_waiting, start=1):
+            preset_lbl = ejob.custom_preset_name or get_compression_preset(ejob.preset_key).label.split("—")[0].strip()
+            active_rows.append(
+                (
+                    "Compress",
+                    f"QUEUED #{idx}",
+                    ejob.origin_label,
+                    ejob.source_mkv.name,
+                    f"{preset_lbl} • Waiting in queue",
+                    ("enc_wait", ejob.job_id, ""),
+                    "#f59e0b",
+                )
+            )
+
+        self.jobs_active_table.setRowCount(len(active_rows))
+        for r_idx, (stage, st_txt, src_txt, tgt_txt, detail_txt, meta, hex_c) in enumerate(active_rows):
+            stage_item = QTableWidgetItem(stage)
+            stage_item.setData(Qt.ItemDataRole.UserRole, meta)
+            st_item = QTableWidgetItem(st_txt)
+            st_item.setForeground(QColor(hex_c))
+            self.jobs_active_table.setItem(r_idx, 0, stage_item)
+            self.jobs_active_table.setItem(r_idx, 1, st_item)
+            self.jobs_active_table.setItem(r_idx, 2, QTableWidgetItem(src_txt))
+            self.jobs_active_table.setItem(r_idx, 3, QTableWidgetItem(tgt_txt))
+            self.jobs_active_table.setItem(r_idx, 4, QTableWidgetItem(detail_txt))
+        self.jobs_skip_btn.setEnabled(bool(active_rows))
+
+        # Build unified Completed / Session History rows (newest first)
+        done_rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+        for o in self.session_outcomes:
+            out_names = ", ".join(Path(p).name for p in o.output_files) if o.output_files else o.error_message
+            dest_dir = str(Path(o.output_files[0]).parent) if o.output_files else (str(Path(o.staging_mkv_path).parent) if o.staging_mkv_path else "")
+            hex_c = "#22c55e" if o.status == "succeeded" else ("#ef4444" if o.status == "failed" else "#f59e0b")
+            done_rows.append((o.finished_at or "—", "Rip/Mux", o.title_label, o.status.upper(), out_names, dest_dir, dest_dir, o.staging_mkv_path, hex_c))
+        for eo in self.encode_outcomes:
+            res_txt = eo.savings_text or eo.error_message
+            dest_p = Path(eo.output_mkv) if eo.output_mkv else Path(eo.source_mkv)
+            dest_dir = str(dest_p.parent) if dest_p else ""
+            hex_c = "#22c55e" if eo.status == "succeeded" else ("#ef4444" if eo.status == "failed" else "#f59e0b")
+            done_rows.append((eo.finished_at or "—", "Compress", Path(eo.source_mkv).name, eo.status.upper(), res_txt, dest_dir, dest_dir, "", hex_c))
+
+        done_rows.reverse()
+        self.jobs_done_table.setRowCount(len(done_rows))
+        for r_idx, (ts, stage, title_txt, st_txt, out_txt, dest_disp, dest_dir, staging_p, hex_c) in enumerate(done_rows):
+            ts_item = QTableWidgetItem(ts)
+            ts_item.setData(Qt.ItemDataRole.UserRole, (dest_dir, staging_p))
+            st_item = QTableWidgetItem(st_txt)
+            st_item.setForeground(QColor(hex_c))
+            self.jobs_done_table.setItem(r_idx, 0, ts_item)
+            self.jobs_done_table.setItem(r_idx, 1, QTableWidgetItem(stage))
+            self.jobs_done_table.setItem(r_idx, 2, QTableWidgetItem(title_txt))
+            self.jobs_done_table.setItem(r_idx, 3, st_item)
+            self.jobs_done_table.setItem(r_idx, 4, QTableWidgetItem(out_txt))
+            self.jobs_done_table.setItem(r_idx, 5, QTableWidgetItem(dest_disp))
+
+        rip_n = sum((1 if a is not None else 0) + len(w) for _, a, w in rip_snaps)
+        mux_n = (1 if mux_active is not None else 0) + len(mux_waiting)
+        enc_n = (1 if enc_active is not None else 0) + len(enc_waiting)
+        self.jobs_summary_label.setText(
+            f"Active/Queued: {rip_n} Rip  •  {mux_n} Mux  •  {enc_n} Compress    |    "
+            f"Completed: {len(self.session_outcomes)} Rip/Mux, {len(self.encode_outcomes)} Compress"
+        )
+
+    def _on_jobs_skip_selected(self) -> None:
+        row = self.jobs_active_table.currentRow()
+        if row < 0:
+            return
+        cell = self.jobs_active_table.item(row, 0)
+        meta = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+        if not isinstance(meta, tuple) or len(meta) < 3:
+            return
+        kind, arg1, arg2 = meta
+        if kind == "rip_wait":
+            self.queue_manager.skip_pending_rip_title(str(arg1), int(arg2))
+        elif kind == "rip_active":
+            self.queue_manager.skip_active_rip_title(str(arg1))
+        elif kind == "mux_wait":
+            self.queue_manager.remove_pending_item(str(arg1))
+        elif kind == "mux_active":
+            QMessageBox.information(self, "Mux Running", "An active mux cannot be removed individually — use Cancel All to stop it.")
+        elif kind == "enc_wait":
+            self.queue_manager.remove_pending_encode_job(str(arg1))
+        elif kind == "enc_active":
+            self.queue_manager.cancel_current_encode()
+        self._refresh_jobs_tab()
+
+    def _on_jobs_open_output_folder(self) -> None:
+        row = self.jobs_done_table.currentRow()
+        if row < 0:
+            return
+        cell = self.jobs_done_table.item(row, 0)
+        meta = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+        dest_dir = meta[0] if isinstance(meta, tuple) and meta else ""
+        if not dest_dir or not Path(dest_dir).exists():
+            QMessageBox.information(self, "Folder Not Found", "No existing output folder is associated with the selected row.")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(dest_dir))
+
+    def _on_jobs_load_staging(self) -> None:
+        row = self.jobs_done_table.currentRow()
+        if row < 0:
+            return
+        cell = self.jobs_done_table.item(row, 0)
+        meta = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+        staging_p = meta[1] if isinstance(meta, tuple) and len(meta) > 1 else ""
+        if not staging_p or not Path(staging_p).is_file():
+            QMessageBox.information(self, "No Staging MKV", "The selected row has no preserved staging .mkv file.")
+            return
+        self.load_existing_mkv(staging_p)
 
     def _cancel_active_work(self) -> None:
         self.append_log("[ui] Cancelling all active drives and queued post-processing...")
@@ -4888,6 +5553,7 @@ class MainWindow(QMainWindow):
             roles=dict(self.title_roles),
             extra_types=dict(self.title_extra_types),
             extra_names=dict(self.title_extra_names),
+            compress_ids=set(self.title_compress_ids),
             series_title=self.series_edit.text().strip(),
             season=self.season_spin.value(),
             start_ep=self.start_ep_spin.value(),
@@ -4904,6 +5570,7 @@ class MainWindow(QMainWindow):
     def _clear_mode_a_view(self) -> None:
         self.disc_titles = []
         self.title_checked_ids.clear()
+        self.title_compress_ids.clear()
         self.title_roles.clear()
         self.title_extra_types.clear()
         self.title_extra_names.clear()
@@ -4917,11 +5584,13 @@ class MainWindow(QMainWindow):
         self._sync_override_chip()
         self._update_empty_hint()
         self._update_extra_columns_visibility()
+        self._update_selected_totals()
         self._update_mode_a_preview()
 
     def _restore_drive_state(self, state: DriveScanState, is_fresh: bool = False) -> None:
         self.disc_titles = list(state.titles)
         self.title_checked_ids = set(state.checked_ids)
+        self.title_compress_ids = set(state.compress_ids)
         self.title_roles = dict(state.roles)
         self.title_extra_types = dict(state.extra_types)
         self.title_extra_names = dict(state.extra_names)
@@ -5048,23 +5717,44 @@ class MainWindow(QMainWindow):
             self._auto_select_titles()
         self._update_mode_a_preview()
 
+    def _resolve_target_library_for_profile(self, profile: PublisherProfile, current_lib_name: str) -> Optional[str]:
+        """Return the matching library name when a profile requires a Movie or TV library switch."""
+        libs = self.config.library_destinations()
+        if not libs:
+            return None
+        if profile.default_library:
+            for lib in libs:
+                if lib.name.lower() == profile.default_library.lower():
+                    return lib.name
+        cur_lib = self._get_library(current_lib_name)
+        if profile.title_strategy == "feature_preferred" and cur_lib.kind != "Movie":
+            movie_lib = next((l for l in libs if l.kind == "Movie"), None)
+            if movie_lib:
+                return movie_lib.name
+        elif profile.title_strategy in ("episodes_preferred", "mega_preferred") and cur_lib.kind == "Movie":
+            tv_lib = next((l for l in libs if l.kind == "TV"), None)
+            if tv_lib:
+                return tv_lib.name
+        return None
+
     def _on_profile_changed(self, name: str) -> None:
         profile = self.profile_manager.get(name)
-        if not self._syncing_profile_lib and profile.default_library:
-            if any(l.lower() == profile.default_library.lower() for l in self.config.library_names()):
-                target_lib = self.config.get_library(profile.default_library).name
-                if self.library_mode_combo.currentText() != target_lib:
-                    self._syncing_profile_lib = True
-                    try:
-                        self.library_mode_combo.setCurrentText(target_lib)
-                        self._apply_mode_a_visibility()
-                    finally:
-                        self._syncing_profile_lib = False
+        if not self._syncing_profile_lib:
+            target_lib = self._resolve_target_library_for_profile(profile, self.library_mode_combo.currentText())
+            if target_lib and self.library_mode_combo.currentText() != target_lib:
+                self._syncing_profile_lib = True
+                try:
+                    self.library_mode_combo.setCurrentText(target_lib)
+                    self._apply_mode_a_visibility()
+                finally:
+                    self._syncing_profile_lib = False
+        self.manual_review_cb.blockSignals(True)
+        self.manual_review_cb.setChecked(bool(profile.always_manual_review))
+        self.manual_review_cb.blockSignals(False)
         self._save_ui_prefs()
         self._refresh_tool_warnings()
         self._update_profile_summary()
-        if profile.always_manual_review and not self.manual_review_cb.isChecked():
-            self.manual_review_cb.setChecked(True)
+        self._sync_direct_rip_availability()
         if self.disc_titles:
             self._reset_title_roles_for_mode()
             self._auto_select_titles()
@@ -5218,6 +5908,9 @@ class MainWindow(QMainWindow):
         self.fetch_eps_btn.setEnabled(True)
         self.mode_b_fetch_btn.setText("Fetch Ep Titles")
         self.mode_b_fetch_btn.setEnabled(True)
+        if hasattr(self, "rename_lookup_tv_btn"):
+            self.rename_lookup_tv_btn.setText("Lookup Episodes")
+            self.rename_lookup_tv_btn.setEnabled(True)
         self.start_btn.setEnabled(True)
 
     def _offer_custom_search_fallback(self, title: str, message: str, target_mode: str) -> None:
@@ -5237,9 +5930,19 @@ class MainWindow(QMainWindow):
 
     def _open_custom_search(self, target_mode: str) -> None:
         is_b = target_mode == "mode_b"
-        init_query = self.mode_b_series_edit.text().strip() if is_b else self.series_edit.text().strip()
-        init_season = self.mode_b_season_spin.value() if is_b else self.season_spin.value()
-        init_start_ep = max(1, self.mode_b_start_ep_spin.value() if is_b else self.start_ep_spin.value())
+        is_ren = target_mode == "rename"
+        if is_ren:
+            init_query = self.rename_series_edit.text().strip()
+            init_season = self.rename_season_spin.value()
+            init_start_ep = max(1, self.rename_start_ep_spin.value())
+        elif is_b:
+            init_query = self.mode_b_series_edit.text().strip()
+            init_season = self.mode_b_season_spin.value()
+            init_start_ep = max(1, self.mode_b_start_ep_spin.value())
+        else:
+            init_query = self.series_edit.text().strip()
+            init_season = self.season_spin.value()
+            init_start_ep = max(1, self.start_ep_spin.value())
         dlg = CustomSearchDialog(
             self.config,
             initial_query=init_query,
@@ -5250,7 +5953,15 @@ class MainWindow(QMainWindow):
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        if is_b:
+        if is_ren:
+            self.rename_series_edit.setText(dlg.selected_series_title)
+            self.rename_season_spin.setValue(dlg.selected_season)
+            self._rename_episode_titles = dict(dlg.fetched_episodes)
+            self.process_status_label.setText(
+                f"[Batch Rename] Loaded {len(dlg.fetched_episodes)} episode title(s) from {dlg.selected_provider}."
+            )
+            self._refresh_rename_preview()
+        elif is_b:
             self.mode_b_series_edit.setText(dlg.selected_series_title)
             self.mode_b_season_spin.setValue(dlg.selected_season)
             self.mode_b_episode_titles = dict(dlg.fetched_episodes)
@@ -5275,7 +5986,11 @@ class MainWindow(QMainWindow):
         if self._meta_fetch_active:
             return
         self._meta_target_mode = target_mode
-        if target_mode == "mode_b":
+        if target_mode == "rename":
+            query = self.rename_series_edit.text().strip()
+            season = self.rename_season_spin.value()
+            btn = self.rename_lookup_tv_btn
+        elif target_mode == "mode_b":
             query = self.mode_b_series_edit.text().strip()
             season = self.mode_b_season_spin.value()
             btn = self.mode_b_fetch_btn
@@ -5294,7 +6009,7 @@ class MainWindow(QMainWindow):
         self._meta_fetch_active = True
         btn.setText("Fetching...")
         btn.setEnabled(False)
-        if target_mode != "mode_b":
+        if target_mode == "mode_a":
             self.start_btn.setEnabled(False)
 
         self._meta_worker = MetadataLookupWorker(
@@ -5332,20 +6047,30 @@ class MainWindow(QMainWindow):
             chosen = shows[labels.index(picked)]
 
         is_b = self._meta_target_mode == "mode_b"
-        title_edit = self.mode_b_series_edit if is_b else self.series_edit
-        season_spin = self.mode_b_season_spin if is_b else self.season_spin
-        btn = self.mode_b_fetch_btn if is_b else self.fetch_eps_btn
+        is_ren = self._meta_target_mode == "rename"
+        if is_ren:
+            title_edit = self.rename_series_edit
+            season_spin = self.rename_season_spin
+            btn = self.rename_lookup_tv_btn
+        elif is_b:
+            title_edit = self.mode_b_series_edit
+            season_spin = self.mode_b_season_spin
+            btn = self.mode_b_fetch_btn
+        else:
+            title_edit = self.series_edit
+            season_spin = self.season_spin
+            btn = self.fetch_eps_btn
 
         self.append_log(
             f"[meta] {chosen.provider} returned {len(shows)} show match(es); selected '{chosen.title}' (ID {chosen.show_id})."
         )
         title_edit.setText(chosen.title)
-        if not is_b:
+        if not is_b and not is_ren:
             self._auto_suggest_start_episode()
         self.process_status_label.setText(f"Fetching Season {season_spin.value()} episodes for {chosen.title}...")
         btn.setText("Fetching...")
         btn.setEnabled(False)
-        if not is_b:
+        if not is_b and not is_ren:
             self.start_btn.setEnabled(False)
 
         self._meta_worker = MetadataLookupWorker(
@@ -5364,11 +6089,35 @@ class MainWindow(QMainWindow):
     def _on_episodes_fetched(self, episodes: dict[int, str]) -> None:
         self._finish_meta_fetch()
         is_b = self._meta_target_mode == "mode_b"
-        season_num = self.mode_b_season_spin.value() if is_b else self.season_spin.value()
+        is_ren = self._meta_target_mode == "rename"
+        season_num = (
+            self.rename_season_spin.value()
+            if is_ren
+            else (self.mode_b_season_spin.value() if is_b else self.season_spin.value())
+        )
         self.append_log(
             f"[meta] {self.config.metadata_provider} returned {len(episodes)} episode title(s) for Season {season_num}."
         )
-        if is_b:
+        if is_ren:
+            self._rename_episode_titles = dict(episodes)
+            self.process_status_label.setText(f"[Batch Rename] Loaded {len(episodes)} episode title(s).")
+            if not episodes:
+                self._offer_custom_search_fallback(
+                    "No Episode Titles Found",
+                    f"{self.config.metadata_provider} returned 0 episode titles for Season {season_num}.",
+                    "rename",
+                )
+            elif are_placeholder_episode_titles(episodes):
+                self.append_log(
+                    f"[meta-warn] {self.config.metadata_provider} returned placeholder episode titles ('Episode 1', 'Episode 2', ...)."
+                )
+                self._offer_custom_search_fallback(
+                    "Placeholder Episode Titles Returned",
+                    f"{self.config.metadata_provider} returned generic placeholder titles ('Episode 1', 'Episode 2', ...) for Season {season_num}.",
+                    "rename",
+                )
+            self._refresh_rename_preview()
+        elif is_b:
             self.mode_b_episode_titles = dict(episodes)
             self.process_status_label.setText(f"[Mode B] Loaded {len(episodes)} episode title(s).")
             if not episodes:
@@ -5422,7 +6171,10 @@ class MainWindow(QMainWindow):
 
     def _start_movie_lookup(self, target_mode: str) -> None:
         self._meta_target_mode = target_mode
-        if target_mode == "mode_b":
+        if target_mode == "rename":
+            query = self.rename_series_edit.text().strip()
+            btn = self.rename_lookup_imdb_btn
+        elif target_mode == "mode_b":
             query = self.mode_b_series_edit.text().strip()
             btn = self.mode_b_lookup_imdb_btn
         else:
@@ -5458,7 +6210,14 @@ class MainWindow(QMainWindow):
                 return
             chosen = movies[labels.index(picked)]
 
-        if self._meta_target_mode == "mode_b":
+        if self._meta_target_mode == "rename":
+            self.rename_series_edit.setText(chosen.title)
+            if chosen.year:
+                self.rename_year_edit.setText(chosen.year)
+            if chosen.imdb_id:
+                self.rename_imdb_edit.setText(chosen.imdb_id)
+            self._refresh_rename_preview()
+        elif self._meta_target_mode == "mode_b":
             self.mode_b_series_edit.setText(chosen.title)
             if chosen.year:
                 self.mode_b_year_edit.setText(chosen.year)
@@ -5495,13 +6254,13 @@ class MainWindow(QMainWindow):
     def _ensure_makemkv_exists(self) -> bool:
         if _safe_is_file(self.config.makemkv_path):
             return True
-        QMessageBox.warning(self, "MakeMKV Not Found", f"makemkvcon64.exe not found at:\n{self.config.makemkv_path}\n\nOpen Settings to configure.")
+        QMessageBox.warning(self, "MakeMKV Not Found", f"{_MAKEMKV_EXE_LABEL} not found at:\n{self.config.makemkv_path}\n\nOpen Settings to configure.")
         return False
 
     def _ensure_mkvmerge_exists(self) -> bool:
         if _safe_is_file(self.config.mkvmerge_path):
             return True
-        QMessageBox.warning(self, "MKVToolNix Not Found", f"mkvmerge.exe not found at:\n{self.config.mkvmerge_path}\n\nOpen Settings to configure.")
+        QMessageBox.warning(self, "MKVToolNix Not Found", f"{_MKVMERGE_EXE_LABEL} not found at:\n{self.config.mkvmerge_path}\n\nOpen Settings to configure.")
         return False
 
     def _show_scan_bar(self, message: str, determinate: bool = False, pct: int = 0) -> None:
@@ -5714,9 +6473,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Drive Busy", f"{disc_spec} is currently ripping a disc. Pick an idle drive.")
             return
 
-        # Duplicate Scan Guard: only prompt if this drive currently has a cached scan loaded
-        if prompt_duplicate and disc_spec in self.drive_states:
-            prev_name = self.drive_states[disc_spec].disc_name or disc_spec
+        # Duplicate Scan Guard: only prompt if this drive currently has a non-empty cached scan loaded
+        cached_state = self.drive_states.get(disc_spec)
+        if prompt_duplicate and cached_state is not None and cached_state.titles:
+            prev_name = cached_state.disc_name or disc_spec
             ans = QMessageBox.question(
                 self,
                 "Already Scanned",
@@ -5731,7 +6491,7 @@ class MainWindow(QMainWindow):
         worker = DiscInfoWorker(
             self.config.makemkv_path,
             disc_spec,
-            directio=self.config.makemkv_directio,
+            directio=False,
             parent=self,
         )
         self._disc_workers[disc_spec] = worker
@@ -5748,6 +6508,13 @@ class MainWindow(QMainWindow):
         self._restore_scan_buttons()
         self._refresh_scan_bar()
 
+    def _default_compress_for_role(self, role: str) -> bool:
+        if self.auto_compress_all_cb.isChecked():
+            return True
+        if self.auto_compress_extras_cb.isChecked() and role == "Extra":
+            return True
+        return False
+
     def _default_role_for_title(self, title: DiscTitle) -> str:
         is_movie = self._is_movie_library(self.library_mode_combo.currentText())
         if title.duration_seconds > MEGA_TITLE_MIN_SECONDS:
@@ -5760,11 +6527,14 @@ class MainWindow(QMainWindow):
         self.title_roles.clear()
         self.title_extra_types.clear()
         self.title_extra_names.clear()
+        self.title_compress_ids.clear()
         extra_idx = 1
         for t in self.disc_titles:
             role = self._default_role_for_title(t)
             self.title_roles[t.title_id] = role
             self.title_extra_types[t.title_id] = "Featurettes"
+            if self._default_compress_for_role(role):
+                self.title_compress_ids.add(t.title_id)
             if role == "Extra":
                 self.title_extra_names[t.title_id] = f"Extra {extra_idx}"
                 extra_idx += 1
@@ -5772,7 +6542,10 @@ class MainWindow(QMainWindow):
                 self.title_extra_names[t.title_id] = f"Extra Title {t.title_id}"
 
     def _get_title_role(self, title: DiscTitle) -> str:
-        return self.title_roles.get(title.title_id, self._default_role_for_title(title))
+        role = self.title_roles.get(title.title_id, self._default_role_for_title(title))
+        if self._is_movie_library(self.library_mode_combo.currentText()) and role in ("Episode", "Multi-Episode"):
+            return "Extra"
+        return role
 
     def _build_scanned_drive_state(self, disc_spec: str, disc_name: str, titles: list[DiscTitle]) -> DriveScanState:
         lib = self._get_library(self.library_mode_combo.currentText())
@@ -5784,6 +6557,7 @@ class MainWindow(QMainWindow):
         roles: dict[int, str] = {}
         extra_types: dict[int, str] = {}
         extra_names: dict[int, str] = {}
+        compress_ids: set[int] = set()
         extra_idx = 1
         for t in titles:
             if t.duration_seconds > MEGA_TITLE_MIN_SECONDS:
@@ -5794,6 +6568,8 @@ class MainWindow(QMainWindow):
                 role = "Extra"
             roles[t.title_id] = role
             extra_types[t.title_id] = "Featurettes"
+            if self._default_compress_for_role(role):
+                compress_ids.add(t.title_id)
             if role == "Extra":
                 extra_names[t.title_id] = f"Extra {extra_idx}"
                 extra_idx += 1
@@ -5802,7 +6578,7 @@ class MainWindow(QMainWindow):
 
         selected_ids, should_pause = select_recommended_titles(titles, strategy=profile.title_strategy)
         checked_ids = set(selected_ids)
-        pause_chapters = bool(should_pause and profile.pause_chapters_for_mega)
+        pause_chapters = False if (is_movie or profile.title_strategy == "feature_preferred") else bool(should_pause and profile.pause_chapters_for_mega)
 
         parsed = parse_disc_label(disc_name)
         season_val = parsed.season if parsed.season is not None else 1
@@ -5854,6 +6630,7 @@ class MainWindow(QMainWindow):
             roles=roles,
             extra_types=extra_types,
             extra_names=extra_names,
+            compress_ids=compress_ids,
             series_title=series_title,
             season=season_val,
             start_ep=start_ep,
@@ -5868,6 +6645,20 @@ class MainWindow(QMainWindow):
         )
 
     def _on_disc_scanned(self, disc_spec: str, disc_name: str, titles: list[DiscTitle]) -> None:
+        if not titles:
+            self.drive_states.pop(disc_spec, None)
+            self._refresh_drive_combo_labels()
+            if self._active_drive_spec == disc_spec:
+                self._clear_mode_a_view()
+                self.disc_badge_label.setText(
+                    f"[{disc_spec}] Scan returned 0 titles — disc may not be ready or MakeMKV could not open it."
+                )
+                self.disc_badge_label.setVisible(True)
+            self.append_log(
+                f"[scan] [{disc_spec}] Scan returned 0 titles (not cached) — check that the disc is mounted and readable."
+            )
+            return
+
         for drv in self.discovered_drives:
             if drv.spec == disc_spec:
                 drv.disc_name = disc_name
@@ -5896,14 +6687,35 @@ class MainWindow(QMainWindow):
         self._restore_scan_buttons()
         self._refresh_scan_bar()
         prefix = f"[{disc_spec}] " if disc_spec else ""
+        if msg.startswith("XREVEAL_CONFLICT:"):
+            clean_msg = msg[len("XREVEAL_CONFLICT:") :].strip()
+            self.append_log(f"[error] {prefix}{clean_msg}")
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("On-the-Fly Decryption Conflict Detected")
+            box.setText(f"{prefix}{clean_msg}")
+            box.setInformativeText(
+                "Pause or disable Xreveal / AnyDVD for this drive, then click Retry Scan — or click Close to dismiss."
+            )
+            retry_btn = box.addButton("Retry Scan", QMessageBox.ButtonRole.AcceptRole) if disc_spec else None
+            box.addButton(QMessageBox.StandardButton.Close)
+            if retry_btn is not None:
+                box.setDefaultButton(retry_btn)
+            box.exec()
+            if retry_btn is not None and box.clickedButton() == retry_btn:
+                self._launch_disc_scan(disc_spec, prompt_duplicate=False)
+            return
         self.append_log(f"[error] {prefix}{msg}")
         QMessageBox.warning(self, "Scan Error", f"{prefix}{msg}")
 
     def _auto_select_titles(self) -> None:
         profile = self.profile_manager.get(self.profile_combo.currentText())
+        is_movie = self._is_movie_library(self.library_mode_combo.currentText())
         selected_ids, should_pause = select_recommended_titles(self.disc_titles, strategy=profile.title_strategy)
         self.title_checked_ids = set(selected_ids)
-        self.pause_chapters_cb.setChecked(should_pause and profile.pause_chapters_for_mega)
+        self.pause_chapters_cb.setChecked(
+            False if (is_movie or profile.title_strategy == "feature_preferred") else (should_pause and profile.pause_chapters_for_mega)
+        )
         self._populate_titles_table()
 
     def _set_all_titles_checked(self, checked: bool) -> None:
@@ -5915,6 +6727,9 @@ class MainWindow(QMainWindow):
         checked = [t for t in self.disc_titles if t.title_id in self.title_checked_ids]
         non_extras = [t for t in checked if self._get_title_role(t) != "Extra"]
         profile = self.profile_manager.get(self.profile_combo.currentText())
+        if self._is_movie_library(self.library_mode_combo.currentText()) or profile.title_strategy == "feature_preferred":
+            self.pause_chapters_cb.setChecked(False)
+            return
         if any(self._get_title_role(t) == "Multi-Episode" for t in non_extras):
             self.pause_chapters_cb.setChecked(profile.pause_chapters_for_mega)
         elif non_extras:
@@ -5929,8 +6744,27 @@ class MainWindow(QMainWindow):
             for t in self.disc_titles
         )
         show = self.show_extras_cols_cb.isChecked() or has_checked_extra
-        self.titles_table.setColumnHidden(3, not show)
         self.titles_table.setColumnHidden(4, not show)
+        self.titles_table.setColumnHidden(5, not show)
+        show_compress = _safe_is_file(self.config.handbrake_path) or bool(self.title_compress_ids)
+        self.titles_table.setColumnHidden(1, not show_compress)
+
+    def _update_selected_totals(self) -> None:
+        if not hasattr(self, "selected_totals_label"):
+            return
+        selected = [t for t in self.disc_titles if t.title_id in self.title_checked_ids]
+        if not selected:
+            self.selected_totals_label.setText("Selected: 0 titles")
+            return
+        total_sec = sum(max(0, t.duration_seconds) for t in selected)
+        total_gb = sum(max(0.0, t.size_gb) for t in selected)
+        hrs, rem = divmod(total_sec, 3600)
+        mins = rem // 60
+        dur_txt = f"{hrs}h {mins:02d}m" if hrs else f"{mins}m"
+        comp_n = sum(1 for t in selected if t.title_id in self.title_compress_ids)
+        comp_txt = f" • {comp_n} compress" if comp_n else ""
+        noun = "title" if len(selected) == 1 else "titles"
+        self.selected_totals_label.setText(f"Selected: {len(selected)} {noun} • {dur_txt} • {total_gb:.1f} GB{comp_txt}")
 
     def _on_title_role_changed(self, title_id: int, new_role: str) -> None:
         if self._updating_tables:
@@ -5938,6 +6772,16 @@ class MainWindow(QMainWindow):
         self.title_roles[title_id] = new_role
         if new_role == "Extra":
             self.title_checked_ids.add(title_id)
+            if self.auto_compress_extras_cb.isChecked():
+                self.title_compress_ids.add(title_id)
+        elif new_role == "Feature Film":
+            # A disc with a Feature Film should never tag other titles as TV Episodes
+            for t in self.disc_titles:
+                if t.title_id != title_id and self.title_roles.get(t.title_id) in ("Episode", "Multi-Episode"):
+                    self.title_roles[t.title_id] = "Extra"
+                    self.title_extra_types.setdefault(t.title_id, "Featurettes")
+                    if self.auto_compress_extras_cb.isChecked():
+                        self.title_compress_ids.add(t.title_id)
         self._update_pause_checkbox_from_selection()
         self._populate_titles_table()
 
@@ -5982,6 +6826,7 @@ class MainWindow(QMainWindow):
 
             for row, t in enumerate(self.disc_titles):
                 checked = t.title_id in self.title_checked_ids
+                compress_on = t.title_id in self.title_compress_ids
                 role = self._get_title_role(t)
                 extra_type = self.title_extra_types.get(t.title_id, "Featurettes")
                 extra_name = self.title_extra_names.get(t.title_id, f"Extra Title {t.title_id}")
@@ -5993,42 +6838,52 @@ class MainWindow(QMainWindow):
                 keep_item.setData(Qt.ItemDataRole.UserRole, t.title_id)
                 self.titles_table.setItem(row, 0, keep_item)
 
+                comp_item = QTableWidgetItem()
+                comp_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                comp_item.setCheckState(Qt.CheckState.Checked if compress_on else Qt.CheckState.Unchecked)
+                comp_item.setData(Qt.ItemDataRole.UserRole, t.title_id)
+                self.titles_table.setItem(row, 1, comp_item)
+
                 tid_item = QTableWidgetItem(f"{t.title_id}")
                 tid_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                self.titles_table.setItem(row, 1, tid_item)
+                self.titles_table.setItem(row, 2, tid_item)
 
                 role_combo = QComboBox()
-                role_combo.addItems(["Episode", "Multi-Episode", "Feature Film", "Extra"])
+                role_choices = ["Feature Film", "Extra"] if is_movie_mode else ["Episode", "Multi-Episode", "Feature Film", "Extra"]
+                role_combo.addItems(role_choices)
+                if role not in role_choices:
+                    role = "Extra"
+                    self.title_roles[t.title_id] = role
                 role_combo.setCurrentText(role)
                 role_combo.currentTextChanged.connect(lambda val, tid=t.title_id: self._on_title_role_changed(tid, val))
-                self.titles_table.setCellWidget(row, 2, role_combo)
+                self.titles_table.setCellWidget(row, 3, role_combo)
 
                 if is_extra:
                     type_combo = QComboBox()
                     type_combo.addItems(list(PLEX_EXTRA_TYPES))
                     type_combo.setCurrentText(extra_type)
                     type_combo.currentTextChanged.connect(lambda val, tid=t.title_id: self._on_title_extra_type_changed(tid, val))
-                    self.titles_table.setCellWidget(row, 3, type_combo)
+                    self.titles_table.setCellWidget(row, 4, type_combo)
 
                     name_item = QTableWidgetItem(extra_name)
                     name_item.setData(Qt.ItemDataRole.UserRole, t.title_id)
                     name_item.setFlags(Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                    self.titles_table.setItem(row, 4, name_item)
+                    self.titles_table.setItem(row, 5, name_item)
                 else:
-                    self.titles_table.removeCellWidget(row, 3)
+                    self.titles_table.removeCellWidget(row, 4)
                     blank_type = QTableWidgetItem("")
                     blank_type.setFlags(Qt.ItemFlag.ItemIsSelectable)
-                    self.titles_table.setItem(row, 3, blank_type)
+                    self.titles_table.setItem(row, 4, blank_type)
                     blank_name = QTableWidgetItem("")
                     blank_name.setFlags(Qt.ItemFlag.ItemIsSelectable)
-                    self.titles_table.setItem(row, 4, blank_name)
+                    self.titles_table.setItem(row, 5, blank_name)
 
                 for col, text in (
-                    (5, f"{t.chapter_count}"),
-                    (6, t.duration_str),
-                    (7, f"{t.size_gb:.2f}"),
-                    (8, t.audio_summary()),
-                    (9, t.subtitle_summary()),
+                    (6, f"{t.chapter_count}"),
+                    (7, t.duration_str),
+                    (8, f"{t.size_gb:.2f}"),
+                    (9, t.audio_summary()),
+                    (10, t.subtitle_summary()),
                 ):
                     it = QTableWidgetItem(text)
                     it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -6055,14 +6910,15 @@ class MainWindow(QMainWindow):
                     assigned = "—"
                 out_item = QTableWidgetItem(assigned)
                 out_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                self.titles_table.setItem(row, 10, out_item)
+                self.titles_table.setItem(row, 11, out_item)
 
             self.titles_table.resizeColumnsToContents()
-            self.titles_table.horizontalHeader().setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+            self.titles_table.horizontalHeader().setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
         finally:
             self._updating_tables = False
         self._update_empty_hint()
         self._update_extra_columns_visibility()
+        self._update_selected_totals()
         self._update_mode_a_preview()
 
     def _on_title_item_changed(self, item: QTableWidgetItem) -> None:
@@ -6078,7 +6934,13 @@ class MainWindow(QMainWindow):
                 self.title_checked_ids.discard(int(tid))
             self._update_pause_checkbox_from_selection()
             self._populate_titles_table()
-        elif item.column() == 4:
+        elif item.column() == 1:
+            if item.checkState() == Qt.CheckState.Checked:
+                self.title_compress_ids.add(int(tid))
+            else:
+                self.title_compress_ids.discard(int(tid))
+            self._update_selected_totals()
+        elif item.column() == 5:
             self.title_extra_names[int(tid)] = item.text().strip()
             self._populate_titles_table()
 
@@ -6166,8 +7028,8 @@ class MainWindow(QMainWindow):
         if self.pcm_to_flac_cb.isChecked() and not _safe_is_file(self.config.ffmpeg_path):
             QMessageBox.warning(
                 self,
-                "ffmpeg.exe Not Configured",
-                "PCM -> FLAC is enabled, but ffmpeg.exe was not found.\nOpen Settings to configure ffmpeg.exe or uncheck PCM -> FLAC.",
+                f"{_FFMPEG_EXE_LABEL} Not Configured",
+                f"PCM -> FLAC is enabled, but {_FFMPEG_EXE_LABEL} was not found.\nOpen Settings to configure {_FFMPEG_EXE_LABEL} or uncheck PCM -> FLAC.",
             )
             return
 
@@ -6199,6 +7061,73 @@ class MainWindow(QMainWindow):
 
         ep_count = sum(1 for t in checked_titles if self._get_title_role(t) == "Episode")
         has_multi = any(self._get_title_role(t) == "Multi-Episode" for t in checked_titles)
+        if not is_movie_lib and profile.title_strategy == "feature_preferred":
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Movie Profile with TV Library Selected")
+            box.setText(
+                f"Active profile <b>{profile.name}</b> is a Movie profile, but destination library "
+                f"<b>{lib.name}</b> is a TV library."
+            )
+            box.setInformativeText("Switch to a Movie library so the feature film is not split or named like TV episodes.")
+            cancel_btn = box.addButton("Cancel & Switch Library", QMessageBox.ButtonRole.RejectRole)
+            proceed_btn = box.addButton("Queue Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(cancel_btn)
+            box.exec()
+            if box.clickedButton() != proceed_btn:
+                return
+
+        if any(t.title_id in self.title_compress_ids for t in checked_titles) and not _safe_is_file(self.config.handbrake_path):
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle(f"{_HANDBRAKE_EXE_LABEL} Not Configured")
+            box.setText(f"One or more selected titles are marked for compression, but {_HANDBRAKE_EXE_LABEL} is not configured in Settings.")
+            box.setInformativeText(f"Configure {_HANDBRAKE_EXE_LABEL} now, or continue to keep lossless files without compressing.")
+            open_btn = box.addButton("Open Settings...", QMessageBox.ButtonRole.ActionRole)
+            proceed_btn = box.addButton("Queue Lossless Anyway", QMessageBox.ButtonRole.AcceptRole)
+            cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(open_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == open_btn:
+                self._open_settings()
+                return
+            if clicked != proceed_btn:
+                return
+
+        # Pre-rip free-space check (silent unless staging or output free space is tighter than selected titles)
+        direct_rip_on = self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()
+        needed_bytes = sum(max(0, t.size_bytes) for t in checked_titles)
+        if needed_bytes > 0:
+            low_warnings: list[str] = []
+            targets = [("Output", main_out_dir)] if direct_rip_on else [("Staging", Path(self.config.staging_dir)), ("Output", main_out_dir)]
+            for label, target_path in targets:
+                try:
+                    probe = target_path
+                    while not probe.exists() and probe.parent != probe:
+                        probe = probe.parent
+                    if probe.exists():
+                        free_bytes = shutil.disk_usage(probe).free
+                        if free_bytes < int(needed_bytes * 1.05):
+                            low_warnings.append(
+                                f"• {label} ({probe}): {free_bytes / (1024 ** 3):.1f} GB free, "
+                                f"need ~{needed_bytes / (1024 ** 3):.1f} GB"
+                            )
+                except OSError:
+                    continue
+            if low_warnings:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Low Disk Space Warning")
+                box.setText("Available free space looks tight for the selected titles:\n\n" + "\n".join(low_warnings))
+                box.setInformativeText("Free up space or deselect some titles before ripping?")
+                cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+                proceed_btn = box.addButton("Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
+                box.setDefaultButton(cancel_btn)
+                box.exec()
+                if box.clickedButton() != proceed_btn:
+                    return
+
         if not self._confirm_missing_metadata_before_queue(lib_mode, series, checked_titles):
             return
 
@@ -6273,6 +7202,7 @@ class MainWindow(QMainWindow):
                     self._save_ui_prefs()
 
         self._renumber_auto_extras()
+        self._save_current_drive_state(disc_spec)
         jobs: list[ModeAJob] = []
         ep_cursor = start_ep
         for t in checked_titles:
@@ -6286,6 +7216,7 @@ class MainWindow(QMainWindow):
                     role=role,
                     extra_type=etype,
                     extra_name=ename,
+                    compress=(t.title_id in self.title_compress_ids),
                 )
             )
             if role == "Episode":
@@ -6330,11 +7261,12 @@ class MainWindow(QMainWindow):
             mkvmerge_exe=self.config.mkvmerge_path,
             ffmpeg_exe=self.config.ffmpeg_path,
             makemkv_profile_path=self.config.makemkv_profile_path,
-            makemkv_directio=self.config.makemkv_directio,
+            makemkv_directio=False,
             staging_dir=Path(self.config.staging_dir),
             auto_eject=self.auto_eject_cb.isChecked(),
             library_mode=lib_mode,
             library_kind=lib.kind,
+            direct_rip=(self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()),
             media_server=self.config.media_server_format,
             series_title=series or "Untitled",
             season=season,
@@ -6346,7 +7278,7 @@ class MainWindow(QMainWindow):
             profile=profile,
             keep_signs_and_songs=self.keep_signs_cb.isChecked(),
             force_manual_review=self.manual_review_cb.isChecked(),
-            pause_chapters_on_multi=self.pause_chapters_cb.isChecked(),
+            pause_chapters_on_multi=False if (is_movie_lib or profile.title_strategy == "feature_preferred") else self.pause_chapters_cb.isChecked(),
             convert_pcm_to_flac=self.pcm_to_flac_cb.isChecked(),
             jobs=jobs,
         )
@@ -6401,9 +7333,15 @@ class MainWindow(QMainWindow):
 
         _, waiting, _ = self.queue_manager.snapshot_queue()
         reason_text = " • ".join(reasons)
+        is_extra = item is not None and item.role == "Extra"
+        is_movie = item is not None and item.is_movie_library and not is_extra
+        is_multi = (
+            bool(suggested_splits)
+            or (item is not None and item.role == "Multi-Episode")
+            or (item is None and (inspection.duration_ns / 1_000_000_000) >= MEGA_TITLE_MIN_SECONDS)
+        )
+
         if item is not None:
-            is_extra = item.role == "Extra"
-            is_movie = item.is_movie_library and not is_extra
             if is_extra:
                 target_hdr = f"{self._review_title} — Extra: {item.extra_type} / {item.extra_name}"
                 dest_disp = str(item.extras_output_dir)
@@ -6411,8 +7349,11 @@ class MainWindow(QMainWindow):
                 yr = f" ({item.movie_year})" if item.movie_year else ""
                 target_hdr = f"{self._review_title}{yr}  [Movie]"
                 dest_disp = str(item.main_output_dir)
-            else:
+            elif is_multi:
                 target_hdr = f"{self._review_title} — Season {item.season:02d} (starting S{item.season:02d}E{target_episode:02d})"
+                dest_disp = str(item.main_output_dir)
+            else:
+                target_hdr = f"{self._review_title} — S{item.season:02d}E{target_episode:02d}"
                 dest_disp = str(item.main_output_dir)
             src_tag = f"{item.disc_spec} ({item.device_path})" if item.disc_spec else item.title_label
             ch_count = len(inspection.chapters)
@@ -6431,11 +7372,36 @@ class MainWindow(QMainWindow):
                     f"Apply these track choices to remaining episodes from {drv_label} ({self._review_title})"
                 )
         else:
+            ep_tag = (
+                f"(starting S{self._review_season:02d}E{target_episode:02d})"
+                if is_multi
+                else f"(S{self._review_season:02d}E{target_episode:02d})"
+            )
             self.review_banner_label.setText(
-                f"Review Required for {title_label} (starting S{self._review_season:02d}E{target_episode:02d}): {reason_text}"
+                f"Review Required for {title_label} {ep_tag}: {reason_text}"
             )
             self.apply_review_to_disc_cb.setVisible(True)
             self.apply_review_to_disc_cb.setText("Apply track choices to remaining matching titles on this disc")
+
+        if is_multi:
+            self.review_tip_label.setText(
+                "Tip: Pick tracks to keep & set Default/Forced on the left, adjust chapter split points on the right, then click Approve & Continue."
+            )
+            self.review_chapters_toggle_btn.blockSignals(True)
+            self.review_chapters_toggle_btn.setChecked(True)
+            self.review_chapters_toggle_btn.setVisible(False)
+            self.review_chapters_toggle_btn.blockSignals(False)
+            self.review_chapter_widget.setVisible(True)
+        else:
+            self.review_tip_label.setText(
+                "Tip: Pick tracks to keep & set Default/Forced below, then click Approve & Continue. No chapter splits scheduled — single file output."
+            )
+            self.review_chapters_toggle_btn.blockSignals(True)
+            self.review_chapters_toggle_btn.setChecked(False)
+            self.review_chapters_toggle_btn.setText("Chapters / Trim End (Optional) ▸")
+            self.review_chapters_toggle_btn.setVisible(True)
+            self.review_chapters_toggle_btn.blockSignals(False)
+            self.review_chapter_widget.setVisible(False)
 
         self.apply_review_to_disc_cb.setChecked(False)
         self.review_idle_label.setVisible(False)
@@ -6443,8 +7409,15 @@ class MainWindow(QMainWindow):
         self.mode_tabs.setTabText(1, "2. Review Queue (1)")
         self.mode_tabs.setCurrentIndex(1)
         self._refresh_rip_footer()
+        self._play_notification_sound("review")
         self.raise_()
         self.activateWindow()
+
+    def _on_review_chapters_toggled(self, checked: bool) -> None:
+        self.review_chapter_widget.setVisible(checked)
+        self.review_chapters_toggle_btn.setText(
+            "Hide Chapters / Trim End ▾" if checked else "Chapters / Trim End (Optional) ▸"
+        )
 
     def _reapply_review_triage(self) -> None:
         if self._review_inspection is None:
@@ -6467,7 +7440,16 @@ class MainWindow(QMainWindow):
 
     def _clear_review_banner(self) -> None:
         self.review_banner.setVisible(False)
+        self.review_banner_label.clear()
+        self.review_chapters_toggle_btn.blockSignals(True)
+        self.review_chapters_toggle_btn.setChecked(False)
+        self.review_chapters_toggle_btn.setVisible(False)
+        self.review_chapters_toggle_btn.blockSignals(False)
+        self.review_chapter_widget.setVisible(True)
         self.review_idle_label.setVisible(True)
+        self.review_track_widget.clear()
+        self.review_chapter_widget.clear()
+        self._review_inspection = None
         self._review_active = False
         self._review_item = None
         self.mode_tabs.setTabText(1, "2. Review Queue")
@@ -6502,7 +7484,7 @@ class MainWindow(QMainWindow):
     def load_existing_mkv(self, mkv_path: str) -> None:
         if not self._ensure_mkvmerge_exists():
             return
-        self.mode_tabs.setCurrentIndex(2)
+        self.mode_tabs.setCurrentIndex(self.TAB_EXISTING)
         self.drop_zone.set_selected_file(mkv_path)
         self.mode_b_summary_label.setText(f"Inspecting {Path(mkv_path).name}...")
         self.process_status_label.setText(f"[Mode B] Inspecting {Path(mkv_path).name}...")
@@ -6518,6 +7500,70 @@ class MainWindow(QMainWindow):
 
     def _on_mode_b_inspected(self, inspection: MkvInspection) -> None:
         self.mode_b_inspection = inspection
+
+        # Restore original rip job context (library, profile, Movie/Extra role, naming) if staged by RipDeck
+        restored_meta = read_staging_job_meta(inspection.file_path)
+        meta_note = ""
+        if restored_meta:
+            b_widgets = (
+                self.mode_b_library_combo,
+                self.mode_b_profile_combo,
+                self.mode_b_series_edit,
+                self.mode_b_season_spin,
+                self.mode_b_start_ep_spin,
+                self.mode_b_year_edit,
+                self.mode_b_imdb_edit,
+                self.mode_b_extra_cb,
+                self.mode_b_extra_type_combo,
+                self.mode_b_extra_name_edit,
+            )
+            for w in b_widgets:
+                w.blockSignals(True)
+            try:
+                lib_name = str(restored_meta.get("library_mode") or "").strip()
+                if lib_name:
+                    resolved_lib = self.config.get_library(lib_name).name
+                    if self.mode_b_library_combo.findText(resolved_lib) >= 0:
+                        self.mode_b_library_combo.setCurrentText(resolved_lib)
+                prof_name = str(restored_meta.get("profile_name") or "").strip()
+                if prof_name and self.mode_b_profile_combo.findText(prof_name) >= 0:
+                    self.mode_b_profile_combo.setCurrentText(prof_name)
+                series_t = str(restored_meta.get("series_title") or "").strip()
+                if series_t:
+                    self.mode_b_series_edit.setText(series_t)
+                if restored_meta.get("season") is not None:
+                    self.mode_b_season_spin.setValue(max(0, min(99, int(restored_meta["season"]))))
+                if restored_meta.get("start_episode") is not None:
+                    self.mode_b_start_ep_spin.setValue(max(0, min(999, int(restored_meta["start_episode"]))))
+                self.mode_b_year_edit.setText(str(restored_meta.get("movie_year") or "").strip())
+                self.mode_b_imdb_edit.setText(str(restored_meta.get("imdb_id") or "").strip())
+
+                role = str(restored_meta.get("role") or "Episode")
+                is_extra_meta = role == "Extra"
+                self.mode_b_extra_cb.setChecked(is_extra_meta)
+                if is_extra_meta:
+                    ex_type = str(restored_meta.get("extra_type") or "Featurettes")
+                    if self.mode_b_extra_type_combo.findText(ex_type) >= 0:
+                        self.mode_b_extra_type_combo.setCurrentText(ex_type)
+                    self.mode_b_extra_name_edit.setText(str(restored_meta.get("extra_name") or "").strip())
+
+                raw_eps = restored_meta.get("episode_titles")
+                if isinstance(raw_eps, dict):
+                    self.mode_b_episode_titles = {
+                        int(k): str(v) for k, v in raw_eps.items() if str(k).isdigit()
+                    }
+            finally:
+                for w in b_widgets:
+                    w.blockSignals(False)
+            self._apply_mode_b_visibility()
+            role_disp = (
+                f"Extra: {self.mode_b_extra_type_combo.currentText()} / {self.mode_b_extra_name_edit.text() or 'Extra'}"
+                if self.mode_b_extra_cb.isChecked()
+                else str(restored_meta.get("role") or "Episode")
+            )
+            meta_note = f"  |  Restored original job ({self.mode_b_library_combo.currentText()}, {role_disp})"
+            self.append_log(f"[mode-b] Restored staged job_meta.json ({self.mode_b_library_combo.currentText()}, {role_disp}).")
+
         profile = self.profile_manager.get(self.mode_b_profile_combo.currentText())
         triage = triage_tracks(
             inspection.tracks,
@@ -6559,22 +7605,21 @@ class MainWindow(QMainWindow):
         drift_note = f"  |  Review flagged: {'; '.join(triage.drift_reasons)}" if triage.drift_detected else "  |  Track auto-triage clean."
         self.mode_b_summary_label.setText(
             f"Loaded {Path(inspection.file_path).name} — Runtime {dur_str}, "
-            f"{len(inspection.tracks)} tracks, {len(chapters)} chapters{drift_note}"
+            f"{len(inspection.tracks)} tracks, {len(chapters)} chapters{drift_note}{meta_note}"
         )
         self._update_mode_b_preview()
 
     def _on_mode_b_profile_changed(self, name: str) -> None:
         profile = self.profile_manager.get(name)
-        if not self._syncing_profile_lib and profile.default_library:
-            if any(l.lower() == profile.default_library.lower() for l in self.config.library_names()):
-                target_lib = self.config.get_library(profile.default_library).name
-                if self.mode_b_library_combo.currentText() != target_lib:
-                    self._syncing_profile_lib = True
-                    try:
-                        self.mode_b_library_combo.setCurrentText(target_lib)
-                        self._apply_mode_b_visibility()
-                    finally:
-                        self._syncing_profile_lib = False
+        if not self._syncing_profile_lib:
+            target_lib = self._resolve_target_library_for_profile(profile, self.mode_b_library_combo.currentText())
+            if target_lib and self.mode_b_library_combo.currentText() != target_lib:
+                self._syncing_profile_lib = True
+                try:
+                    self.mode_b_library_combo.setCurrentText(target_lib)
+                    self._apply_mode_b_visibility()
+                finally:
+                    self._syncing_profile_lib = False
         self._reapply_mode_b_triage()
         self._update_mode_b_preview()
 
@@ -6700,8 +7745,8 @@ class MainWindow(QMainWindow):
         if self.pcm_to_flac_cb.isChecked() and not _safe_is_file(self.config.ffmpeg_path):
             QMessageBox.warning(
                 self,
-                "ffmpeg.exe Not Configured",
-                "PCM -> FLAC is enabled, but ffmpeg.exe was not found.\nOpen Settings to configure ffmpeg.exe or uncheck PCM -> FLAC.",
+                f"{_FFMPEG_EXE_LABEL} Not Configured",
+                f"PCM -> FLAC is enabled, but {_FFMPEG_EXE_LABEL} was not found.\nOpen Settings to configure {_FFMPEG_EXE_LABEL} or uncheck PCM -> FLAC.",
             )
             return
         if self.mode_b_inspection is None or not Path(self.mode_b_inspection.file_path).is_file():
@@ -6741,6 +7786,7 @@ class MainWindow(QMainWindow):
             extra_name=self.mode_b_extra_name_edit.text().strip() or src.stem,
             library_mode=lib_mode,
             library_kind=lib.kind,
+            direct_rip=(self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()),
             media_server=self.config.media_server_format,
             series_title=series or "Untitled",
             season=self.mode_b_season_spin.value(),
@@ -6791,13 +7837,21 @@ class MainWindow(QMainWindow):
             cb.blockSignals(False)
         self._save_ui_prefs()
 
-        if checked and from_top:
+        if self.disc_titles:
+            self.title_compress_ids = {
+                t.title_id
+                for t in self.disc_titles
+                if self._default_compress_for_role(self._get_title_role(t))
+            }
+            self._populate_titles_table()
+
+        if checked:
             if not _safe_is_file(self.config.handbrake_path):
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Icon.Warning)
-                box.setWindowTitle("HandBrakeCLI.exe Not Configured")
-                box.setText("Auto-compression is enabled, but HandBrakeCLI.exe is not configured yet.")
-                box.setInformativeText("Open Settings to point to HandBrakeCLI.exe (or click Auto-Detect Tools).")
+                box.setWindowTitle(f"{_HANDBRAKE_EXE_LABEL} Not Configured")
+                box.setText(f"Auto-compression is enabled, but {_HANDBRAKE_EXE_LABEL} is not configured yet.")
+                box.setInformativeText(f"Open Settings to point to {_HANDBRAKE_EXE_LABEL} (or click Auto-Detect Tools).")
                 open_btn = box.addButton("Open Settings...", QMessageBox.ButtonRole.AcceptRole)
                 box.addButton(QMessageBox.StandardButton.Ok)
                 box.exec()
@@ -6805,7 +7859,7 @@ class MainWindow(QMainWindow):
                     self._open_settings()
                 return
 
-            if self.config.remind_compress_settings:
+            if from_top and self.config.remind_compress_settings:
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Icon.Information)
                 box.setWindowTitle("Check Compression Settings")
@@ -6814,7 +7868,7 @@ class MainWindow(QMainWindow):
                 box.setText(
                     f"Auto-compression is enabled.\n\nCurrent settings: {preset_name}\nEncoder: {enc_name} (RF {self.compress_rf_spin.value()})"
                 )
-                box.setInformativeText("Make sure your compression preset, GPU encoder, and audio settings in Tab 4 look right before starting a rip.")
+                box.setInformativeText("Make sure your compression preset, GPU encoder, and audio settings in Tab 3 look right before starting a rip.")
                 dont_cb = QCheckBox("Don't show this reminder again")
                 box.setCheckBox(dont_cb)
                 tab_btn = box.addButton("Open Compress Video Tab", QMessageBox.ButtonRole.AcceptRole)
@@ -6824,13 +7878,14 @@ class MainWindow(QMainWindow):
                     self.config.remind_compress_settings = False
                     self.config_manager.save(self.config)
                 if box.clickedButton() == tab_btn:
-                    self.mode_tabs.setCurrentIndex(3)
+                    self.mode_tabs.setCurrentIndex(self.TAB_COMPRESS)
 
     def _sync_compress_preset_ui(self) -> None:
         key = str(self.compress_preset_combo.currentData() or "balanced_1080p_hevc")
         is_custom = key == CUSTOM_JSON_PRESET_KEY
         self.compress_custom_row.setVisible(is_custom)
         self.compress_enc_row.setVisible(not is_custom)
+        self.compress_preserve_grain_cb.setVisible(not is_custom)
         if is_custom:
             self.compress_preset_desc.setText(
                 "Uses an exported HandBrake .json preset file (or HandBrake GUI's saved presets.json)."
@@ -6854,6 +7909,7 @@ class MainWindow(QMainWindow):
 
     def _on_compress_preset_changed(self) -> None:
         self._sync_compress_preset_ui()
+        self._on_rename_library_changed()
         self._save_ui_prefs()
 
     def _on_compress_json_path_changed(self) -> None:
@@ -6942,8 +7998,8 @@ class MainWindow(QMainWindow):
         if not _safe_is_file(self.config.handbrake_path):
             QMessageBox.warning(
                 self,
-                "HandBrakeCLI.exe Not Configured",
-                "Open Settings and select your HandBrakeCLI.exe executable (or click Auto-Detect Tools) before compressing video.",
+                f"{_HANDBRAKE_EXE_LABEL} Not Configured",
+                f"Open Settings and select your {_HANDBRAKE_EXE_LABEL} executable (or click Auto-Detect Tools) before compressing video.",
             )
             return
         if not self._compress_staged_files:
@@ -6980,6 +8036,7 @@ class MainWindow(QMainWindow):
                 custom_preset_name=json_preset,
                 encoder_override=enc_ov,
                 quality_rf=rf_val,
+                preserve_grain=self.compress_preserve_grain_cb.isChecked(),
                 output_dir=out_dir,
                 replace_original=replace_orig,
                 origin_label="Batch",
@@ -7032,17 +8089,293 @@ class MainWindow(QMainWindow):
 
     def _on_encode_status(self, status: str) -> None:
         self.compress_status_label.setText(status)
+        if hasattr(self, "footer_compress_status"):
+            self.footer_compress_status.setText(status)
 
     def _on_encode_progress(self, pct: int) -> None:
         self.compress_progress_bar.setValue(pct)
+        if hasattr(self, "footer_compress_bar"):
+            self.footer_compress_bar.setValue(pct)
         self._refresh_compress_queue_table()
+        self._refresh_compress_footer()
+        self._refresh_jobs_tab()
 
     def _on_encode_queue_changed(self) -> None:
         self._refresh_compress_queue_table()
         self._refresh_jobs_button()
         self._refresh_rip_footer()
+        self._refresh_jobs_tab()
 
     def _on_encode_outcome_recorded(self, outcome: EncodeOutcome) -> None:
         self.encode_outcomes.append(outcome)
         self._refresh_compress_queue_table()
         self._refresh_jobs_button()
+        self._refresh_rip_footer()
+        self._refresh_jobs_tab()
+
+    # ------------------------------------------------------------------ Tab 5: Batch Rename (FileBot-Style Drop & Name)
+
+    def _on_rename_library_changed(self) -> None:
+        is_movie = self._is_movie_library(self.rename_library_combo.currentText())
+        self.rename_title_label.setText("Movie:" if is_movie else "Series:")
+        self.rename_season_pair.setVisible(not is_movie)
+        self.rename_start_ep_pair.setVisible(not is_movie)
+        self.rename_lookup_tv_btn.setVisible(not is_movie)
+        self.rename_custom_search_btn.setVisible(not is_movie)
+        self.rename_autodetect_cb.setVisible(not is_movie)
+        self.rename_year_pair.setVisible(is_movie)
+        self.rename_imdb_pair.setVisible(is_movie)
+        self.rename_lookup_imdb_btn.setVisible(is_movie)
+        for item in self._rename_items:
+            if is_movie and item.role == "Episode":
+                item.role = "Movie"
+            elif not is_movie and item.role == "Movie":
+                item.role = "Episode"
+        self._refresh_rename_preview()
+
+    def _add_rename_files(self, raw_paths: list[str]) -> None:
+        files = collect_video_files([Path(p) for p in raw_paths])
+        if not files:
+            return
+        existing = {str(it.source_path).lower() for it in self._rename_items}
+        added: list[Path] = []
+        is_movie = self._is_movie_library(self.rename_library_combo.currentText())
+        next_ep = self.rename_start_ep_spin.value() + len(self._rename_items)
+        use_auto = self.rename_autodetect_cb.isChecked() and not is_movie
+
+        for p in files:
+            if str(p).lower() in existing:
+                continue
+            existing.add(str(p).lower())
+            added.append(p)
+            ep_num = next_ep
+            if use_auto:
+                det = detect_episode_from_filename(p.name)
+                if det is not None:
+                    ep_num = det[1]
+            self._rename_items.append(
+                RenamePlanItem(
+                    source_path=p,
+                    checked=True,
+                    role="Movie" if is_movie else "Episode",
+                    episode_number=ep_num,
+                    extra_name=p.stem,
+                )
+            )
+            next_ep = ep_num + 1
+
+        if added and not self.rename_series_edit.text().strip():
+            guessed_series, guessed_season = guess_series_and_season(added)
+            if guessed_series:
+                self.rename_series_edit.setText(guessed_series)
+            if guessed_season is not None and not is_movie:
+                self.rename_season_spin.setValue(max(0, min(99, guessed_season)))
+
+        self._refresh_rename_preview()
+
+    def _browse_rename_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Video Files to Rename",
+            str(Path.home()),
+            "Video Files (*.mkv *.mp4 *.m4v *.avi *.ts *.mov);;All Files (*)",
+        )
+        if files:
+            self._add_rename_files(files)
+
+    def _browse_rename_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Folder of Videos to Rename", str(Path.home()))
+        if folder:
+            self._add_rename_files([folder])
+
+    def _remove_selected_rename_rows(self) -> None:
+        rows = sorted({idx.row() for idx in self.rename_table.selectionModel().selectedRows()}, reverse=True)
+        for r in rows:
+            if 0 <= r < len(self._rename_items):
+                del self._rename_items[r]
+        self._refresh_rename_preview()
+
+    def _clear_rename_list(self) -> None:
+        self._rename_items.clear()
+        self._refresh_rename_preview()
+
+    def _reapply_rename_episode_numbers(self) -> None:
+        if self._is_movie_library(self.rename_library_combo.currentText()):
+            self._refresh_rename_preview()
+            return
+        use_auto = self.rename_autodetect_cb.isChecked()
+        next_ep = self.rename_start_ep_spin.value()
+        for item in self._rename_items:
+            if item.role != "Episode":
+                continue
+            ep_num = next_ep
+            if use_auto:
+                det = detect_episode_from_filename(item.source_path.name)
+                if det is not None:
+                    ep_num = det[1]
+            item.episode_number = ep_num
+            next_ep = ep_num + 1
+        self._refresh_rename_preview()
+
+    def _refresh_rename_preview(self) -> None:
+        if not hasattr(self, "rename_table"):
+            return
+        lib = self._get_library(self.rename_library_combo.currentText())
+        is_movie = lib.kind == "Movie"
+        for item in self._rename_items:
+            if item.role == "Episode":
+                item.episode_title = self._rename_episode_titles.get(item.episode_number, "")
+
+        compute_rename_plan(
+            self._rename_items,
+            is_movie_library=is_movie,
+            library_root=lib.root_dir,
+            series_or_movie_title=self.rename_series_edit.text().strip(),
+            season=self.rename_season_spin.value(),
+            movie_year=self.rename_year_edit.text().strip(),
+            imdb_id=extract_imdb_id(self.rename_imdb_edit.text().strip()),
+            media_server=self.config.media_server_format,
+            move_to_library=self.rename_move_cb.isChecked(),
+        )
+
+        self._rename_updating_table = True
+        try:
+            self.rename_table.setRowCount(len(self._rename_items))
+            ready = unchanged = conflicts = 0
+            for row, item in enumerate(self._rename_items):
+                chk = QTableWidgetItem("")
+                chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                chk.setCheckState(Qt.CheckState.Checked if item.checked else Qt.CheckState.Unchecked)
+                self.rename_table.setItem(row, 0, chk)
+
+                src_it = QTableWidgetItem(item.source_path.name)
+                src_it.setToolTip(str(item.source_path))
+                src_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.rename_table.setItem(row, 1, src_it)
+
+                role_combo = QComboBox()
+                role_combo.addItems(["Movie", "Extra"] if is_movie else ["Episode", "Extra"])
+                if item.role in ("Episode", "Movie", "Extra"):
+                    role_combo.setCurrentText(item.role)
+                role_combo.currentTextChanged.connect(lambda val, r=row: self._on_rename_role_changed(r, val))
+                self.rename_table.setCellWidget(row, 2, role_combo)
+
+                if item.role == "Extra":
+                    edit_val = item.extra_name
+                elif item.role == "Movie":
+                    edit_val = ""
+                else:
+                    edit_val = str(item.episode_number)
+                ep_it = QTableWidgetItem(edit_val)
+                if item.role == "Movie":
+                    ep_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                else:
+                    ep_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable)
+                self.rename_table.setItem(row, 3, ep_it)
+
+                if item.target_path is not None:
+                    if self.rename_move_cb.isChecked():
+                        disp = str(item.target_path)
+                    else:
+                        disp = item.target_path.name
+                else:
+                    disp = "—"
+                tgt_it = QTableWidgetItem(disp)
+                if item.target_path is not None:
+                    tgt_it.setToolTip(str(item.target_path))
+                tgt_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.rename_table.setItem(row, 4, tgt_it)
+
+                st_text = f"{item.status}: {item.status_detail}" if item.status_detail else item.status
+                st_it = QTableWidgetItem(st_text)
+                st_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                if item.status == "Ready":
+                    st_it.setForeground(QColor("#4ade80"))
+                    ready += 1
+                elif item.status == "Conflict" or item.status == "Error":
+                    st_it.setForeground(QColor("#f87171"))
+                    conflicts += 1
+                elif item.status == "Renamed":
+                    st_it.setForeground(QColor("#38bdf8"))
+                else:
+                    unchanged += 1
+                self.rename_table.setItem(row, 5, st_it)
+        finally:
+            self._rename_updating_table = False
+
+        self.rename_apply_btn.setEnabled(ready > 0)
+        if not self._rename_items:
+            self.rename_summary_label.setText("Drop video files or folders above to preview clean Plex/Jellyfin filenames.")
+        else:
+            ep_hint = f"  •  {len(self._rename_episode_titles)} episode titles loaded" if self._rename_episode_titles and not is_movie else ""
+            self.rename_summary_label.setText(
+                f"{len(self._rename_items)} file(s): {ready} ready, {unchanged} unchanged/disabled, {conflicts} conflict(s).{ep_hint}"
+            )
+
+    def _on_rename_role_changed(self, row: int, role: str) -> None:
+        if 0 <= row < len(self._rename_items):
+            self._rename_items[row].role = role
+            self._refresh_rename_preview()
+
+    def _on_rename_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._rename_updating_table:
+            return
+        row = item.row()
+        col = item.column()
+        if not (0 <= row < len(self._rename_items)):
+            return
+        plan = self._rename_items[row]
+        if col == 0:
+            plan.checked = item.checkState() == Qt.CheckState.Checked
+            self._refresh_rename_preview()
+        elif col == 3:
+            text = item.text().strip()
+            if plan.role == "Extra":
+                plan.extra_name = text or plan.source_path.stem
+            elif plan.role == "Episode":
+                digits = re.sub(r"[^0-9]", "", text)
+                if digits:
+                    plan.episode_number = int(digits)
+            self._refresh_rename_preview()
+
+    def _apply_rename_batch(self) -> None:
+        ready_items = [it for it in self._rename_items if it.checked and it.status == "Ready"]
+        if not ready_items:
+            return
+        action_word = "move and rename" if self.rename_move_cb.isChecked() else "rename"
+        ans = QMessageBox.question(
+            self,
+            "Confirm Batch Rename",
+            f"Ready to {action_word} {len(ready_items)} file(s)?\n\nExisting files will never be overwritten, and you can click 'Undo Last Batch' afterward.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        completed, errors = execute_rename_plan(self._rename_items)
+        if completed:
+            self._rename_last_undo = list(completed)
+            self.rename_undo_btn.setEnabled(True)
+            self.append_log(f"[rename] Renamed {len(completed)} file(s).")
+        if errors:
+            for err in errors:
+                self.append_log(f"[rename-err] {err}")
+            QMessageBox.warning(self, "Batch Rename Completed With Warnings", "\n".join(errors[:10]))
+        self._refresh_rename_preview()
+
+    def _undo_last_rename_batch(self) -> None:
+        if not self._rename_last_undo:
+            return
+        reverted, errors = undo_rename_batch(self._rename_last_undo)
+        if reverted:
+            rev_map = {str(new_p).lower(): old_p for old_p, new_p in self._rename_last_undo}
+            for item in self._rename_items:
+                old_p = rev_map.get(str(item.source_path).lower())
+                if old_p is not None and old_p.is_file():
+                    item.source_path = old_p
+            self.append_log(f"[rename] Undid last batch ({reverted} file(s) restored).")
+        self._rename_last_undo.clear()
+        self.rename_undo_btn.setEnabled(False)
+        if errors:
+            QMessageBox.warning(self, "Undo Completed With Warnings", "\n".join(errors[:10]))
+        self._refresh_rename_preview()
