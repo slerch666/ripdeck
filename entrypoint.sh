@@ -55,13 +55,13 @@ if [ -n "${MAKEMKV_KEY:-}" ]; then
   fi
 fi
 
-# Start virtual X11 display, window manager, VNC, and noVNC web UI on port 5800
+# Start TigerVNC X11+VNC server, window manager, and noVNC web UI on port 5800
 WIDTH="${DISPLAY_WIDTH:-1920}"
 HEIGHT="${DISPLAY_HEIGHT:-1080}"
 rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
-Xvfb :0 -screen 0 "${WIDTH}x${HEIGHT}x24" -nolisten tcp &
+Xvnc :0 -geometry "${WIDTH}x${HEIGHT}" -depth 24 -rfbport 5900 -SecurityTypes None -interface 127.0.0.1 -AlwaysShared &
 
-# Wait for Xvfb socket to be ready before starting Openbox and x11vnc
+# Wait for X11 socket to be ready before starting Openbox and RipDeck
 for _ in $(seq 1 30); do
   if [ -S /tmp/.X11-unix/X0 ]; then
     break
@@ -70,7 +70,6 @@ for _ in $(seq 1 30); do
 done
 
 openbox &
-x11vnc -display :0 -forever -shared -nopw -rfbport 5900 -listen 127.0.0.1 -noxdamage &
 websockify --web=/usr/share/novnc/ 5800 127.0.0.1:5900 &
 
 exec /app/.venv/bin/python /app/main.py "$@"
