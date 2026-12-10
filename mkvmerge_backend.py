@@ -1054,33 +1054,109 @@ def find_mpls_split_chapters(
     tolerance_sec: float = 4.0,
 ) -> list[int]:
     """Match Blu-ray .mpls PlayItem episode boundaries to chapter start timestamps."""
-    if len(chapters) < 2 or len(playitem_durations_ns) < 2:
-        return []
+    result = analyze_playlist_splits(
+        chapters,
+        playitem_durations_ns=playitem_durations_ns,
+        is_multi_title=True,
+        tolerance_sec=tolerance_sec,
+    )
+    return result.splits
 
-    ep_min_ns = 15 * 60 * 1_000_000_000
-    ep_max_ns = 35 * 60 * 1_000_000_000
-    ep_items = [d for d in playitem_durations_ns if ep_min_ns <= d <= ep_max_ns]
-    if len(ep_items) < 2:
-        return []
+
+@dataclass
+class PlaylistSplitResult:
+    """Result of playlist-only BD split analysis with explicit ambiguity audit notes."""
+
+    splits: list[int] = field(default_factory=list)
+    audit_reasons: list[str] = field(default_factory=list)
+    used_mpls: bool = False
+
+
+def analyze_playlist_splits(
+    chapters: list[ChapterInfo],
+    playitem_durations_ns: Optional[list[int]] = None,
+    is_multi_title: bool = True,
+    tolerance_sec: float = 4.0,
+) -> PlaylistSplitResult:
+    """Split strictly by Blu-ray .mpls PlayItem boundaries; flag ambiguous playlists for Review Queue audit.
+
+    Never estimates episode splits by duration. If the title is multi-episode and the
+    playlist is missing, single-PlayItem, or does not cleanly align with MKV chapters,
+    returns empty splits with an explanatory audit reason.
+    """
+    durations = list(playitem_durations_ns or [])
+    ep_min_ns = 10 * 60 * 1_000_000_000
+    ep_max_ns = 75 * 60 * 1_000_000_000
+    ep_items = [d for d in durations if ep_min_ns <= d <= ep_max_ns]
+
+    if not is_multi_title and len(ep_items) < 2:
+        return PlaylistSplitResult(splits=[], audit_reasons=[], used_mpls=False)
+
+    if not durations:
+        return PlaylistSplitResult(
+            splits=[],
+            audit_reasons=[
+                "Audit: No BD .mpls playlist data available (non-BD source or single-file MKV) — manual chapter split required."
+            ],
+            used_mpls=False,
+        )
+
+    if len(durations) < 2 or len(ep_items) < 2:
+        return PlaylistSplitResult(
+            splits=[],
+            audit_reasons=[
+                f"Audit: BD playlist has {len(durations)} PlayItem(s) ({len(ep_items)} episode-length >=10m) — ambiguous boundaries; manual chapter split required."
+            ],
+            used_mpls=False,
+        )
+
+    if len(chapters) < 2:
+        return PlaylistSplitResult(
+            splits=[],
+            audit_reasons=[
+                "Audit: MKV has fewer than 2 chapters, so BD .mpls PlayItem boundaries cannot be mapped to chapters."
+            ],
+            used_mpls=False,
+        )
 
     tolerance_ns = int(tolerance_sec * 1_000_000_000)
     boundaries_ns: list[int] = []
     cum_ns = 0
-    for idx, dur in enumerate(playitem_durations_ns[:-1]):
+    for dur in durations[:-1]:
         cum_ns += dur
         if dur >= ep_min_ns:
             boundaries_ns.append(cum_ns)
 
     if not boundaries_ns:
-        return []
+        return PlaylistSplitResult(
+            splits=[],
+            audit_reasons=[
+                "Audit: BD playlist contains no episode-length PlayItem boundaries before the final item — manual chapter split required."
+            ],
+            used_mpls=False,
+        )
 
     matched: list[int] = []
+    unmatched_count = 0
     for target_ns in boundaries_ns:
         best_ch = min(chapters[1:], key=lambda c: abs(c.start_ns - target_ns))
-        if abs(best_ch.start_ns - target_ns) <= tolerance_ns:
-            if not matched or best_ch.chapter_number > matched[-1]:
-                matched.append(best_ch.chapter_number)
-    return matched
+        if abs(best_ch.start_ns - target_ns) <= tolerance_ns and (not matched or best_ch.chapter_number > matched[-1]):
+            matched.append(best_ch.chapter_number)
+        else:
+            unmatched_count += 1
+
+    if unmatched_count > 0 or len(matched) != len(boundaries_ns):
+        return PlaylistSplitResult(
+            splits=[],
+            audit_reasons=[
+                f"Audit: BD .mpls playlist has {len(boundaries_ns) + 1} episode PlayItems, but only "
+                f"{len(matched)}/{len(boundaries_ns)} boundaries aligned with MKV chapters within "
+                f"{tolerance_sec:.0f}s — manual chapter split required."
+            ],
+            used_mpls=False,
+        )
+
+    return PlaylistSplitResult(splits=matched, audit_reasons=[], used_mpls=True)
 
 
 def _dp_best_fit_splits(

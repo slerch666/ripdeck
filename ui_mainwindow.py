@@ -3768,11 +3768,42 @@ class MainWindow(QMainWindow):
         rb_layout.setSpacing(10)
 
         rb_text_col = QVBoxLayout()
-        rb_text_col.setSpacing(2)
+        rb_text_col.setSpacing(4)
         self.review_banner_label = QLabel("")
         self.review_banner_label.setWordWrap(True)
         self.review_banner_label.setObjectName("reviewBannerText")
         rb_text_col.addWidget(self.review_banner_label)
+
+        self.review_naming_row = QWidget()
+        rn_layout = QHBoxLayout(self.review_naming_row)
+        rn_layout.setContentsMargins(0, 2, 0, 2)
+        rn_layout.setSpacing(8)
+        rn_layout.addWidget(QLabel("Series:"))
+        self.review_series_edit = QLineEdit()
+        self.review_series_edit.setMinimumWidth(180)
+        self.review_series_edit.textChanged.connect(self._on_review_naming_changed)
+        rn_layout.addWidget(self.review_series_edit, 1)
+        self.review_season_lbl = QLabel("Season:")
+        rn_layout.addWidget(self.review_season_lbl)
+        self.review_season_spin = QSpinBox()
+        self.review_season_spin.setRange(1, 99)
+        self.review_season_spin.valueChanged.connect(self._on_review_naming_changed)
+        rn_layout.addWidget(self.review_season_spin)
+        self.review_start_ep_lbl = QLabel("Start Ep:")
+        rn_layout.addWidget(self.review_start_ep_lbl)
+        self.review_start_ep_spin = QSpinBox()
+        self.review_start_ep_spin.setRange(0, 9999)
+        self.review_start_ep_spin.valueChanged.connect(self._on_review_naming_changed)
+        rn_layout.addWidget(self.review_start_ep_spin)
+        self.review_update_batch_cb = QCheckBox("Update remaining disc numbering")
+        self.review_update_batch_cb.setChecked(True)
+        self.review_update_batch_cb.setObjectName("reviewBannerCheck")
+        self.review_update_batch_cb.setToolTip(
+            "Also apply this corrected Series/Season/Episode numbering cursor to subsequent titles from this disc."
+        )
+        rn_layout.addWidget(self.review_update_batch_cb)
+        rb_text_col.addWidget(self.review_naming_row)
+
         self.review_tip_label = QLabel(
             "Tip: Pick tracks to keep & set Default/Forced on the left, adjust chapter split points on the right, then click Approve & Continue."
         )
@@ -4410,6 +4441,15 @@ class MainWindow(QMainWindow):
         self.jobs_skip_btn.setEnabled(False)
         self.jobs_skip_btn.clicked.connect(self._on_jobs_skip_selected)
         ab_btns.addWidget(self.jobs_skip_btn)
+
+        self.jobs_adjust_ep_btn = QPushButton("Adjust Next Ep #...")
+        self.jobs_adjust_ep_btn.setToolTip(
+            "Override the next episode number for the selected Mux item's disc batch."
+        )
+        self.jobs_adjust_ep_btn.setEnabled(False)
+        self.jobs_adjust_ep_btn.clicked.connect(self._on_jobs_adjust_batch_episode)
+        ab_btns.addWidget(self.jobs_adjust_ep_btn)
+
         ab_btns.addStretch(1)
         ab_layout.addLayout(ab_btns)
         jobs_splitter.addWidget(active_box)
@@ -5304,25 +5344,50 @@ class MainWindow(QMainWindow):
                     enc_ov = str(self.compress_encoder_combo.currentData() or self.config.compress_encoder)
                     rf_val = self.compress_rf_spin.value()
                     origin = "Auto (Extra)" if outcome.is_extra else "Auto (Rip)"
-                    for out_file in outcome.output_files:
-                        job = EncodeJob(
-                            job_id=f"enc_auto_{int(time.time() * 1000)}_{Path(out_file).stem[:16]}",
-                            source_mkv=Path(out_file),
-                            handbrake_exe=self.config.handbrake_path,
-                            preset_key=preset_key,
-                            audio_mode=audio_mode,
-                            keep_all_subtitles=self.compress_keep_subs_cb.isChecked(),
-                            custom_json_path=self.compress_json_edit.text().strip(),
-                            custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
-                            encoder_override=enc_ov,
-                            quality_rf=rf_val,
-                            preserve_grain=self.compress_preserve_grain_cb.isChecked(),
-                            output_dir="",
-                            replace_original=True,
-                            origin_label=origin,
-                        )
-                        self.queue_manager.enqueue_encode_job(job)
-                        self.append_log(f"[compress] Auto-queued {Path(out_file).name} ({origin})")
+                    if outcome.staged_encode_pairs:
+                        for local_src, final_dst in outcome.staged_encode_pairs:
+                            job = EncodeJob(
+                                job_id=f"enc_auto_{int(time.time() * 1000)}_{Path(local_src).stem[:16]}",
+                                source_mkv=Path(local_src),
+                                handbrake_exe=self.config.handbrake_path,
+                                preset_key=preset_key,
+                                audio_mode=audio_mode,
+                                keep_all_subtitles=self.compress_keep_subs_cb.isChecked(),
+                                custom_json_path=self.compress_json_edit.text().strip(),
+                                custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
+                                encoder_override=enc_ov,
+                                quality_rf=rf_val,
+                                preserve_grain=self.compress_preserve_grain_cb.isChecked(),
+                                output_dir=str(Path(final_dst).parent),
+                                replace_original=False,
+                                origin_label=origin,
+                                final_target_path=final_dst,
+                                cleanup_staging_dir=outcome.staging_dir_to_clean,
+                            )
+                            self.queue_manager.enqueue_encode_job(job)
+                            self.append_log(
+                                f"[compress] Auto-queued local encode -> {Path(final_dst).name} ({origin})"
+                            )
+                    else:
+                        for out_file in outcome.output_files:
+                            job = EncodeJob(
+                                job_id=f"enc_auto_{int(time.time() * 1000)}_{Path(out_file).stem[:16]}",
+                                source_mkv=Path(out_file),
+                                handbrake_exe=self.config.handbrake_path,
+                                preset_key=preset_key,
+                                audio_mode=audio_mode,
+                                keep_all_subtitles=self.compress_keep_subs_cb.isChecked(),
+                                custom_json_path=self.compress_json_edit.text().strip(),
+                                custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
+                                encoder_override=enc_ov,
+                                quality_rf=rf_val,
+                                preserve_grain=self.compress_preserve_grain_cb.isChecked(),
+                                output_dir="",
+                                replace_original=True,
+                                origin_label=origin,
+                            )
+                            self.queue_manager.enqueue_encode_job(job)
+                            self.append_log(f"[compress] Auto-queued {Path(out_file).name} ({origin})")
                 else:
                     self.append_log(
                         f"[compress] Auto-compress enabled but {_HANDBRAKE_EXE_LABEL} is not configured in Settings — kept lossless file(s)."
@@ -5377,53 +5442,59 @@ class MainWindow(QMainWindow):
 
         if mux_active is not None:
             src_txt = mux_active.disc_spec or ("Tab 4" if mux_active.mode == "mkv" else mux_active.title_label)
+            dest_root = str(mux_active.extras_output_dir if mux_active.role == "Extra" else mux_active.main_output_dir)
+            detail_txt = f"Local Stage -> Compress -> {dest_root}" if mux_active.compress else dest_root
             active_rows.append(
                 (
                     "Mux",
                     f"RUNNING ({mux_stage or 'Working...'})",
                     src_txt,
                     mux_active.target_summary,
-                    str(mux_active.extras_output_dir if mux_active.role == "Extra" else mux_active.main_output_dir),
-                    ("mux_active", mux_active.item_id, ""),
+                    detail_txt,
+                    ("mux_active", mux_active.item_id, mux_active.batch_id),
                     "#38bdf8",
                 )
             )
         for idx, it in enumerate(mux_waiting, start=1):
             src_txt = it.disc_spec or ("Tab 4" if it.mode == "mkv" else it.title_label)
+            dest_root = str(it.extras_output_dir if it.role == "Extra" else it.main_output_dir)
+            detail_txt = f"Local Stage -> Compress -> {dest_root}" if it.compress else dest_root
             active_rows.append(
                 (
                     "Mux",
                     f"QUEUED #{idx}",
                     src_txt,
                     it.target_summary,
-                    str(it.extras_output_dir if it.role == "Extra" else it.main_output_dir),
-                    ("mux_wait", it.item_id, ""),
+                    detail_txt,
+                    ("mux_wait", it.item_id, it.batch_id),
                     "#f59e0b",
                 )
             )
 
         if enc_active is not None:
             preset_lbl = enc_active.custom_preset_name or get_compression_preset(enc_active.preset_key).label.split("—")[0].strip()
+            enc_dest_note = f" -> {Path(enc_active.final_target_path).parent}" if enc_active.final_target_path else ""
             active_rows.append(
                 (
                     "Compress",
                     "ENCODING",
                     enc_active.origin_label,
                     enc_active.source_mkv.name,
-                    f"{preset_lbl} • {enc_detail or 'Encoding...'}",
+                    f"{preset_lbl} • {enc_detail or 'Encoding...'}{enc_dest_note}",
                     ("enc_active", enc_active.job_id, ""),
                     "#38bdf8",
                 )
             )
         for idx, ejob in enumerate(enc_waiting, start=1):
             preset_lbl = ejob.custom_preset_name or get_compression_preset(ejob.preset_key).label.split("—")[0].strip()
+            enc_dest_note = f" -> {Path(ejob.final_target_path).parent}" if ejob.final_target_path else ""
             active_rows.append(
                 (
                     "Compress",
                     f"QUEUED #{idx}",
                     ejob.origin_label,
                     ejob.source_mkv.name,
-                    f"{preset_lbl} • Waiting in queue",
+                    f"{preset_lbl} • Waiting in queue{enc_dest_note}",
                     ("enc_wait", ejob.job_id, ""),
                     "#f59e0b",
                 )
@@ -5441,6 +5512,7 @@ class MainWindow(QMainWindow):
             self.jobs_active_table.setItem(r_idx, 3, QTableWidgetItem(tgt_txt))
             self.jobs_active_table.setItem(r_idx, 4, QTableWidgetItem(detail_txt))
         self.jobs_skip_btn.setEnabled(bool(active_rows))
+        self.jobs_adjust_ep_btn.setEnabled(any(m[0] in ("mux_active", "mux_wait") and m[2] for _, _, _, _, _, m, _ in active_rows))
 
         # Build unified Completed / Session History rows (newest first)
         done_rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
@@ -5499,6 +5571,32 @@ class MainWindow(QMainWindow):
             self.queue_manager.remove_pending_encode_job(str(arg1))
         elif kind == "enc_active":
             self.queue_manager.cancel_current_encode()
+        self._refresh_jobs_tab()
+
+    def _on_jobs_adjust_batch_episode(self) -> None:
+        row = self.jobs_active_table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "No Row Selected", "Select a Mux row in Active & Queued Work first.")
+            return
+        cell = self.jobs_active_table.item(row, 0)
+        meta = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+        if not isinstance(meta, tuple) or len(meta) < 3 or meta[0] not in ("mux_active", "mux_wait") or not meta[2]:
+            QMessageBox.information(self, "Not a Mux Batch", "Select an active or queued Mux row to adjust its disc batch's next episode number.")
+            return
+        batch_id = str(meta[2])
+        new_ep, ok = QInputDialog.getInt(
+            self,
+            "Adjust Next Episode Number",
+            "Set the next episode number for queued titles in this disc batch:",
+            max(1, self.start_ep_spin.value()),
+            0,
+            9999,
+            1,
+        )
+        if not ok:
+            return
+        self.queue_manager.set_batch_episode_cursor(batch_id, new_ep)
+        self.append_log(f"[batch] Updated next episode number for {batch_id} -> E{new_ep:02d}")
         self._refresh_jobs_tab()
 
     def _on_jobs_open_output_folder(self) -> None:
@@ -7281,6 +7379,7 @@ class MainWindow(QMainWindow):
             pause_chapters_on_multi=False if (is_movie_lib or profile.title_strategy == "feature_preferred") else self.pause_chapters_cb.isChecked(),
             convert_pcm_to_flac=self.pcm_to_flac_cb.isChecked(),
             jobs=jobs,
+            handbrake_exe=self.config.handbrake_path,
         )
         self._save_current_drive_state(disc_spec)
         self.queue_manager.enqueue_disc_batch(batch)
@@ -7332,14 +7431,40 @@ class MainWindow(QMainWindow):
         )
 
         _, waiting, _ = self.queue_manager.snapshot_queue()
-        reason_text = " • ".join(reasons)
         is_extra = item is not None and item.role == "Extra"
         is_movie = item is not None and item.is_movie_library and not is_extra
+        has_audit = any(r.startswith("Audit:") for r in reasons)
         is_multi = (
             bool(suggested_splits)
+            or has_audit
             or (item is not None and item.role == "Multi-Episode")
             or (item is None and (inspection.duration_ns / 1_000_000_000) >= MEGA_TITLE_MIN_SECONDS)
         )
+
+        self.review_naming_row.setVisible(not is_extra)
+        self.review_series_edit.blockSignals(True)
+        self.review_season_spin.blockSignals(True)
+        self.review_start_ep_spin.blockSignals(True)
+        self.review_series_edit.setText(self._review_title)
+        self.review_season_spin.setValue(max(1, self._review_season))
+        self.review_start_ep_spin.setValue(max(0, target_episode))
+        self.review_season_lbl.setVisible(not is_movie)
+        self.review_season_spin.setVisible(not is_movie)
+        self.review_start_ep_lbl.setVisible(not is_movie)
+        self.review_start_ep_spin.setVisible(not is_movie)
+        self.review_update_batch_cb.setVisible((not is_movie) and (item is not None and item.mode == "disc"))
+        self.review_update_batch_cb.setChecked(True)
+        self.review_series_edit.blockSignals(False)
+        self.review_season_spin.blockSignals(False)
+        self.review_start_ep_spin.blockSignals(False)
+
+        formatted_reasons: list[str] = []
+        for r in reasons:
+            if r.startswith("Audit:"):
+                formatted_reasons.append(f"<span style='color:#fbbf24;'><b>{r}</b></span>")
+            else:
+                formatted_reasons.append(r)
+        reason_text = " • ".join(formatted_reasons)
 
         if item is not None:
             if is_extra:
@@ -7413,6 +7538,18 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _on_review_naming_changed(self) -> None:
+        if not self._review_active:
+            return
+        self._review_title = self.review_series_edit.text().strip() or self._review_title or "Untitled"
+        self._review_season = self.review_season_spin.value()
+        self._review_target_episode = self.review_start_ep_spin.value()
+        self.review_chapter_widget.update_naming(
+            self._review_title,
+            self._review_season,
+            self._review_target_episode,
+        )
+
     def _on_review_chapters_toggled(self, checked: bool) -> None:
         self.review_chapter_widget.setVisible(checked)
         self.review_chapters_toggle_btn.setText(
@@ -7465,12 +7602,20 @@ class MainWindow(QMainWindow):
         splits = self.review_chapter_widget.split_chapters()
         trim_end = self.review_chapter_widget.trim_end_chapter()
         apply_rest = self.apply_review_to_disc_cb.isChecked()
+        edited_title = self.review_series_edit.text().strip() if self.review_naming_row.isVisible() else None
+        edited_season = self.review_season_spin.value() if self.review_season_spin.isVisible() else None
+        edited_ep = self.review_start_ep_spin.value() if self.review_start_ep_spin.isVisible() else None
+        update_batch = self.review_update_batch_cb.isChecked() if self.review_update_batch_cb.isVisible() else False
         self._clear_review_banner()
         self.queue_manager.submit_review(
             tracks,
             splits,
             apply_to_rest_of_disc=apply_rest,
             trim_end_chapter=trim_end,
+            series_title=edited_title,
+            season=edited_season,
+            start_episode=edited_ep,
+            update_batch_numbering=update_batch,
         )
 
     def _on_skip_review(self) -> None:

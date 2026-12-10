@@ -48,6 +48,7 @@ from metadata_backend import (
 from mkvmerge_backend import (
     MkvInspection,
     TrackInfo,
+    analyze_playlist_splits,
     apply_learned_track_override,
     build_ffmpeg_pcm_to_flac_cmd,
     build_ffmpeg_remux_pcm_to_flac_cmd,
@@ -69,7 +70,6 @@ from mkvmerge_backend import (
     move_file_with_progress,
     run_ffmpeg_command,
     run_mkvmerge_command,
-    suggest_episode_splits,
     triage_tracks,
 )
 
@@ -89,6 +89,8 @@ class TitleOutcome:
     is_extra: bool = False
     source_mode: str = "disc"
     compress: bool = False
+    staged_encode_pairs: list[tuple[str, str]] = field(default_factory=list)
+    staging_dir_to_clean: str = ""
 
 
 @dataclass
@@ -134,6 +136,7 @@ class DiscRipBatch:
     makemkv_directio: bool = False
     library_kind: str = ""  # "TV" | "Movie"
     direct_rip: bool = False
+    handbrake_exe: str = ""
 
     @property
     def is_movie_library(self) -> bool:
@@ -221,6 +224,7 @@ class PostProcessItem:
     library_kind: str = ""  # "TV" | "Movie"
     trim_end_chapter: Optional[int] = None
     compress: bool = False
+    handbrake_exe: str = ""
 
     @property
     def is_movie_library(self) -> bool:
@@ -790,6 +794,7 @@ class DriveRipWorker(QThread):
                     device_path=b.device_path,
                     library_kind=b.library_kind,
                     compress=job.compress,
+                    handbrake_exe=b.handbrake_exe,
                 )
                 succeeded_count += 1
                 self.item_ready.emit(item)
@@ -866,9 +871,14 @@ class PostProcessQueueWorker(QThread):
         self._approved_splits: list[int] = []
         self._approved_trim_end: Optional[int] = None
         self._apply_review_to_rest: bool = False
+        self._approved_series_title: Optional[str] = None
+        self._approved_season: Optional[int] = None
+        self._approved_start_episode: Optional[int] = None
+        self._approved_update_batch_numbering: bool = True
 
         self._batch_baselines: dict[str, tuple] = {}
         self._batch_ep_cursors: dict[str, int] = {}
+        self._batch_naming_overrides: dict[str, tuple[str, int]] = {}
         self._batch_track_overrides: dict[str, tuple[tuple, list[dict]]] = {}
 
     def _set_active_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
@@ -918,13 +928,26 @@ class PostProcessQueueWorker(QThread):
         split_chapters: list[int],
         apply_to_rest_of_disc: bool = False,
         trim_end_chapter: Optional[int] = None,
+        series_title: Optional[str] = None,
+        season: Optional[int] = None,
+        start_episode: Optional[int] = None,
+        update_batch_numbering: bool = True,
     ) -> None:
         self._approved_tracks = tracks
         self._approved_splits = split_chapters
         self._approved_trim_end = trim_end_chapter
         self._apply_review_to_rest = bool(apply_to_rest_of_disc)
+        self._approved_series_title = series_title.strip() if series_title and series_title.strip() else None
+        self._approved_season = int(season) if season is not None else None
+        self._approved_start_episode = int(start_episode) if start_episode is not None else None
+        self._approved_update_batch_numbering = bool(update_batch_numbering)
         self._review_action = "approve"
         self._review_event.set()
+
+    def set_batch_episode_cursor(self, batch_id: str, next_episode: int) -> None:
+        """Override the next episode number for a running/queued disc batch."""
+        with self._cond:
+            self._batch_ep_cursors[batch_id] = max(0, int(next_episode))
 
     def skip_current(self) -> None:
         self._review_action = "skip"
@@ -1034,24 +1057,44 @@ class PostProcessQueueWorker(QThread):
     def _process_one(self, item: PostProcessItem) -> TitleOutcome:
         is_extra = item.role == "Extra"
         is_movie = item.is_movie_library and not is_extra
+        with self._cond:
+            batch_naming = self._batch_naming_overrides.get(item.batch_id)
+            batch_ep_cursor = self._batch_ep_cursors.get(item.batch_id)
+        if batch_naming and not is_extra and not is_movie:
+            item.series_title, item.season = batch_naming
         ep_start = (
-            self._batch_ep_cursors.get(item.batch_id, item.assigned_start_episode)
-            if (not is_extra and not is_movie and item.batch_id in self._batch_ep_cursors)
+            batch_ep_cursor
+            if (not is_extra and not is_movie and batch_ep_cursor is not None)
             else item.assigned_start_episode
         )
 
+        compress_locally = bool(
+            item.compress
+            and item.mode == "disc"
+            and item.staging_dir_to_clean is not None
+            and item.handbrake_exe
+            and Path(item.handbrake_exe).is_file()
+        )
+        local_ready_dir = (item.staging_dir_to_clean / "local_ready") if compress_locally else None
+        local_mux_dir = (item.staging_dir_to_clean / "local_mux") if compress_locally else None
+
         if is_extra:
             ep_label = str(format_extra_relative_path(item.extra_type, item.extra_name))
-            dest_dir = item.extras_output_dir / format_extra_relative_path(item.extra_type, item.extra_name).parent
+            final_output_root = item.extras_output_dir
+            dest_dir = local_mux_dir if compress_locally else (item.extras_output_dir / format_extra_relative_path(item.extra_type, item.extra_name).parent)
         elif is_movie:
             _, mf = format_movie_folder_and_filename(item.series_title, item.movie_year, item.imdb_id, item.media_server)
             ep_label = mf
-            dest_dir = item.main_output_dir
+            final_output_root = item.main_output_dir
+            dest_dir = local_mux_dir if compress_locally else item.main_output_dir
         else:
             ep_label = f"S{item.season:02d}E{ep_start:02d}"
-            dest_dir = item.main_output_dir
+            final_output_root = item.main_output_dir
+            dest_dir = local_mux_dir if compress_locally else item.main_output_dir
 
         dest_dir.mkdir(parents=True, exist_ok=True)
+        if local_ready_dir is not None:
+            local_ready_dir.mkdir(parents=True, exist_ok=True)
         temp_base_stem = f"_animemkv_tmp_{int(time.time())}"
         flac_dir = (item.staging_dir_to_clean / "flac") if item.staging_dir_to_clean else (item.source_mkv.parent / f"_animemkv_tmp_flac_{int(time.time())}")
 
@@ -1061,6 +1104,8 @@ class PostProcessQueueWorker(QThread):
             output_files: Optional[list[str]] = None,
             error_message: str = "",
             staging_mkv_path: str = "",
+            staged_encode_pairs: Optional[list[tuple[str, str]]] = None,
+            staging_dir_to_clean: str = "",
         ) -> TitleOutcome:
             return TitleOutcome(
                 title_label=item.title_label,
@@ -1074,6 +1119,8 @@ class PostProcessQueueWorker(QThread):
                 is_extra=is_extra,
                 source_mode=item.mode,
                 compress=item.compress,
+                staged_encode_pairs=staged_encode_pairs or [],
+                staging_dir_to_clean=staging_dir_to_clean,
             )
 
         try:
@@ -1118,18 +1165,20 @@ class PostProcessQueueWorker(QThread):
                     item.role == "Multi-Episode"
                     or (inspection.duration_ns > MEGA_TITLE_MIN_SECONDS * 1_000_000_000)
                 )
-                suggested_splits = (
-                    suggest_episode_splits(
-                        inspection.chapters,
-                        playitem_durations_ns=item.playitem_durations_ns or None,
-                    )
-                    if is_multi
-                    else []
+                playlist_res = analyze_playlist_splits(
+                    inspection.chapters,
+                    playitem_durations_ns=item.playitem_durations_ns or None,
+                    is_multi_title=is_multi,
                 )
+                suggested_splits = playlist_res.splits
+                if playlist_res.used_mpls:
+                    is_multi = True
 
                 review_reasons: list[str] = []
-                if is_multi and item.pause_chapters_on_multi:
-                    review_reasons.append("Multi-Episode title (>60 min) ready for chapter split review.")
+                if playlist_res.audit_reasons:
+                    review_reasons.extend(playlist_res.audit_reasons)
+                elif is_multi and item.pause_chapters_on_multi:
+                    review_reasons.append("Multi-Episode title (BD playlist split) ready for review.")
                 if not learned_applied:
                     if item.force_manual_review or item.profile.always_manual_review:
                         review_reasons.append(f"Manual Track Review enabled ({item.profile.name}).")
@@ -1144,6 +1193,10 @@ class PostProcessQueueWorker(QThread):
                     self._review_action = "approve"
                     self._approved_trim_end = None
                     self._apply_review_to_rest = False
+                    self._approved_series_title = None
+                    self._approved_season = None
+                    self._approved_start_episode = None
+                    self._approved_update_batch_numbering = True
                     self.review_requested.emit(
                         inspection,
                         final_tracks,
@@ -1171,6 +1224,16 @@ class PostProcessQueueWorker(QThread):
                     final_tracks = self._approved_tracks
                     final_splits = self._approved_splits
                     final_trim_ch = self._approved_trim_end
+                    if self._approved_series_title:
+                        item.series_title = self._approved_series_title
+                    if self._approved_season is not None:
+                        item.season = self._approved_season
+                    if self._approved_start_episode is not None and not is_extra and not is_movie:
+                        ep_start = self._approved_start_episode
+                        ep_label = f"S{item.season:02d}E{ep_start:02d}"
+                    if self._approved_update_batch_numbering and not is_extra and not is_movie:
+                        with self._cond:
+                            self._batch_naming_overrides[item.batch_id] = (item.series_title, item.season)
                     if self._apply_review_to_rest and not is_extra:
                         tmpl = build_track_override_template(inspection.tracks, final_tracks)
                         self._batch_track_overrides[item.batch_id] = (triage.signature, tmpl)
@@ -1294,12 +1357,16 @@ class PostProcessQueueWorker(QThread):
                         f"Finalizing {ep_label} ({pct}% — {copied / (1024**3):.2f} / {total / (1024**3):.2f} GB)...",
                     )
 
-            self._set_stage(item, f"Finalizing {ep_label}...")
+            self._set_stage(
+                item,
+                f"Staging {ep_label} locally for HandBrake..." if compress_locally else f"Finalizing {ep_label}...",
+            )
+            rename_root = local_ready_dir if compress_locally else final_output_root
             if is_extra:
                 produced = collect_and_rename_extra_output(
                     temp_mux_dir=dest_dir,
                     base_stem=temp_base_stem,
-                    output_dir=item.extras_output_dir,
+                    output_dir=rename_root,
                     extra_type=item.extra_type,
                     extra_name=item.extra_name,
                     progress_callback=on_transfer,
@@ -1308,7 +1375,7 @@ class PostProcessQueueWorker(QThread):
                 produced = collect_and_rename_movie_output(
                     temp_mux_dir=dest_dir,
                     base_stem=temp_base_stem,
-                    output_dir=item.main_output_dir,
+                    output_dir=rename_root,
                     movie_title=item.series_title,
                     year=item.movie_year,
                     imdb_id=item.imdb_id,
@@ -1319,19 +1386,38 @@ class PostProcessQueueWorker(QThread):
                 produced = collect_and_rename_outputs(
                     temp_mux_dir=dest_dir,
                     base_stem=temp_base_stem,
-                    output_dir=item.main_output_dir,
+                    output_dir=rename_root,
                     series_title=item.series_title,
                     season=item.season,
                     start_episode=ep_start,
                     episode_titles=item.episode_titles,
                     progress_callback=on_transfer,
                 )
-                if item.role == "Multi-Episode" or len(produced) > 1:
-                    self._batch_ep_cursors[item.batch_id] = ep_start + len(produced)
+                with self._cond:
+                    if item.role == "Multi-Episode" or len(produced) > 1 or item.batch_id in self._batch_ep_cursors:
+                        self._batch_ep_cursors[item.batch_id] = ep_start + len(produced)
 
-            # 5. Cleanup temp staging (NEVER delete Mode B source!)
+            # 5. Cleanup temp staging (if compress_locally, delete raw rip + mux scratch, keep local_ready for HandBrake!)
             shutil.rmtree(flac_dir, ignore_errors=True)
-            if item.staging_dir_to_clean is not None:
+            staged_pairs: list[tuple[str, str]] = []
+            cleanup_root_str = ""
+            if compress_locally and local_ready_dir is not None:
+                if local_mux_dir is not None:
+                    shutil.rmtree(local_mux_dir, ignore_errors=True)
+                try:
+                    if item.source_mkv.exists():
+                        item.source_mkv.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                for p in produced:
+                    rel = p.relative_to(local_ready_dir)
+                    staged_pairs.append((str(p), str(final_output_root / rel)))
+                cleanup_root_str = str(item.staging_dir_to_clean)
+                self._job_log(
+                    item,
+                    f"[stage] Muxed {len(produced)} file(s) locally in {local_ready_dir}; queued for local compression before transfer to {final_output_root}.",
+                )
+            elif item.staging_dir_to_clean is not None:
                 shutil.rmtree(item.staging_dir_to_clean, ignore_errors=True)
             self.progress_changed.emit(100)
 
@@ -1342,7 +1428,9 @@ class PostProcessQueueWorker(QThread):
             return _done_outcome(
                 "succeeded",
                 intended=out_range,
-                output_files=[str(p) for p in produced],
+                output_files=[dst for _, dst in staged_pairs] if staged_pairs else [str(p) for p in produced],
+                staged_encode_pairs=staged_pairs,
+                staging_dir_to_clean=cleanup_root_str,
             )
         except Exception as exc:
             cleanup_temp_parts(dest_dir, temp_base_stem)
@@ -1376,6 +1464,8 @@ class EncodeJob:
     output_dir: str = ""
     replace_original: bool = False
     origin_label: str = "Batch"  # "Batch" | "Auto (Extra)" | "Auto (Rip)"
+    final_target_path: str = ""  # When set, encode locally then move compressed output here & remove staged source_mkv
+    cleanup_staging_dir: str = ""  # Optional staging root to remove once no staged MKVs remain
 
     @property
     def short_tag(self) -> str:
@@ -1523,11 +1613,28 @@ class EncodeQueueWorker(QThread):
                 raise FileNotFoundError(f"HandBrakeCLI.exe not found at: {job.handbrake_exe or '(unset)'}")
 
             before_bytes = src.stat().st_size
-            final_target, temp_out = resolve_compression_output_path(
-                src,
-                output_dir=job.output_dir,
-                replace_original=job.replace_original,
-            )
+            if job.final_target_path:
+                final_dst = Path(job.final_target_path)
+                final_dst.parent.mkdir(parents=True, exist_ok=True)
+                if final_dst.exists():
+                    final_target, _ = resolve_compression_output_path(
+                        final_dst,
+                        output_dir=str(final_dst.parent),
+                        replace_original=False,
+                    )
+                else:
+                    final_target = final_dst
+                _, temp_out = resolve_compression_output_path(
+                    src,
+                    output_dir="",
+                    replace_original=True,
+                )
+            else:
+                final_target, temp_out = resolve_compression_output_path(
+                    src,
+                    output_dir=job.output_dir,
+                    replace_original=job.replace_original,
+                )
             temp_out.parent.mkdir(parents=True, exist_ok=True)
 
             cmd = build_handbrake_cmd(
@@ -1585,8 +1692,17 @@ class EncodeQueueWorker(QThread):
 
             after_bytes = temp_out.stat().st_size
             savings = format_size_savings(before_bytes, after_bytes)
-            if job.replace_original and before_bytes > 0 and after_bytes >= before_bytes:
+            if (job.replace_original or job.final_target_path) and before_bytes > 0 and after_bytes >= before_bytes:
                 temp_out.unlink(missing_ok=True)
+                if job.final_target_path:
+                    with self._cond:
+                        self._active_detail = f"Moving lossless original to {final_target.parent.name}..."
+                    self.status_changed.emit(f"Moving lossless {src.name} to destination...")
+                    move_file_with_progress(src, final_target)
+                    self._cleanup_staged_encode_source(src, job.cleanup_staging_dir)
+                    kept_path = str(final_target)
+                else:
+                    kept_path = str(src)
                 self.progress_changed.emit(100)
                 self.log_line.emit(
                     f"[{job.short_tag}] Compressed file was not smaller ({savings}); kept original lossless file."
@@ -1594,7 +1710,7 @@ class EncodeQueueWorker(QThread):
                 return EncodeOutcome(
                     job_id=job.job_id,
                     source_mkv=str(src),
-                    output_mkv=str(src),
+                    output_mkv=kept_path,
                     origin_label=job.origin_label,
                     preset_label=preset_disp,
                     status="skipped",
@@ -1605,7 +1721,13 @@ class EncodeQueueWorker(QThread):
                     finished_at=datetime.now().strftime("%H:%M:%S"),
                 )
 
+            if job.final_target_path:
+                with self._cond:
+                    self._active_detail = f"Transferring to {final_target.parent.name}..."
+                self.status_changed.emit(f"Transferring compressed {final_target.name} to destination...")
             move_file_with_progress(temp_out, final_target)
+            if job.final_target_path:
+                self._cleanup_staged_encode_source(src, job.cleanup_staging_dir)
             self.progress_changed.emit(100)
             self.log_line.emit(f"[{job.short_tag}] Finished -> {final_target.name} ({savings})")
             return EncodeOutcome(
@@ -1638,6 +1760,23 @@ class EncodeQueueWorker(QThread):
                 error_message=str(exc),
                 finished_at=datetime.now().strftime("%H:%M:%S"),
             )
+
+    @staticmethod
+    def _cleanup_staged_encode_source(src: Path, cleanup_staging_dir: str) -> None:
+        try:
+            if src.exists():
+                src.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if cleanup_staging_dir:
+            root = Path(cleanup_staging_dir)
+            ready = root / "local_ready"
+            try:
+                remaining = list(ready.rglob("*.mkv")) if ready.is_dir() else []
+                if not remaining and root.is_dir():
+                    shutil.rmtree(root, ignore_errors=True)
+            except OSError:
+                pass
 
 
 # ------------------------------------------------------------------ Multi-Drive Queue Manager
@@ -1791,13 +1930,24 @@ class QueueManager(QObject):
         splits: list[int],
         apply_to_rest_of_disc: bool = False,
         trim_end_chapter: Optional[int] = None,
+        series_title: Optional[str] = None,
+        season: Optional[int] = None,
+        start_episode: Optional[int] = None,
+        update_batch_numbering: bool = True,
     ) -> None:
         self._process_worker.submit_review(
             tracks,
             splits,
             apply_to_rest_of_disc=apply_to_rest_of_disc,
             trim_end_chapter=trim_end_chapter,
+            series_title=series_title,
+            season=season,
+            start_episode=start_episode,
+            update_batch_numbering=update_batch_numbering,
         )
+
+    def set_batch_episode_cursor(self, batch_id: str, next_episode: int) -> None:
+        self._process_worker.set_batch_episode_cursor(batch_id, next_episode)
 
     def skip_current_review(self) -> None:
         self._process_worker.skip_current()

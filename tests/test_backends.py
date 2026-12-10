@@ -1793,6 +1793,75 @@ class TestMkvmergeBackend(unittest.TestCase):
             with patch.object(makemkv_backend.subprocess, "run", return_value=fail_proc):
                 self.assertFalse(makemkv_backend.eject_optical_drive("/dev/sr0"))
 
+    def test_v34_playlist_only_splits_audit_and_local_encode_cleanup(self) -> None:
+        from mkvmerge_backend import analyze_playlist_splits
+        from pipeline_worker import EncodeQueueWorker, PostProcessQueueWorker
+
+        sec = 1_000_000_000
+        # 8 chapters of 6 min each = 48 min (2x 24-min episodes)
+        chapters = [
+            ChapterInfo(chapter_number=i + 1, start_ns=i * 360 * sec, end_ns=(i + 1) * 360 * sec)
+            for i in range(8)
+        ]
+
+        # 1. Clean BD .mpls PlayItem boundaries -> exact splits, no audit
+        res_clean = analyze_playlist_splits(
+            chapters,
+            playitem_durations_ns=[1440 * sec, 1440 * sec],
+            is_multi_title=True,
+        )
+        self.assertTrue(res_clean.used_mpls)
+        self.assertEqual(res_clean.splits, [5])
+        self.assertEqual(res_clean.audit_reasons, [])
+
+        # 2. Missing .mpls data on multi-episode -> empty splits + Audit reason (no duration guessing!)
+        res_missing = analyze_playlist_splits(chapters, playitem_durations_ns=None, is_multi_title=True)
+        self.assertFalse(res_missing.used_mpls)
+        self.assertEqual(res_missing.splits, [])
+        self.assertTrue(any(r.startswith("Audit:") for r in res_missing.audit_reasons))
+
+        # 3. Single PlayItem on multi-episode -> empty splits + Audit reason
+        res_single = analyze_playlist_splits(chapters, playitem_durations_ns=[2880 * sec], is_multi_title=True)
+        self.assertEqual(res_single.splits, [])
+        self.assertTrue(any(r.startswith("Audit:") for r in res_single.audit_reasons))
+
+        # 4. Misaligned PlayItem boundary (>4s from any chapter start) -> empty splits + Audit reason
+        res_misaligned = analyze_playlist_splits(
+            chapters,
+            playitem_durations_ns=[1400 * sec, 1480 * sec],
+            is_multi_title=True,
+        )
+        self.assertEqual(res_misaligned.splits, [])
+        self.assertTrue(any(r.startswith("Audit:") for r in res_misaligned.audit_reasons))
+
+        # 5. Single-episode title with no .mpls -> no splits, no audit
+        res_ep = analyze_playlist_splits(chapters[:4], playitem_durations_ns=None, is_multi_title=False)
+        self.assertEqual(res_ep.splits, [])
+        self.assertEqual(res_ep.audit_reasons, [])
+
+        # 6. Batch episode cursor override & staged encode cleanup
+        ppw = PostProcessQueueWorker()
+        ppw.set_batch_episode_cursor("batch_1", 9)
+        self.assertEqual(ppw._batch_ep_cursors["batch_1"], 9)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run_1"
+            ready = root / "local_ready" / "Season 01"
+            ready.mkdir(parents=True)
+            ep1 = ready / "Show - S01E01.mkv"
+            ep2 = ready / "Show - S01E02.mkv"
+            ep1.write_bytes(b"1")
+            ep2.write_bytes(b"2")
+
+            # Removing ep1 keeps root because ep2 still remains
+            EncodeQueueWorker._cleanup_staged_encode_source(ep1, str(root))
+            self.assertFalse(ep1.exists())
+            self.assertTrue(root.exists())
+
+            # Removing ep2 cleans up the entire staging root
+            EncodeQueueWorker._cleanup_staged_encode_source(ep2, str(root))
+            self.assertFalse(root.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
