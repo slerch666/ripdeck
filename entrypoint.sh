@@ -10,13 +10,15 @@ for item in backups logs; do
 done
 
 # Persist config.json and profiles.json inside /app/config
+# Always create the symlinks (even before first-run creates the target files) so
+# ConfigManager.save() and ProfileManager.save() write directly to /app/config/.
 for file in config.json profiles.json; do
-  if [ -f "/app/config/${file}" ]; then
-    ln -sf "/app/config/${file}" "/app/${file}"
-  elif [ -f "/app/${file}" ] && [ ! -L "/app/${file}" ]; then
+  if [ -f "/app/${file}" ] && [ ! -L "/app/${file}" ] && [ ! -f "/app/config/${file}" ]; then
     mv "/app/${file}" "/app/config/${file}"
-    ln -sf "/app/config/${file}" "/app/${file}"
+  else
+    rm -f "/app/${file}"
   fi
+  ln -sfn "/app/config/${file}" "/app/${file}"
 done
 
 # Optional unattended config bootstrap (set RIPDECK_AUTO_INIT=true to skip First-Run Wizard)
