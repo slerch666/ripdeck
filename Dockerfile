@@ -1,0 +1,68 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    DISPLAY=:0 \
+    QT_QPA_PLATFORM=xcb
+
+# Leave empty to auto-detect the latest MakeMKV release during build, or pass e.g. --build-arg MAKEMKV_VERSION=1.18.1
+ARG MAKEMKV_VERSION=""
+
+# 1. Install runtime tools (MKVToolNix, FFmpeg, HandBrakeCLI, eject),
+#    Qt6/X11 libraries, noVNC/Xvfb GUI stack, and MakeMKV build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl wget gnupg \
+    python3 python3-venv python3-pip \
+    mkvtoolnix \
+    ffmpeg \
+    handbrake-cli \
+    eject \
+    xvfb x11vnc openbox novnc websockify \
+    libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+    libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+    libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 libdbus-1-3 \
+    libfontconfig1 libnss3 libasound2t64 \
+    build-essential pkg-config libc6-dev libssl-dev libexpat1-dev \
+    libavcodec-dev libgl1-mesa-dev qtbase5-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Build & install MakeMKV (makemkvcon) from source
+WORKDIR /tmp/makemkv-build
+RUN set -eux; \
+    VER="${MAKEMKV_VERSION}"; \
+    if [ -z "${VER}" ]; then \
+        VER="$(curl -fsSL https://www.makemkv.com/download/ \
+            | grep -oE 'makemkv-oss-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' \
+            | head -n1 \
+            | sed -E 's/makemkv-oss-(.*)\.tar\.gz/\1/')"; \
+    fi; \
+    test -n "${VER}"; \
+    echo "Building MakeMKV version ${VER}"; \
+    curl -fsSL "https://www.makemkv.com/download/makemkv-oss-${VER}.tar.gz" -o makemkv-oss.tar.gz; \
+    curl -fsSL "https://www.makemkv.com/download/makemkv-bin-${VER}.tar.gz" -o makemkv-bin.tar.gz; \
+    tar -xzf makemkv-oss.tar.gz; \
+    tar -xzf makemkv-bin.tar.gz; \
+    cd "makemkv-oss-${VER}"; \
+    ./configure --disable-gui; \
+    make -j"$(nproc)"; \
+    make install; \
+    cd "../makemkv-bin-${VER}"; \
+    mkdir -p tmp; \
+    touch tmp/eula_accepted; \
+    make -j"$(nproc)"; \
+    make install; \
+    ldconfig; \
+    rm -rf /tmp/makemkv-build
+
+# 3. Install RipDeck Python dependencies into /app/.venv
+WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+RUN python3 -m venv /app/.venv \
+    && /app/.venv/bin/pip install --no-cache-dir -r /app/requirements.txt
+
+# 4. Copy application source & normalize entrypoint line endings for Windows checkouts
+COPY . /app
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+
+EXPOSE 5800
+ENTRYPOINT ["/app/entrypoint.sh"]

@@ -1775,6 +1775,24 @@ class TestMkvmergeBackend(unittest.TestCase):
             dot_mkv.write_bytes(b"appledouble")
             self.assertEqual(collect_video_files([str(vid_dir)]), [real_mkv])
 
+    def test_linux_eject_optical_drive(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import makemkv_backend
+
+        with patch.object(makemkv_backend.sys, "platform", "linux"):
+            ok_proc = MagicMock(returncode=0)
+            with patch.object(makemkv_backend.subprocess, "run", return_value=ok_proc) as run_mock:
+                self.assertTrue(makemkv_backend.eject_optical_drive("/dev/sr0"))
+                run_mock.assert_called_once_with(["eject", "/dev/sr0"], capture_output=True, timeout=10)
+
+            with patch.object(makemkv_backend.subprocess, "run", return_value=ok_proc) as run_mock:
+                self.assertTrue(makemkv_backend.eject_optical_drive(""))
+                run_mock.assert_called_once_with(["eject"], capture_output=True, timeout=10)
+
+            fail_proc = MagicMock(returncode=1)
+            with patch.object(makemkv_backend.subprocess, "run", return_value=fail_proc):
+                self.assertFalse(makemkv_backend.eject_optical_drive("/dev/sr0"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -765,7 +765,7 @@ def _win32_ioctl_eject(drive_letter: str) -> bool:
 
 
 def eject_optical_drive(device_path: str) -> bool:
-    """Eject an optical drive (Win32 DeviceIoControl/WinMM on Windows, diskutil/drutil on macOS)."""
+    """Eject an optical drive (Win32 DeviceIoControl/WinMM on Windows, diskutil/drutil on macOS, eject on Linux)."""
     cleaned = (device_path or "").strip()
     if sys.platform == "darwin":
         try:
@@ -775,6 +775,13 @@ def eject_optical_drive(device_path: str) -> bool:
                 if proc.returncode == 0:
                     return True
             proc = subprocess.run(["drutil", "eject"], capture_output=True, timeout=10)
+            return proc.returncode == 0
+        except Exception:
+            return False
+    if sys.platform.startswith("linux"):
+        try:
+            cmd = ["eject", cleaned] if cleaned.startswith("/dev/") else ["eject"]
+            proc = subprocess.run(cmd, capture_output=True, timeout=10)
             return proc.returncode == 0
         except Exception:
             return False

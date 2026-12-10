@@ -1,0 +1,15 @@
+.git/
+.github/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+config.json
+profiles.json
+staging/
+backups/
+logs/
+RipDeck-macOS.zip
+.env
+docker-compose.override.yml

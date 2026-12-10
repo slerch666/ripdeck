@@ -1,0 +1,31 @@
+services:
+  ripdeck:
+    build: .
+    image: ripdeck:latest
+    container_name: ripdeck
+    restart: unless-stopped
+    ports:
+      - "5800:5800"
+    environment:
+      - MAKEMKV_KEY=${MAKEMKV_KEY:-}
+      - RIPDECK_AUTO_INIT=${RIPDECK_AUTO_INIT:-false}
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+      - OMDB_API_KEY=${OMDB_API_KEY:-}
+      - DISPLAY_WIDTH=${DISPLAY_WIDTH:-1920}
+      - DISPLAY_HEIGHT=${DISPLAY_HEIGHT:-1080}
+    devices:
+      # Identify your drive pairs on the host with: lsscsi -g
+      - /dev/sr0:/dev/sr0
+      - /dev/sg0:/dev/sg0
+      # Additional drives:
+      # - /dev/sr1:/dev/sr1
+      # - /dev/sg1:/dev/sg1
+      # Optional Intel QSV / AMD VAAPI GPU passthrough for HandBrakeCLI:
+      # - /dev/dri:/dev/dri
+    volumes:
+      - ${HOST_STAGING_DIR:-/fast-ssd/ripdeck-staging}:/app/staging
+      - ${HOST_CONFIG_DIR:-/opt/ripdeck/config}:/app/config
+      - ${HOST_MAKEMKV_DIR:-/opt/ripdeck/makemkv}:/root/.MakeMKV
+      - ${HOST_ANIME_DIR:-/mnt/anime}:/media/anime
+      - ${HOST_TV_DIR:-/mnt/tv}:/media/tv
+      - ${HOST_MOVIES_DIR:-/mnt/movies}:/media/movies
