@@ -9,3 +9,5 @@ backups/
 logs/
 .pytest_cache/
 RipDeck-macOS.zip
+data/
+.env

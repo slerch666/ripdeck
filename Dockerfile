@@ -27,21 +27,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Build & install MakeMKV (makemkvcon) from source
+#    Resolve latest version from the MakeMKV Linux forum post, falling back to makemkv.com/download/,
+#    then download tarballs + SHA256 manifest from download.makemkv.com/download/.
 WORKDIR /tmp/makemkv-build
 RUN set -eux; \
     VER="${MAKEMKV_VERSION}"; \
     if [ -z "${VER}" ]; then \
-        VER="$(curl -fsSL https://www.makemkv.com/download/ \
+        VER="$(curl -fsSL "https://forum.makemkv.com/forum/viewtopic.php?f=3&t=224" \
             | grep -oE 'makemkv-oss-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' \
             | head -n1 \
-            | sed -E 's/makemkv-oss-(.*)\.tar\.gz/\1/')"; \
+            | sed -E 's/makemkv-oss-(.*)\.tar\.gz/\1/' || true)"; \
+    fi; \
+    if [ -z "${VER}" ]; then \
+        VER="$(curl -fsSL "https://www.makemkv.com/download/" \
+            | grep -oE 'Setup_MakeMKV_v[0-9]+\.[0-9]+\.[0-9]+\.exe' \
+            | head -n1 \
+            | sed -E 's/Setup_MakeMKV_v(.*)\.exe/\1/' || true)"; \
     fi; \
     test -n "${VER}"; \
     echo "Building MakeMKV version ${VER}"; \
-    curl -fsSL "https://www.makemkv.com/download/makemkv-oss-${VER}.tar.gz" -o makemkv-oss.tar.gz; \
-    curl -fsSL "https://www.makemkv.com/download/makemkv-bin-${VER}.tar.gz" -o makemkv-bin.tar.gz; \
-    tar -xzf makemkv-oss.tar.gz; \
-    tar -xzf makemkv-bin.tar.gz; \
+    curl -fsSL "https://download.makemkv.com/download/makemkv-oss-${VER}.tar.gz" -o "makemkv-oss-${VER}.tar.gz"; \
+    curl -fsSL "https://download.makemkv.com/download/makemkv-bin-${VER}.tar.gz" -o "makemkv-bin-${VER}.tar.gz"; \
+    if curl -fsSL "https://download.makemkv.com/download/makemkv-sha-${VER}.txt" -o makemkv-sha.txt; then \
+        grep -E "makemkv-(oss|bin)-${VER}\.tar\.gz" makemkv-sha.txt | sha256sum -c -; \
+    fi; \
+    tar -xzf "makemkv-oss-${VER}.tar.gz"; \
+    tar -xzf "makemkv-bin-${VER}.tar.gz"; \
     cd "makemkv-oss-${VER}"; \
     ./configure --disable-gui; \
     make -j"$(nproc)"; \

@@ -10,6 +10,7 @@ profiles.json
 staging/
 backups/
 logs/
+data/
 RipDeck-macOS.zip
 .env
 docker-compose.override.yml
