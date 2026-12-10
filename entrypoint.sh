@@ -58,10 +58,19 @@ fi
 # Start virtual X11 display, window manager, VNC, and noVNC web UI on port 5800
 WIDTH="${DISPLAY_WIDTH:-1920}"
 HEIGHT="${DISPLAY_HEIGHT:-1080}"
-Xvfb :0 -screen 0 "${WIDTH}x${HEIGHT}x24" &
-sleep 1
+rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+Xvfb :0 -screen 0 "${WIDTH}x${HEIGHT}x24" -nolisten tcp &
+
+# Wait for Xvfb socket to be ready before starting Openbox and x11vnc
+for _ in $(seq 1 30); do
+  if [ -S /tmp/.X11-unix/X0 ]; then
+    break
+  fi
+  sleep 0.2
+done
+
 openbox &
-x11vnc -display :0 -forever -shared -nopw -rfbport 5900 -quiet &
-websockify --web=/usr/share/novnc/ 5800 localhost:5900 &
+x11vnc -display :0 -forever -shared -nopw -rfbport 5900 -listen 127.0.0.1 -noxdamage &
+websockify --web=/usr/share/novnc/ 5800 127.0.0.1:5900 &
 
 exec /app/.venv/bin/python /app/main.py "$@"
