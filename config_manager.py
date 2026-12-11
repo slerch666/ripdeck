@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+import hashlib
 import json
 import locale
 import logging
@@ -765,6 +766,9 @@ class AppConfig:
     remind_compress_settings: bool = True
     enable_notification_sounds: bool = True
     direct_rip_skip_remux: bool = False
+    last_backup_dir: str = ""
+    last_backup_fingerprint: str = ""
+    prompt_backup_on_close: bool = True
 
     def __post_init__(self) -> None:
         if not self.libraries:
@@ -1150,6 +1154,9 @@ class ConfigManager:
             remind_compress_settings=bool(raw.get("remind_compress_settings", defaults.remind_compress_settings)),
             enable_notification_sounds=bool(raw.get("enable_notification_sounds", defaults.enable_notification_sounds)),
             direct_rip_skip_remux=bool(raw.get("direct_rip_skip_remux", defaults.direct_rip_skip_remux)),
+            last_backup_dir=str(raw.get("last_backup_dir", defaults.last_backup_dir)),
+            last_backup_fingerprint=str(raw.get("last_backup_fingerprint", defaults.last_backup_fingerprint)),
+            prompt_backup_on_close=bool(raw.get("prompt_backup_on_close", defaults.prompt_backup_on_close)),
         )
 
         valid_profiles = (
@@ -1245,6 +1252,76 @@ def create_settings_backup(
     }
     (snap_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return snap_dir
+
+
+def compute_settings_fingerprint(config_path: Path, profiles_path: Path) -> str:
+    """Return a stable SHA-256 fingerprint of config.json and profiles.json (ignoring backup metadata fields)."""
+    h = hashlib.sha256()
+    if config_path.is_file():
+        try:
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                filtered = {
+                    k: v
+                    for k, v in raw.items()
+                    if k not in ("last_backup_dir", "last_backup_fingerprint", "prompt_backup_on_close")
+                }
+                h.update(json.dumps(filtered, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            h.update(config_path.read_bytes())
+    h.update(b"\x00")
+    if profiles_path.is_file():
+        try:
+            h.update(profiles_path.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+def export_settings_backup(
+    dest_dir: Path,
+    config_path: Path,
+    profiles_path: Path,
+    reason: str = "export",
+) -> Path:
+    """Export a timestamped RipDeck_Backup_* folder (config.json, profiles.json, manifest.json) into dest_dir."""
+    root = Path(dest_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    base_name = f"RipDeck_Backup_{now.strftime('%Y%m%d_%H%M%S')}"
+    out_dir = root / base_name
+    suffix = 2
+    while out_dir.exists():
+        out_dir = root / f"{base_name}_{suffix}"
+        suffix += 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    has_cfg = False
+    active_prof = ""
+    if config_path.is_file():
+        shutil.copy2(config_path, out_dir / "config.json")
+        has_cfg = True
+        try:
+            parsed = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                active_prof = str(parsed.get("active_profile", ""))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    has_prof = False
+    if profiles_path.is_file():
+        shutil.copy2(profiles_path, out_dir / "profiles.json")
+        has_prof = True
+
+    manifest = {
+        "reason": reason,
+        "created_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "has_config": has_cfg,
+        "has_profiles": has_prof,
+        "active_profile": active_prof,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return out_dir
 
 
 def list_settings_backups(base_dir: Path) -> list[BackupSnapshot]:

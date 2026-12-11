@@ -1927,6 +1927,33 @@ class TestMkvmergeBackend(unittest.TestCase):
                         self.assertIn("vaapi_h265_10bit", found)
                         self.assertIn("nvenc_h265", found)
 
+    def test_v37_backup_export_and_fingerprint(self) -> None:
+        from config_manager import compute_settings_fingerprint, export_settings_backup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_p = base / "config.json"
+            prof_p = base / "profiles.json"
+            cfg_p.write_text('{"active_profile": "General", "last_backup_dir": "A"}', encoding="utf-8")
+            prof_p.write_text('{"profiles": []}', encoding="utf-8")
+
+            fp1 = compute_settings_fingerprint(cfg_p, prof_p)
+            # Changing backup metadata alone must NOT change fingerprint
+            cfg_p.write_text('{"active_profile": "General", "last_backup_dir": "B"}', encoding="utf-8")
+            fp2 = compute_settings_fingerprint(cfg_p, prof_p)
+            self.assertEqual(fp1, fp2)
+
+            # Changing real setting MUST change fingerprint
+            cfg_p.write_text('{"active_profile": "Movies", "last_backup_dir": "B"}', encoding="utf-8")
+            fp3 = compute_settings_fingerprint(cfg_p, prof_p)
+            self.assertNotEqual(fp1, fp3)
+
+            dest = base / "cloud_backup"
+            out_dir = export_settings_backup(dest, cfg_p, prof_p, reason="test")
+            self.assertTrue((out_dir / "config.json").is_file())
+            self.assertTrue((out_dir / "profiles.json").is_file())
+            self.assertTrue((out_dir / "manifest.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

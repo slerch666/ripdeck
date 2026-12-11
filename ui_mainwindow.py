@@ -74,12 +74,14 @@ from config_manager import (
     TITLE_STRATEGIES,
     available_tv_providers,
     check_library_path,
+    compute_settings_fingerprint,
     create_settings_backup,
     detect_ffmpeg_path,
     detect_handbrake_path,
     detect_makemkv_path,
     detect_mkvmerge_path,
     detect_system_language,
+    export_settings_backup,
     find_orphaned_staged_rips,
     get_profile,
     init_file_logger,
@@ -1521,6 +1523,11 @@ class BackupRestoreDialog(QDialog):
         self.restore_btn.setObjectName("approveBtn")
         self.restore_btn.clicked.connect(self._restore_selected)
         btn_row.addWidget(self.restore_btn)
+
+        export_btn = QPushButton("Back Up Files to Folder...")
+        export_btn.setToolTip("Copy config.json and profiles.json to a chosen folder (e.g. OneDrive, NAS, or USB drive).")
+        export_btn.clicked.connect(self._export_to_folder)
+        btn_row.addWidget(export_btn)
         btn_row.addStretch(1)
 
         close_btn = QPushButton("Close")
@@ -1552,6 +1559,16 @@ class BackupRestoreDialog(QDialog):
         snap_path = create_settings_backup(self.base_dir, self.config_path, self.profiles_path, reason="manual")
         self._reload_list()
         QMessageBox.information(self, "Backup Created", f"Saved snapshot:\n{snap_path.name}")
+
+    def _export_to_folder(self) -> None:
+        dest = QFileDialog.getExistingDirectory(self, "Choose Folder to Save RipDeck Backup")
+        if not dest:
+            return
+        try:
+            out_dir = export_settings_backup(Path(dest), self.config_path, self.profiles_path, reason="manual_export")
+            QMessageBox.information(self, "Backup Saved", f"Backed up settings & profiles to:\n{out_dir}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Backup Failed", f"Could not write backup:\n{exc}")
 
     def _restore_selected(self) -> None:
         row = self.list_widget.currentRow()
@@ -3377,6 +3394,7 @@ class MainWindow(QMainWindow):
         self._meta_target_mode: str = "mode_a"
         self._meta_target_disc_spec: str = ""
         self._meta_fetch_active: bool = False
+        self._prompt_on_close_allowed: bool = bool(auto_detect_drives)
 
         self.queue_manager = QueueManager(self)
         self.queue_manager.log_line.connect(self.append_log)
@@ -3425,6 +3443,31 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(1100, self._check_orphaned_staged_rips)
 
     def closeEvent(self, event) -> None:
+        if self._prompt_on_close_allowed and self.config.prompt_backup_on_close:
+            cur_fp = compute_settings_fingerprint(
+                self.config_manager.config_path,
+                self.profile_manager.profiles_path,
+            )
+            if cur_fp != (self.config.last_backup_fingerprint or ""):
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setWindowTitle("Back Up Settings & Profiles?")
+                box.setText("Your RipDeck settings or profiles are new or updated since your last backup.")
+                box.setInformativeText("Would you like to back up config.json and profiles.json to a folder before closing?")
+                backup_btn = box.addButton("Back Up Now...", QMessageBox.ButtonRole.AcceptRole)
+                skip_btn = box.addButton("Close Without Backup", QMessageBox.ButtonRole.RejectRole)
+                mute_btn = box.addButton("Don't Ask Again", QMessageBox.ButtonRole.DestructiveRole)
+                box.setDefaultButton(backup_btn)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked == backup_btn:
+                    self._backup_files_to_folder()
+                elif clicked == mute_btn:
+                    self.config.prompt_backup_on_close = False
+                    self.config_manager.save(self.config)
+                elif clicked != skip_btn:
+                    event.ignore()
+                    return
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
         for worker in list(self._disc_workers.values()):
@@ -3475,6 +3518,11 @@ class MainWindow(QMainWindow):
         self.theme_btn.setToolTip("Switch between System, Dark, Light, High Contrast, and preset or custom accent colors.")
         self.theme_btn.clicked.connect(self._open_theme_dialog)
         top_bar.addWidget(self.theme_btn)
+
+        self.backup_files_btn = QPushButton("Back Up Files...")
+        self.backup_files_btn.setToolTip("Back up config.json and profiles.json to a chosen folder (e.g. cloud drive, NAS, or USB)")
+        self.backup_files_btn.clicked.connect(self._backup_files_to_folder)
+        top_bar.addWidget(self.backup_files_btn)
 
         self.settings_btn = QPushButton("Settings...")
         self.settings_btn.clicked.connect(self._open_settings)
@@ -5052,6 +5100,29 @@ class MainWindow(QMainWindow):
         dlg.exec()
         if restored["ok"] and isinstance(parent_dialog, QDialog) and parent_dialog.isVisible():
             parent_dialog.reject()
+
+    def _backup_files_to_folder(self) -> None:
+        start_dir = self.config.last_backup_dir or str(Path.home())
+        dest = QFileDialog.getExistingDirectory(self, "Choose Folder to Back Up RipDeck Files", start_dir)
+        if not dest:
+            return
+        try:
+            out_dir = export_settings_backup(
+                Path(dest),
+                self.config_manager.config_path,
+                self.profile_manager.profiles_path,
+                reason="manual_backup",
+            )
+            self.config.last_backup_dir = str(Path(dest))
+            self.config.last_backup_fingerprint = compute_settings_fingerprint(
+                self.config_manager.config_path,
+                self.profile_manager.profiles_path,
+            )
+            self.config_manager.save(self.config)
+            self.append_log(f"[backup] Exported settings & profiles -> {out_dir}")
+            QMessageBox.information(self, "Backup Saved", f"Backed up settings & profiles to:\n{out_dir}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Backup Failed", f"Could not write backup:\n{exc}")
 
     def _run_setup_wizard_from_settings(self, settings_dlg: Optional[QDialog] = None) -> None:
         box = QMessageBox(settings_dlg or self)
