@@ -72,6 +72,7 @@ from config_manager import (
     SUBTITLE_MODES,
     TITLE_STRATEGIES,
     available_tv_providers,
+    check_library_path,
     create_settings_backup,
     detect_ffmpeg_path,
     detect_handbrake_path,
@@ -2174,10 +2175,14 @@ class SettingsDialog(QDialog):
         self.browse_lib_btn.clicked.connect(self._browse_selected_library)
         self.remove_lib_btn = QPushButton("Remove")
         self.remove_lib_btn.clicked.connect(self._remove_library)
+        self.test_libs_btn = QPushButton("Test Library Paths")
+        self.test_libs_btn.setToolTip("Verify each library folder (and staging folder) exists, is writable, and see visible subfolder count.")
+        self.test_libs_btn.clicked.connect(self._test_library_paths)
         lib_btns.addWidget(self.add_lib_btn)
         lib_btns.addWidget(self.edit_lib_btn)
         lib_btns.addWidget(self.browse_lib_btn)
         lib_btns.addWidget(self.remove_lib_btn)
+        lib_btns.addWidget(self.test_libs_btn)
         lib_btns.addStretch(1)
         lib_layout.addLayout(lib_btns)
         form.addRow("Library Destinations:", lib_wrap)
@@ -2334,6 +2339,30 @@ class SettingsDialog(QDialog):
         dlg = NetworkShareDialog(self)
         dlg.drive_mapped.connect(self._on_drive_mapped)
         dlg.exec()
+
+    def _test_library_paths(self) -> None:
+        lines: list[str] = []
+        checks: list[tuple[str, str]] = [(f"{lib.name} ({lib.kind})", lib.root_dir) for lib in self._libraries]
+        staging_txt = self.staging_edit.text().strip()
+        if staging_txt:
+            checks.append(("Staging Directory", staging_txt))
+        for label, path_str in checks:
+            st = check_library_path(path_str)
+            if not st.exists:
+                lines.append(f"❌ {label}: {st.path or '(empty)'} — {st.error}")
+            elif not st.writable:
+                lines.append(f"❌ {label}: {st.path} — NOT writable ({st.error or 'permission denied'})")
+            elif st.suspicious_empty_mount:
+                free_gb = st.free_bytes / (1024 ** 3)
+                lines.append(
+                    f"⚠️ {label}: {st.path} — writable ({free_gb:.1f} GB free), but 0 subfolders visible & not a mountpoint (verify NAS/NFS mount)"
+                )
+            else:
+                free_gb = st.free_bytes / (1024 ** 3)
+                lines.append(
+                    f"✅ {label}: {st.path} — OK (writable, {st.subfolder_count} subfolder(s), {free_gb:.1f} GB free)"
+                )
+        QMessageBox.information(self, "Library & Staging Path Check", "\n".join(lines) or "No libraries configured.")
 
     def _on_drive_mapped(self, mapped_root: str) -> None:
         row = self.libs_table.currentRow()
@@ -7191,6 +7220,34 @@ class MainWindow(QMainWindow):
                 self._open_settings()
                 return
             if clicked != proceed_btn:
+                return
+
+        # Pre-rip destination & mount sanity check
+        dest_issues: list[str] = []
+        dest_targets: list[tuple[str, Path]] = [("Library Output", lib_root)]
+        if any(self._get_title_role(t) == "Extra" for t in checked_titles) and extras_out_dir != main_out_dir:
+            dest_targets.append(("Extras Output", extras_out_dir))
+        for d_label, d_path in dest_targets:
+            st = check_library_path(d_path)
+            if not st.exists:
+                dest_issues.append(f"• {d_label} ({st.path}): directory does not exist.")
+            elif not st.writable:
+                dest_issues.append(f"• {d_label} ({st.path}): not writable ({st.error or 'permission denied'}).")
+            elif st.suspicious_empty_mount:
+                dest_issues.append(
+                    f"• {d_label} ({st.path}): 0 subfolders visible and not a mountpoint — if this is a NAS/NFS share, it may be unmounted."
+                )
+        if dest_issues:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Destination / Mount Check")
+            box.setText("There may be an issue with your destination folder:\n\n" + "\n".join(dest_issues))
+            box.setInformativeText("Fix the folder/mount in Settings (or on your host), or continue anyway?")
+            cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            proceed_btn = box.addButton("Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(cancel_btn)
+            box.exec()
+            if box.clickedButton() != proceed_btn:
                 return
 
         # Pre-rip free-space check (silent unless staging or output free space is tighter than selected titles)

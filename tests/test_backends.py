@@ -1862,6 +1862,39 @@ class TestMkvmergeBackend(unittest.TestCase):
             EncodeQueueWorker._cleanup_staged_encode_source(ep2, str(root))
             self.assertFalse(root.exists())
 
+    def test_v35_docker_config_dir_and_library_path_check(self) -> None:
+        import os
+        from unittest.mock import patch
+        from config_manager import check_library_path, resolve_app_config_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. RIPDECK_CONFIG_DIR env override
+            env_cfg = base / "mounted_cfg"
+            with patch.dict(os.environ, {"RIPDECK_CONFIG_DIR": str(env_cfg)}):
+                self.assertEqual(resolve_app_config_dir(base), env_cfg)
+
+            # 2. Subfolder config/ auto-detected when profiles.json or config.json exists
+            with patch.dict(os.environ, {"RIPDECK_CONFIG_DIR": ""}):
+                self.assertEqual(resolve_app_config_dir(base), base)
+                sub_cfg = base / "config"
+                sub_cfg.mkdir()
+                (sub_cfg / "profiles.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(resolve_app_config_dir(base), sub_cfg)
+
+            # 3. check_library_path missing vs valid with subfolders
+            missing = check_library_path(base / "does_not_exist")
+            self.assertFalse(missing.exists)
+            self.assertFalse(missing.writable)
+
+            lib_dir = base / "tv"
+            (lib_dir / "Show A").mkdir(parents=True)
+            ok = check_library_path(lib_dir)
+            self.assertTrue(ok.exists)
+            self.assertTrue(ok.writable)
+            self.assertEqual(ok.subfolder_count, 1)
+            self.assertFalse(ok.suspicious_empty_mount)
+
 
 if __name__ == "__main__":
     unittest.main()

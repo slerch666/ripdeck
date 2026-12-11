@@ -9,6 +9,7 @@ import json
 import locale
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import re
 import shutil
@@ -489,12 +490,87 @@ LEGACY_PROFILE_NAME_MAP: dict[str, str] = {
 PROFILES: dict[str, PublisherProfile] = BUILTIN_PROFILES
 
 
+def resolve_app_config_dir(base_dir: Path) -> Path:
+    """Resolve persistent config directory (honors RIPDECK_CONFIG_DIR for Docker/Linux)."""
+    env_dir = (os.environ.get("RIPDECK_CONFIG_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir)
+    sub_cfg = base_dir / "config"
+    if sub_cfg.is_dir() and ((sub_cfg / "config.json").is_file() or (sub_cfg / "profiles.json").is_file()):
+        return sub_cfg
+    return base_dir
+
+
+@dataclass
+class LibraryPathStatus:
+    """Result of probing a library or staging directory for existence, writability, and mount health."""
+
+    path: str
+    exists: bool
+    writable: bool
+    subfolder_count: int = 0
+    free_bytes: int = 0
+    suspicious_empty_mount: bool = False
+    error: str = ""
+
+
+def check_library_path(root_dir: str | Path) -> LibraryPathStatus:
+    """Check whether a library/staging path exists, is writable, and looks mounted."""
+    raw = str(root_dir or "").strip()
+    if not raw:
+        return LibraryPathStatus(path="", exists=False, writable=False, error="Path is empty.")
+    p = Path(raw)
+    if not p.exists() or not p.is_dir():
+        return LibraryPathStatus(path=str(p), exists=False, writable=False, error="Directory does not exist.")
+
+    subfolders = 0
+    try:
+        for entry in p.iterdir():
+            if entry.is_dir() and not entry.name.startswith("."):
+                subfolders += 1
+    except OSError as exc:
+        return LibraryPathStatus(path=str(p), exists=True, writable=False, error=f"Cannot list directory: {exc}")
+
+    writable = False
+    write_err = ""
+    probe = p / f".ripdeck_write_test_{os.getpid()}"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        writable = True
+    except OSError as exc:
+        write_err = str(exc)
+
+    free_bytes = 0
+    try:
+        free_bytes = shutil.disk_usage(p).free
+    except OSError:
+        pass
+
+    norm = str(p).replace("\\", "/")
+    suspicious_empty = bool(
+        subfolders == 0
+        and (norm.startswith("/media/") or norm.startswith("/mnt/"))
+        and not os.path.ismount(p)
+    )
+    return LibraryPathStatus(
+        path=str(p),
+        exists=True,
+        writable=writable,
+        subfolder_count=subfolders,
+        free_bytes=free_bytes,
+        suspicious_empty_mount=suspicious_empty,
+        error=write_err,
+    )
+
+
 class ProfileManager:
     """Manages read-only built-in profiles and user custom profiles in profiles.json."""
 
     def __init__(self, profiles_path: Optional[Path] = None) -> None:
         self.base_dir = Path(__file__).resolve().parent
-        self.profiles_path = Path(profiles_path) if profiles_path else self.base_dir / "profiles.json"
+        cfg_dir = resolve_app_config_dir(self.base_dir)
+        self.profiles_path = Path(profiles_path) if profiles_path else cfg_dir / "profiles.json"
         self.custom_profiles: dict[str, PublisherProfile] = {}
         self.load()
 
@@ -963,7 +1039,8 @@ class ConfigManager:
 
     def __init__(self, config_path: Optional[Path] = None, profile_manager: Optional[ProfileManager] = None) -> None:
         self.base_dir = Path(__file__).resolve().parent
-        self.config_path = Path(config_path) if config_path else self.base_dir / "config.json"
+        cfg_dir = resolve_app_config_dir(self.base_dir)
+        self.config_path = Path(config_path) if config_path else cfg_dir / "config.json"
         self.profile_manager = profile_manager
 
     def load(self) -> AppConfig:

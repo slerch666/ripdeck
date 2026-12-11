@@ -2,6 +2,9 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    RIPDECK_CONFIG_DIR=/app/config \
     DISPLAY=:0 \
     QT_QPA_PLATFORM=xcb
 
@@ -22,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
     libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 libdbus-1-3 \
     libfontconfig1 libnss3 libasound2t64 \
+    fonts-noto-core fonts-noto-cjk \
     build-essential pkg-config libc6-dev libssl-dev libexpat1-dev \
     libavcodec-dev libgl1-mesa-dev qtbase5-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*

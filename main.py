@@ -36,12 +36,17 @@ def main(argv: list[str] | None = None) -> int:
     apply_theme(app, cfg.theme_mode, cfg.theme_accent, cfg.theme_custom_accent)
 
     if not smoke_test and not config_mgr.config_path.is_file():
-        wizard = FirstRunDialog(cfg, profile_mgr)
-        if wizard.exec() == QDialog.DialogCode.Accepted:
-            cfg = wizard.apply_choices()
-        else:
+        if profile_mgr.profiles_path.is_file():
+            # Reuse persisted profiles (e.g. Docker /app/config rebuild) without re-prompting to rebuild them.
             cfg.first_run_completed = True
-        config_mgr.save(cfg)
+            config_mgr.save(cfg)
+        else:
+            wizard = FirstRunDialog(cfg, profile_mgr)
+            if wizard.exec() == QDialog.DialogCode.Accepted:
+                cfg = wizard.apply_choices()
+            else:
+                cfg.first_run_completed = True
+            config_mgr.save(cfg)
 
     window = MainWindow(
         config_manager=config_mgr,
