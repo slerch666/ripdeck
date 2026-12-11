@@ -15,6 +15,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractScrollArea,
     QApplication,
     QCheckBox,
     QColorDialog,
@@ -327,8 +328,12 @@ class TrackTriageWidget(QGroupBox):
         self.table.verticalHeader().setVisible(False)
         self.table.itemChanged.connect(self._on_item_changed)
         tth = self.table.horizontalHeader()
-        tth.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        tth.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        for col_idx, width in enumerate((44, 48, 66, 72, 200, 110, 74, 220)):
+            tth.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col_idx, width)
+        tth.setStretchLastSection(True)
+        self.table.setMinimumWidth(0)
+        self.table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         layout.addWidget(self.table, 1)
 
         btns = QHBoxLayout()
@@ -398,8 +403,7 @@ class TrackTriageWidget(QGroupBox):
                     forced_item.setText("—")
                 self.table.setItem(row, 9, forced_item)
 
-            self.table.resizeColumnsToContents()
-            self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+            self._populate_done_no_resize = True
         finally:
             self._updating = False
 
@@ -468,7 +472,12 @@ class ChapterMapperWidget(QGroupBox):
         self.table.verticalHeader().setVisible(False)
         self.table.itemChanged.connect(self._on_item_changed)
         chh = self.table.horizontalHeader()
-        chh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        for col_idx, width in enumerate((50, 74, 72, 84, 84, 110, 220)):
+            chh.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col_idx, width)
+        chh.setStretchLastSection(True)
+        self.table.setMinimumWidth(0)
+        self.table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         layout.addWidget(self.table, 1)
 
         btn_row = QHBoxLayout()
@@ -665,8 +674,7 @@ class ChapterMapperWidget(QGroupBox):
                         cell_item.setForeground(QColor("#94a3b8"))
                     self.table.setItem(r_idx, c_idx, cell_item)
 
-            self.table.resizeColumnsToContents()
-            self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+            pass
 
             active = [str(c) for c in self.split_chapters()]
             self.splits_edit.blockSignals(True)
@@ -3388,6 +3396,7 @@ class MainWindow(QMainWindow):
         self.queue_manager.encode_outcome_recorded.connect(self._on_encode_outcome_recorded)
 
         self.setWindowTitle("RipDeck — Multi-Drive Blu-ray/DVD Rip, Remux & Compression Pipeline")
+        self.setMinimumSize(900, 620)
         self.resize(1360, 900)
 
         self._build_ui()
@@ -3590,6 +3599,8 @@ class MainWindow(QMainWindow):
 
         self.disc_badge_label = QLabel("")
         self.disc_badge_label.setObjectName("accentText")
+        self.disc_badge_label.setWordWrap(True)
+        self.disc_badge_label.setMinimumWidth(0)
         self.disc_badge_label.setVisible(False)
         tab_a_layout.addWidget(self.disc_badge_label)
 
@@ -3628,9 +3639,12 @@ class MainWindow(QMainWindow):
         self.titles_table.verticalHeader().setVisible(False)
         self.titles_table.itemChanged.connect(self._on_title_item_changed)
         th = self.titles_table.horizontalHeader()
-        th.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
-        th.setSectionResizeMode(10, QHeaderView.ResizeMode.ResizeToContents)
-        th.setSectionResizeMode(11, QHeaderView.ResizeMode.ResizeToContents)
+        for col_idx, width in enumerate((44, 48, 56, 120, 110, 140, 74, 72, 78, 220, 220, 240)):
+            th.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            self.titles_table.setColumnWidth(col_idx, width)
+        th.setStretchLastSection(True)
+        self.titles_table.setMinimumWidth(0)
+        self.titles_table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         tab_a_layout.addWidget(self.titles_table, 1)
 
         title_actions = QHBoxLayout()
@@ -4458,8 +4472,12 @@ class MainWindow(QMainWindow):
         self.jobs_active_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.jobs_active_table.verticalHeader().setVisible(False)
         jah = self.jobs_active_table.horizontalHeader()
-        jah.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        jah.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        for col_idx, width in enumerate((80, 160, 120, 260, 280)):
+            jah.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            self.jobs_active_table.setColumnWidth(col_idx, width)
+        jah.setStretchLastSection(True)
+        self.jobs_active_table.setMinimumWidth(0)
+        self.jobs_active_table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         ab_layout.addWidget(self.jobs_active_table, 1)
 
         ab_btns = QHBoxLayout()
@@ -4497,8 +4515,12 @@ class MainWindow(QMainWindow):
         self.jobs_done_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.jobs_done_table.verticalHeader().setVisible(False)
         jdh = self.jobs_done_table.horizontalHeader()
-        jdh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        jdh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for col_idx, width in enumerate((80, 90, 200, 95, 240, 260)):
+            jdh.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.Interactive)
+            self.jobs_done_table.setColumnWidth(col_idx, width)
+        jdh.setStretchLastSection(True)
+        self.jobs_done_table.setMinimumWidth(0)
+        self.jobs_done_table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         db_layout.addWidget(self.jobs_done_table, 1)
 
         db_btns = QHBoxLayout()
@@ -4622,6 +4644,8 @@ class MainWindow(QMainWindow):
 
         self.process_status_label = QLabel("Queue idle (0 pending).")
         self.process_status_label.setObjectName("successText")
+        self.process_status_label.setMinimumWidth(0)
+        self.process_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         fl.addWidget(self.process_status_label, 1, 2, 1, 4)
 
         # Row 2: Auto-Hiding Video Compression Progress (only visible while encoding or queued)
@@ -4632,6 +4656,8 @@ class MainWindow(QMainWindow):
         self.footer_compress_bar.setMinimumWidth(200)
         self.footer_compress_status = QLabel("Compression queue idle.")
         self.footer_compress_status.setObjectName("accentText")
+        self.footer_compress_status.setMinimumWidth(0)
+        self.footer_compress_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         fl.addWidget(self.footer_compress_label, 2, 0)
         fl.addWidget(self.footer_compress_bar, 2, 1)
         fl.addWidget(self.footer_compress_status, 2, 2, 1, 4)
@@ -7038,9 +7064,6 @@ class MainWindow(QMainWindow):
                 out_item = QTableWidgetItem(assigned)
                 out_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 self.titles_table.setItem(row, 11, out_item)
-
-            self.titles_table.resizeColumnsToContents()
-            self.titles_table.horizontalHeader().setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
         finally:
             self._updating_tables = False
         self._update_empty_hint()
