@@ -1895,6 +1895,38 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertEqual(ok.subfolder_count, 1)
             self.assertFalse(ok.suspicious_empty_mount)
 
+    def test_v36_linux_vaapi_encoders_and_hw_detection(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import handbrake_backend
+        from handbrake_backend import build_handbrake_cmd, detect_available_hw_encoders, resolve_encoder_for_platform
+
+        self.assertEqual(resolve_encoder_for_platform("vce_h265", "linux"), "vaapi_h265")
+        self.assertEqual(resolve_encoder_for_platform("vce_h265_10bit", "linux"), "vaapi_h265_10bit")
+        self.assertEqual(resolve_encoder_for_platform("vaapi_h265", "win32"), "vce_h265")
+        self.assertEqual(resolve_encoder_for_platform("nvenc_h265", "linux"), "nvenc_h265")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_hb = Path(tmp) / "HandBrakeCLI"
+            fake_hb.write_text("bin", encoding="utf-8")
+            with patch.object(handbrake_backend.sys, "platform", "linux"):
+                cmd = build_handbrake_cmd(
+                    str(fake_hb),
+                    Path(tmp) / "in.mkv",
+                    Path(tmp) / "out.mkv",
+                    encoder_override="vce_h265",
+                    quality_rf=21,
+                )
+                self.assertIn("vaapi_h265", cmd)
+                self.assertNotIn("--encoder-preset", cmd)
+
+                mock_proc = MagicMock(stdout="Available encoders: x265 vaapi_h265 vaapi_h265_10bit nvenc_h265", stderr="")
+                with patch.object(handbrake_backend.subprocess, "run", return_value=mock_proc):
+                    with patch.object(handbrake_backend.Path, "exists", return_value=True):
+                        found = detect_available_hw_encoders(str(fake_hb))
+                        self.assertIn("vaapi_h265", found)
+                        self.assertIn("vaapi_h265_10bit", found)
+                        self.assertIn("nvenc_h265", found)
+
 
 if __name__ == "__main__":
     unittest.main()

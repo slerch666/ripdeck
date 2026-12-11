@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mkvtoolnix \
     ffmpeg \
     handbrake-cli \
+    mesa-va-drivers libva-drm2 vainfo \
     eject \
     xvfb tigervnc-standalone-server openbox novnc websockify \
     libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \

@@ -23,8 +23,16 @@ services:
       # Additional drives:
       # - /dev/sr1:/dev/sr1
       # - /dev/sg1:/dev/sg1
-      # Optional Intel QSV / AMD VAAPI GPU passthrough for HandBrakeCLI:
+      # Optional Intel QSV / AMD VAAPI GPU passthrough for HandBrakeCLI (uncomment to enable):
       # - /dev/dri:/dev/dri
+    # Optional NVIDIA NVENC GPU passthrough (requires nvidia-container-toolkit on host):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu, video]
     volumes:
       - ${HOST_STAGING_DIR:-./data/staging}:/app/staging
       - ${HOST_CONFIG_DIR:-./data/config}:/app/config

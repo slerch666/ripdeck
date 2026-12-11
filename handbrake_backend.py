@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Optional
@@ -71,14 +72,63 @@ COMPRESSION_AUDIO_MODES: tuple[tuple[str, str], ...] = (
 
 COMPRESSION_ENCODERS: tuple[tuple[str, str], ...] = (
     ("", "Preset Default (Software CPU)"),
-    ("vce_h265", "AMD GPU — H.265 (VCE, Very Fast)"),
-    ("vce_h265_10bit", "AMD GPU — H.265 10-bit (VCE)"),
+    ("vce_h265", "AMD GPU (Windows) — H.265 (VCE, Very Fast)"),
+    ("vce_h265_10bit", "AMD GPU (Windows) — H.265 10-bit (VCE)"),
+    ("vaapi_h265", "AMD / Intel GPU (Linux) — H.265 (VAAPI, Very Fast)"),
+    ("vaapi_h265_10bit", "AMD / Intel GPU (Linux) — H.265 10-bit (VAAPI)"),
     ("nvenc_h265", "NVIDIA GPU — H.265 (NVENC, Very Fast)"),
     ("qsv_h265", "Intel GPU — H.265 (QuickSync, Very Fast)"),
     ("x265", "Software CPU — H.265 (Smallest Size)"),
     ("x265_10bit", "Software CPU — H.265 10-bit (Archival)"),
     ("x264", "Software CPU — H.264 (Max Compatibility)"),
 )
+
+
+def resolve_encoder_for_platform(encoder: str, platform_name: Optional[str] = None) -> str:
+    """Normalize hardware encoder names across Windows (VCE) and Linux (VAAPI)."""
+    enc = (encoder or "").strip()
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("linux"):
+        if enc == "vce_h265":
+            return "vaapi_h265"
+        if enc == "vce_h265_10bit":
+            return "vaapi_h265_10bit"
+    elif plat == "win32":
+        if enc == "vaapi_h265":
+            return "vce_h265"
+        if enc == "vaapi_h265_10bit":
+            return "vce_h265_10bit"
+    return enc
+
+
+def detect_available_hw_encoders(handbrake_exe: str = "") -> list[str]:
+    """Probe HandBrakeCLI --help (and /dev/dri on Linux) for available GPU hardware encoders."""
+    exe = (handbrake_exe or "").strip()
+    if not exe or not Path(exe).is_file():
+        return []
+    try:
+        proc = subprocess.run(
+            [exe, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=_windows_creation_flags(),
+        )
+        help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except Exception:
+        return []
+
+    candidates = ("vaapi_h265", "vaapi_h265_10bit", "vce_h265", "vce_h265_10bit", "nvenc_h265", "qsv_h265")
+    found: list[str] = []
+    has_dri = (sys.platform != "linux") or Path("/dev/dri").exists()
+    for enc in candidates:
+        if re.search(rf"(?<![\w-]){re.escape(enc)}(?![\w-])", help_txt):
+            if enc.startswith("vaapi_") and not has_dri:
+                continue
+            found.append(enc)
+    return found
 
 
 def detect_handbrake_gui_presets_json() -> Optional[Path]:
@@ -154,8 +204,8 @@ def _apply_encoder_and_rf(
     preserve_grain: bool = False,
 ) -> list[str]:
     args = list(base_args)
-    enc = (encoder_override or "").strip()
-    is_hw = enc.startswith(("vce_", "nvenc_", "qsv_"))
+    enc = resolve_encoder_for_platform(encoder_override)
+    is_hw = enc.startswith(("vce_", "nvenc_", "qsv_", "vaapi_"))
     if enc:
         if "-e" in args:
             idx = args.index("-e")

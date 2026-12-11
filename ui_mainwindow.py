@@ -102,6 +102,7 @@ from handbrake_backend import (
     COMPRESSION_ENCODERS,
     CUSTOM_JSON_PRESET_KEY,
     CUSTOM_JSON_PRESET_LABEL,
+    detect_available_hw_encoders,
     detect_handbrake_gui_presets_json,
     get_compression_preset,
     parse_handbrake_preset_json,
@@ -4132,6 +4133,11 @@ class MainWindow(QMainWindow):
         enc_h.addWidget(rf_pair)
         cf.addRow("Video Encoder:", self.compress_enc_row)
 
+        self.compress_hw_hint = QLabel("")
+        self.compress_hw_hint.setObjectName("mutedSmall")
+        self.compress_hw_hint.setWordWrap(True)
+        cf.addRow("", self.compress_hw_hint)
+
         self.compress_preserve_grain_cb = QCheckBox(
             "Preserve Film Grain (disable smoothing / no-sao — best with CPU x265 / x265 10-bit or x264)"
         )
@@ -5003,6 +5009,15 @@ class MainWindow(QMainWindow):
         )
         if hasattr(self, "compress_tool_banner"):
             self.compress_tool_banner.setVisible(not hb_ok)
+        if hasattr(self, "compress_hw_hint"):
+            if hb_ok:
+                hw_list = detect_available_hw_encoders(self.config.handbrake_path)
+                if hw_list:
+                    self.compress_hw_hint.setText(f"Detected GPU encoders: {', '.join(hw_list)}")
+                else:
+                    self.compress_hw_hint.setText("No GPU hardware encoders detected (CPU x265 / x264 available).")
+            else:
+                self.compress_hw_hint.setText("")
         if hasattr(self, "titles_table"):
             self._update_extra_columns_visibility()
 
