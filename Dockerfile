@@ -36,25 +36,41 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #    then download tarballs + SHA256 manifest from download.makemkv.com/download/.
 WORKDIR /tmp/makemkv-build
 RUN set -eux; \
+    UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; \
+    fetch_file() { \
+        fname="$1"; \
+        for base in \
+            "https://www.makemkv.com/download" \
+            "https://download.makemkv.com/download" \
+            "https://www.makemkv.com/download/old" \
+            "https://download.makemkv.com/download/old"; do \
+            if curl -fsSL -A "${UA}" -e "https://www.makemkv.com/download/" --retry 3 --retry-delay 2 "${base}/${fname}" -o "${fname}"; then \
+                return 0; \
+            fi; \
+            rm -f "${fname}"; \
+        done; \
+        echo "ERROR: Failed to download ${fname} from all MakeMKV mirrors" >&2; \
+        return 1; \
+    }; \
     VER="${MAKEMKV_VERSION}"; \
     if [ -z "${VER}" ]; then \
-        VER="$(curl -fsSL "https://forum.makemkv.com/forum/viewtopic.php?f=3&t=224" \
+        VER="$(curl -fsSL -A "${UA}" "https://forum.makemkv.com/forum/viewtopic.php?f=3&t=224" \
             | grep -oE 'makemkv-oss-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' \
             | head -n1 \
             | sed -E 's/makemkv-oss-(.*)\.tar\.gz/\1/' || true)"; \
     fi; \
     if [ -z "${VER}" ]; then \
-        VER="$(curl -fsSL "https://www.makemkv.com/download/" \
+        VER="$(curl -fsSL -A "${UA}" "https://www.makemkv.com/download/" \
             | grep -oE 'Setup_MakeMKV_v[0-9]+\.[0-9]+\.[0-9]+\.exe' \
             | head -n1 \
             | sed -E 's/Setup_MakeMKV_v(.*)\.exe/\1/' || true)"; \
     fi; \
     test -n "${VER}"; \
     echo "Building MakeMKV version ${VER}"; \
-    curl -fsSL "https://download.makemkv.com/download/makemkv-oss-${VER}.tar.gz" -o "makemkv-oss-${VER}.tar.gz"; \
-    curl -fsSL "https://download.makemkv.com/download/makemkv-bin-${VER}.tar.gz" -o "makemkv-bin-${VER}.tar.gz"; \
-    if curl -fsSL "https://download.makemkv.com/download/makemkv-sha-${VER}.txt" -o makemkv-sha.txt; then \
-        grep -E "makemkv-(oss|bin)-${VER}\.tar\.gz" makemkv-sha.txt | sha256sum -c -; \
+    fetch_file "makemkv-oss-${VER}.tar.gz"; \
+    fetch_file "makemkv-bin-${VER}.tar.gz"; \
+    if fetch_file "makemkv-sha-${VER}.txt"; then \
+        grep -E "makemkv-(oss|bin)-${VER}\.tar\.gz" "makemkv-sha-${VER}.txt" | sha256sum -c -; \
     fi; \
     tar -xzf "makemkv-oss-${VER}.tar.gz"; \
     tar -xzf "makemkv-bin-${VER}.tar.gz"; \
