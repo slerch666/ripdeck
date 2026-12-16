@@ -558,6 +558,33 @@ class DriveRipWorker(QThread):
 
     def run(self) -> None:
         b = self.batch
+        succeeded_count = 0
+        aborted_disc_error = False
+        try:
+            succeeded_count, aborted_disc_error = self._run_batch()
+        except Exception as exc:
+            aborted_disc_error = True
+            self.log_line.emit(f"[ERROR:{b.disc_spec}] Rip worker crashed unexpectedly: {exc}")
+        finally:
+            with self._queue_lock:
+                self._active_job = None
+                self._pending_jobs.clear()
+            self.queue_changed.emit()
+
+            if not self.cancel_event.is_set() and not aborted_disc_error and succeeded_count > 0 and b.auto_eject and b.device_path:
+                self.was_ejected = True
+                ejected = eject_optical_drive(b.device_path)
+                if ejected:
+                    self.log_line.emit(f"[eject] Ejected optical drive {b.device_path} ({b.disc_spec}).")
+                else:
+                    self.log_line.emit(f"[eject] Auto-eject attempted for {b.device_path} ({b.disc_spec}).")
+            elif b.auto_eject and not self.cancel_event.is_set() and succeeded_count == 0:
+                self.log_line.emit(f"[eject] Skipped auto-eject on {b.disc_spec} because 0 titles succeeded.")
+
+            self.drive_finished.emit(b.disc_spec, self.cancel_event.is_set() or aborted_disc_error)
+
+    def _run_batch(self) -> tuple[int, bool]:
+        b = self.batch
         stamp = int(time.time())
         drive_tag = b.disc_spec.replace(":", "_")
         completed_count = 0
@@ -589,10 +616,10 @@ class DriveRipWorker(QThread):
             else:
                 stage_dir = b.staging_dir / f"run_{stamp}_{drive_tag}_t{t.title_id}"
                 rip_dir = stage_dir / "rip"
-            rip_dir.mkdir(parents=True, exist_ok=True)
-            write_staging_job_meta(stage_dir, b, job)
 
             try:
+                rip_dir.mkdir(parents=True, exist_ok=True)
+                write_staging_job_meta(stage_dir, b, job)
                 effective_mmcp = b.makemkv_profile_path.strip()
                 if not effective_mmcp and b.profile.subtitle_mode in ("keep_all", "keep_all_matching"):
                     effective_mmcp = str(write_auto_makemkv_profile(stage_dir / "ripdeck_auto.mmcp.xml"))
@@ -865,22 +892,7 @@ class DriveRipWorker(QThread):
                 )
                 continue
 
-        with self._queue_lock:
-            self._active_job = None
-            self._pending_jobs.clear()
-        self.queue_changed.emit()
-
-        if not self.cancel_event.is_set() and not aborted_disc_error and succeeded_count > 0 and b.auto_eject and b.device_path:
-            self.was_ejected = True
-            ejected = eject_optical_drive(b.device_path)
-            if ejected:
-                self.log_line.emit(f"[eject] Ejected optical drive {b.device_path} ({b.disc_spec}).")
-            else:
-                self.log_line.emit(f"[eject] Auto-eject attempted for {b.device_path} ({b.disc_spec}).")
-        elif b.auto_eject and not self.cancel_event.is_set() and succeeded_count == 0:
-            self.log_line.emit(f"[eject] Skipped auto-eject on {b.disc_spec} because 0 titles succeeded.")
-
-        self.drive_finished.emit(b.disc_spec, self.cancel_event.is_set() or aborted_disc_error)
+        return succeeded_count, aborted_disc_error
 
 
 # ------------------------------------------------------------------ Sequential Post-Processing Queue Worker
