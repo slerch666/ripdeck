@@ -380,12 +380,41 @@ def format_size_savings(before_bytes: int, after_bytes: int) -> str:
     return f"{b_str} -> {a_str} (same size)"
 
 
+def _handbrake_creation_flags(priority: str = "below_normal", platform_name: Optional[str] = None) -> int:
+    """Return Windows creationflags combining CREATE_NO_WINDOW with background CPU priority."""
+    plat = (platform_name or sys.platform).lower()
+    if plat != "win32":
+        return 0
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    prio = (priority or "below_normal").strip().lower()
+    if prio in ("low", "idle"):
+        flags |= getattr(subprocess, "IDLE_PRIORITY_CLASS", 0x00000040)
+    elif prio == "below_normal":
+        flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+    return flags
+
+
+def _apply_posix_priority(pid: int, priority: str = "below_normal") -> None:
+    """Best-effort lower nice priority on Linux/macOS without fork-unsafe preexec_fn."""
+    if sys.platform == "win32":
+        return
+    prio = (priority or "below_normal").strip().lower()
+    nice_val = 15 if prio in ("low", "idle") else (10 if prio == "below_normal" else 0)
+    if nice_val <= 0:
+        return
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, nice_val)
+    except (AttributeError, OSError):
+        pass
+
+
 def run_handbrake_command(
     cmd: list[str],
     log_callback: Optional[Callable[[str], None]] = None,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     process_callback: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
+    priority: str = "below_normal",
 ) -> tuple[int, str]:
     """Execute HandBrakeCLI synchronously with carriage-return progress parsing and clean cancellation."""
     proc = subprocess.Popen(
@@ -396,8 +425,9 @@ def run_handbrake_command(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        creationflags=_windows_creation_flags(),
+        creationflags=_handbrake_creation_flags(priority),
     )
+    _apply_posix_priority(proc.pid, priority)
     if process_callback:
         process_callback(proc)
 

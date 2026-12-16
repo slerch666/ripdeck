@@ -2229,6 +2229,19 @@ class TestMkvmergeBackend(unittest.TestCase):
         # Never recursively chown large NAS /media shares
         self.assertNotIn("chown -R \"${PUID}:${PGID}\" /media", entrypoint)
 
+    def test_handbrake_background_priority_flags(self) -> None:
+        import subprocess
+        from handbrake_backend import _handbrake_creation_flags
+
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        below_norm = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        idle = getattr(subprocess, "IDLE_PRIORITY_CLASS", 0x00000040)
+
+        self.assertEqual(_handbrake_creation_flags("below_normal", platform_name="win32"), no_win | below_norm)
+        self.assertEqual(_handbrake_creation_flags("low", platform_name="win32"), no_win | idle)
+        self.assertEqual(_handbrake_creation_flags("normal", platform_name="win32"), no_win)
+        self.assertEqual(_handbrake_creation_flags("below_normal", platform_name="linux"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
