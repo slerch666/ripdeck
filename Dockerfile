@@ -14,7 +14,7 @@ ARG MAKEMKV_VERSION=""
 # 1. Install runtime tools (MKVToolNix, FFmpeg, HandBrakeCLI, eject),
 #    Qt6/X11 libraries, noVNC/Xvfb GUI stack, and MakeMKV build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl wget gnupg \
+    ca-certificates curl wget gnupg gosu \
     python3 python3-venv python3-pip \
     mkvtoolnix \
     ffmpeg \

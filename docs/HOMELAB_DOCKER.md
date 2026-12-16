@@ -25,11 +25,17 @@ volumes:
     driver: local
     driver_opts:
       type: cifs
-      o: "username=YOUR_USER,password=YOUR_PASSWORD,vers=3.0,uid=1000,gid=1000,iocharset=utf8"
+      o: "username=YOUR_USER,password=YOUR_PASSWORD,vers=3.0,uid=1000,gid=1000,file_mode=0664,dir_mode=0775,iocharset=utf8"
       device: "//192.168.1.50/Anime"
 ```
 
 Or mount on the Linux host via `/etc/fstab` and bind-mount `/mnt/anime:/media/anime`.
+
+### Step 1b: File Ownership & Permissions (`PUID`, `PGID`, `UMASK`)
+The RipDeck container drops from `root` to `PUID:PGID` (using `gosu`) and applies `UMASK` automatically so ripped MKVs and folders are writable/deletable by your host and NAS users while retaining optical drive (`/dev/sr*`, `/dev/sg*`) and GPU (`/dev/dri/*`) device access:
+
+- **Linux desktop/server (default):** `PUID=1000`, `PGID=1000`, `UMASK=002` (check your host user with `id`).
+- **unRAID (`nobody:users`):** `PUID=99`, `PGID=100`, `UMASK=000` (dirs `777`, files `666`) or `UMASK=002` (dirs `775`, files `664`).
 
 ### Step 2: Identify Both `/dev/srX` and `/dev/sgX` for MakeMKV
 MakeMKV requires **both** the optical block device (`/dev/sr*`) and its paired SCSI generic device (`/dev/sg*`). Run on the Linux host:

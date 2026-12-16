@@ -176,12 +176,12 @@ def generate_linux_mount_snippets(
     mount_cmd = (
         f"sudo mkdir -p {clean_mount} && "
         f"sudo mount -t cifs '{cifs_source}' '{clean_mount}' "
-        f"-o username={clean_user},vers=3.0,uid={uid},gid={gid},iocharset=utf8"
+        f"-o username={clean_user},vers=3.0,uid={uid},gid={gid},file_mode=0664,dir_mode=0775,iocharset=utf8"
     )
 
     fstab_line = (
         f"{cifs_source}  {clean_mount}  cifs  "
-        f"credentials=/root/.smbcredentials,vers=3.0,uid={uid},gid={gid},iocharset=utf8,_netdev  0  0"
+        f"credentials=/root/.smbcredentials,vers=3.0,uid={uid},gid={gid},file_mode=0664,dir_mode=0775,iocharset=utf8,_netdev  0  0"
     )
 
     docker_compose = (
@@ -190,7 +190,7 @@ def generate_linux_mount_snippets(
         "    driver: local\n"
         "    driver_opts:\n"
         "      type: cifs\n"
-        f"      o: \"username={clean_user},password=YOUR_PASSWORD,vers=3.0,uid={uid},gid={gid},iocharset=utf8\"\n"
+        f"      o: \"username={clean_user},password=YOUR_PASSWORD,vers=3.0,uid={uid},gid={gid},file_mode=0664,dir_mode=0775,iocharset=utf8\"\n"
         f"      device: \"{cifs_source}\""
     )
 

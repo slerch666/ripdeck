@@ -753,7 +753,7 @@ class TestMkvmergeBackend(unittest.TestCase):
 
         sn = generate_linux_mount_snippets(r"\\192.168.1.50\Anime", username="stephen", mount_point="/mnt/anime")
         self.assertIn("//192.168.1.50/Anime", sn["docker_compose"])
-        self.assertIn("vers=3.0,uid=1000,gid=1000", sn["fstab"])
+        self.assertIn("vers=3.0,uid=1000,gid=1000,file_mode=0664,dir_mode=0775", sn["fstab"])
         self.assertIn("sudo mount -t cifs", sn["mount_cmd"])
 
     def test_v22_legacy_profile_migration_neutral_defaults_and_profile_manager(self) -> None:
@@ -2208,6 +2208,26 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertIsNotNone(loaded_meta)
             resolved_meta_splits, _ = resolve_splits_from_sidecar(chapters, loaded_meta)
             self.assertEqual(resolved_meta_splits, [3, 5])
+
+    def test_docker_nonroot_puid_pgid_umask_wiring(self) -> None:
+        dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+        entrypoint = (PROJECT_ROOT / "entrypoint.sh").read_text(encoding="utf-8")
+
+        self.assertIn("gosu", dockerfile)
+        for key in ("PUID", "PGID", "UMASK"):
+            self.assertIn(f"{key}=${{{key}:-", compose)
+            self.assertIn(f"{key}=", env_example)
+            self.assertIn(f'{key}="${{{key}:-', entrypoint)
+
+        self.assertIn('umask "${UMASK}"', entrypoint)
+        self.assertIn('gosu "${TARGET_USER}"', entrypoint)
+        self.assertIn('export HOME="${RUN_HOME}"', entrypoint)
+        self.assertIn("ln -sfn /root/.MakeMKV", entrypoint)
+        self.assertIn("/dev/sr* /dev/sg* /dev/dri/render* /dev/dri/card*", entrypoint)
+        # Never recursively chown large NAS /media shares
+        self.assertNotIn("chown -R \"${PUID}:${PGID}\" /media", entrypoint)
 
 
 if __name__ == "__main__":
