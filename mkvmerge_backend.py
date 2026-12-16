@@ -1557,12 +1557,17 @@ def detect_next_extra_number(
     max_num = max(0, int(queued_max or 0))
     try:
         if target_dir.is_dir():
-            for p in target_dir.iterdir():
-                if not p.is_file() or p.suffix.lower() != ".mkv":
-                    continue
-                m = _AUTO_EXTRA_NAME_RE.match(p.stem)
-                if m:
-                    max_num = max(max_num, int(m.group(1)))
+            with os.scandir(target_dir) as it:
+                for p in it:
+                    try:
+                        if not p.is_file() or not p.name.lower().endswith(".mkv"):
+                            continue
+                    except OSError:
+                        continue
+                    stem = p.name[:-4]
+                    m = _AUTO_EXTRA_NAME_RE.match(stem)
+                    if m:
+                        max_num = max(max_num, int(m.group(1)))
     except OSError:
         pass
     return max_num + 1

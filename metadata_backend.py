@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 from typing import Optional
@@ -133,23 +134,27 @@ def detect_next_episode_number(
                 re.IGNORECASE,
             )
             try:
-                entries = list(folder.iterdir())
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_file():
+                                continue
+                        except OSError:
+                            continue
+                        name = entry.name
+                        dot_idx = name.rfind(".")
+                        suffix = name[dot_idx:].lower() if dot_idx > 0 else ""
+                        if suffix not in (".mkv", ".mp4", ".m4v", ".avi", ".ts"):
+                            continue
+                        if name.startswith("._tmp_") or name.startswith("_animemkv_tmp_"):
+                            continue
+                        stem = name[:dot_idx] if dot_idx > 0 else name
+                        for m in s_re.finditer(stem):
+                            ep_str = m.group(1) or m.group(2)
+                            if ep_str:
+                                found_eps.add(int(ep_str))
             except OSError:
-                entries = []
-            for entry in entries:
-                try:
-                    if not entry.is_file():
-                        continue
-                except OSError:
-                    continue
-                if entry.suffix.lower() not in (".mkv", ".mp4", ".m4v", ".avi", ".ts"):
-                    continue
-                if entry.name.startswith("._tmp_") or entry.name.startswith("_animemkv_tmp_"):
-                    continue
-                for m in s_re.finditer(entry.stem):
-                    ep_str = m.group(1) or m.group(2)
-                    if ep_str:
-                        found_eps.add(int(ep_str))
+                pass
 
     highest = max(max(found_eps, default=0), max(0, queued_max_episode))
     return highest + 1, sorted(found_eps)

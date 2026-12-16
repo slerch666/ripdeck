@@ -15,7 +15,9 @@ from pathlib import Path
 import re
 import shutil
 import sys
-from typing import Optional
+import threading
+import time
+from typing import Any, Callable, Optional, TypeVar
 
 from theme_manager import ACCENT_PRESETS, THEME_MODES, normalize_hex_color
 
@@ -517,26 +519,71 @@ class LibraryPathStatus:
     error: str = ""
 
 
-def check_library_path(root_dir: str | Path) -> LibraryPathStatus:
+_T = TypeVar("_T")
+
+
+def run_with_timeout(
+    fn: Callable[[], _T],
+    timeout_s: float,
+    default: _T,
+) -> tuple[bool, _T]:
+    """Run fn() on a daemon thread with a hard wall-clock timeout.
+
+    Unlike ThreadPoolExecutor context managers, this never joins a thread that
+    is wedged in kernel D-state on a hung NFS/SMB mount. Returns (completed, value).
+    """
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # pragma: no cover - surfaced on caller thread
+            box["exc"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_target, name="ripdeck-fs-probe", daemon=True)
+    t.start()
+    if not done.wait(max(0.001, float(timeout_s))):
+        return False, default
+    if "exc" in box:
+        raise box["exc"]
+    return True, box.get("value", default)
+
+
+def check_library_path(root_dir: str | Path, *, quick: bool = False) -> LibraryPathStatus:
     """Check whether a library/staging path exists, is writable, and looks mounted."""
     raw = str(root_dir or "").strip()
     if not raw:
         return LibraryPathStatus(path="", exists=False, writable=False, error="Path is empty.")
     p = Path(raw)
-    if not p.exists() or not p.is_dir():
+    try:
+        exists_dir = p.exists() and p.is_dir()
+    except OSError as exc:
+        return LibraryPathStatus(path=str(p), exists=False, writable=False, error=f"Cannot access directory: {exc}")
+    if not exists_dir:
         return LibraryPathStatus(path=str(p), exists=False, writable=False, error="Directory does not exist.")
 
     subfolders = 0
     try:
-        for entry in p.iterdir():
-            if entry.is_dir() and not entry.name.startswith("."):
-                subfolders += 1
+        with os.scandir(p) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir():
+                        subfolders += 1
+                        if quick:
+                            break
+                except OSError:
+                    continue
     except OSError as exc:
         return LibraryPathStatus(path=str(p), exists=True, writable=False, error=f"Cannot list directory: {exc}")
 
     writable = False
     write_err = ""
-    probe = p / f".ripdeck_write_test_{os.getpid()}"
+    probe = p / f".ripdeck_write_test_{os.getpid()}_{threading.get_ident()}"
     try:
         probe.write_text("ok", encoding="utf-8")
         probe.unlink(missing_ok=True)
@@ -565,6 +612,135 @@ def check_library_path(root_dir: str | Path) -> LibraryPathStatus:
         suspicious_empty_mount=suspicious_empty,
         error=write_err,
     )
+
+
+@dataclass
+class PreRipPreflightResult:
+    """Result of off-thread pre-rip NAS/filesystem checks."""
+
+    dest_probe_path: str = ""
+    dest_status: Optional[LibraryPathStatus] = None
+    dest_timed_out: bool = False
+    low_space_warnings: list[str] = field(default_factory=list)
+    existing_episodes: list[int] = field(default_factory=list)
+    extra_next_numbers: dict[str, int] = field(default_factory=dict)
+    elapsed_s: float = 0.0
+
+
+def _resolve_existing_ancestor(path: Path) -> Path:
+    probe = path
+    try:
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+    except OSError:
+        return probe
+    return probe
+
+
+def run_prerip_preflight(
+    *,
+    dest_root: Path,
+    override_dir: str,
+    staging_dir: Path,
+    main_out_dir: Path,
+    extras_out_dir: Path,
+    direct_rip_on: bool,
+    needed_bytes: int,
+    check_episodes: bool,
+    season: int,
+    extra_types: list[str],
+    queued_extra_max_by_type: dict[str, int],
+    path_checker: Callable[..., LibraryPathStatus] = check_library_path,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+    episode_detector: Optional[Callable[[Path, int], tuple[int, list[int]]]] = None,
+    extra_detector: Optional[Callable[..., int]] = None,
+) -> PreRipPreflightResult:
+    """Execute all pre-rip filesystem probes (safe to run on a background daemon thread)."""
+    t0 = time.monotonic()
+    res = PreRipPreflightResult()
+
+    # 1. Local staging free-space check first (instant on local SSD)
+    if needed_bytes > 0 and not direct_rip_on:
+        try:
+            st_probe = _resolve_existing_ancestor(staging_dir)
+            if st_probe.exists():
+                free_bytes = disk_usage_fn(st_probe).free
+                if free_bytes < int(needed_bytes * 1.05):
+                    res.low_space_warnings.append(
+                        f"• Staging ({st_probe}): {free_bytes / (1024 ** 3):.1f} GB free, "
+                        f"need ~{needed_bytes / (1024 ** 3):.1f} GB"
+                    )
+        except OSError:
+            pass
+
+    # 2. Destination folder / mount writability probe
+    dest_probe = _resolve_existing_ancestor(dest_root) if override_dir else dest_root
+    res.dest_probe_path = str(dest_probe)
+    try:
+        st = path_checker(dest_probe, quick=True)
+    except TypeError:
+        st = path_checker(dest_probe)
+    res.dest_status = st
+
+    # 3. Remaining NAS reads only if destination exists
+    if st.exists:
+        if needed_bytes > 0:
+            try:
+                out_probe = _resolve_existing_ancestor(main_out_dir)
+                if out_probe == dest_probe and st.free_bytes > 0:
+                    free_bytes = st.free_bytes
+                elif out_probe.exists():
+                    free_bytes = disk_usage_fn(out_probe).free
+                else:
+                    free_bytes = -1
+                if 0 <= free_bytes < int(needed_bytes * 1.05):
+                    res.low_space_warnings.append(
+                        f"• Output ({out_probe}): {free_bytes / (1024 ** 3):.1f} GB free, "
+                        f"need ~{needed_bytes / (1024 ** 3):.1f} GB"
+                    )
+            except OSError:
+                pass
+
+        if check_episodes and episode_detector is not None:
+            try:
+                _, existing_eps = episode_detector(main_out_dir, season)
+                res.existing_episodes = list(existing_eps)
+            except OSError:
+                res.existing_episodes = []
+
+        if extra_types and extra_detector is not None:
+            seen_types: set[str] = set()
+            for etype in extra_types:
+                if etype in seen_types:
+                    continue
+                seen_types.add(etype)
+                q_max = max(0, int(queued_extra_max_by_type.get(etype, 0) or 0))
+                try:
+                    res.extra_next_numbers[etype] = extra_detector(extras_out_dir, etype, queued_max=q_max)
+                except OSError:
+                    res.extra_next_numbers[etype] = q_max + 1
+
+    res.elapsed_s = time.monotonic() - t0
+    return res
+
+
+def run_prerip_preflight_with_timeout(
+    *,
+    timeout_s: float = 4.0,
+    **kwargs: Any,
+) -> PreRipPreflightResult:
+    """Synchronous timeout-guarded wrapper around run_prerip_preflight()."""
+    dest_root = Path(kwargs["dest_root"])
+    extra_types: list[str] = list(kwargs.get("extra_types") or [])
+    q_map: dict[str, int] = dict(kwargs.get("queued_extra_max_by_type") or {})
+    fallback = PreRipPreflightResult(
+        dest_probe_path=str(dest_root),
+        dest_timed_out=True,
+        extra_next_numbers={et: max(0, int(q_map.get(et, 0) or 0)) + 1 for et in dict.fromkeys(extra_types)},
+        elapsed_s=float(timeout_s),
+    )
+    ok, result = run_with_timeout(lambda: run_prerip_preflight(**kwargs), timeout_s, fallback)
+    return result if ok else fallback
 
 
 class ProfileManager:

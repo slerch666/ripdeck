@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 import shutil
 import sys
+import threading
 import time
 from typing import Optional
 import urllib.parse
@@ -68,6 +69,7 @@ from config_manager import (
     MEDIA_SERVER_FORMATS,
     METADATA_PROVIDERS,
     PLEX_EXTRA_TYPES,
+    PreRipPreflightResult,
     ProfileManager,
     PublisherProfile,
     SUBTITLE_MODES,
@@ -91,6 +93,8 @@ from config_manager import (
     resolve_language_input,
     resolve_tool_executable_path,
     restore_settings_backup,
+    run_prerip_preflight,
+    run_with_timeout,
 )
 
 _IS_WINDOWS = sys.platform == "win32"
@@ -2433,7 +2437,10 @@ class SettingsDialog(QDialog):
         if staging_txt:
             checks.append(("Staging Directory", staging_txt))
         for label, path_str in checks:
-            st = check_library_path(path_str)
+            ok, st = run_with_timeout(lambda p=path_str: check_library_path(p), timeout_s=4.0, default=None)
+            if not ok or st is None:
+                lines.append(f"⏱️ {label}: {path_str} — timed out after 4s (NAS busy, spinning up, or disconnected)")
+                continue
             if not st.exists:
                 lines.append(f"❌ {label}: {st.path or '(empty)'} — {st.error}")
             elif not st.writable:
@@ -3454,6 +3461,9 @@ class MainWindow(QMainWindow):
         self._meta_target_mode: str = "mode_a"
         self._meta_target_disc_spec: str = ""
         self._meta_fetch_active: bool = False
+        self._preflight_active: bool = False
+        self._preflight_timer: Optional[QTimer] = None
+        self._extra_disk_max_cache: dict[tuple[str, str], tuple[float, int]] = {}
         self._prompt_on_close_allowed: bool = bool(auto_detect_drives)
 
         self.queue_manager = QueueManager(self)
@@ -3531,6 +3541,11 @@ class MainWindow(QMainWindow):
                 else:
                     event.ignore()
                     return
+        if self._preflight_timer is not None:
+            self._preflight_timer.stop()
+            self._preflight_timer.deleteLater()
+            self._preflight_timer = None
+            self._preflight_active = False
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
         for worker in list(self._disc_workers.values()):
@@ -5849,6 +5864,11 @@ class MainWindow(QMainWindow):
 
     def _cancel_active_work(self) -> None:
         self.append_log("[ui] Cancelling all active drives and queued post-processing...")
+        if self._preflight_timer is not None:
+            self._preflight_timer.stop()
+            self._preflight_timer.deleteLater()
+            self._preflight_timer = None
+            self._preflight_active = False
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
         for worker in list(self._disc_workers.values()):
@@ -5966,7 +5986,7 @@ class MainWindow(QMainWindow):
             inflight = self._inflight_ranges_for(effective_series, state.season, exclude_disc_spec=state.disc_spec)
             ep_count = sum(1 for t in self.disc_titles if t.title_id in self.title_checked_ids and self._get_title_role(t) == "Episode")
             main_dir, _ = self._mode_a_output_dirs()
-            _, existing = detect_next_episode_number(main_dir, state.season)
+            _, existing = self._detect_next_episode_safe(main_dir, state.season)
             report = detect_episode_overlap(self.start_ep_spin.value(), max(1, ep_count), existing, inflight)
             if report.has_overlap:
                 self.start_ep_spin.blockSignals(True)
@@ -6172,6 +6192,26 @@ class MainWindow(QMainWindow):
             custom_override=override,
         )
 
+    def _detect_next_episode_safe(
+        self,
+        season_dir: str | Path,
+        season: int,
+        queued_max_episode: int = 0,
+        timeout_s: float = 0.8,
+    ) -> tuple[int, list[int]]:
+        """Timeout-guarded episode folder scan so slow/busy NAS shares never freeze the UI."""
+        fallback = (max(0, int(queued_max_episode or 0)) + 1, [])
+        ok, res = run_with_timeout(
+            lambda: detect_next_episode_number(season_dir, season, queued_max_episode=queued_max_episode),
+            timeout_s=timeout_s,
+            default=fallback,
+        )
+        if not ok:
+            self.append_log(
+                f"[preflight] Skipped slow episode folder scan ({season_dir}) after {timeout_s:.1f}s — NAS busy."
+            )
+        return res
+
     def _auto_suggest_start_episode(self) -> None:
         if self._is_movie_library(self.library_mode_combo.currentText()):
             return
@@ -6187,7 +6227,7 @@ class MainWindow(QMainWindow):
         inflight = self._inflight_ranges_for(series, season, exclude_disc_spec=self._active_drive_spec)
         if inflight:
             queued_max = max(queued_max, max(max(r.start_ep, r.end_ep) for r in inflight))
-        next_ep, existing = detect_next_episode_number(season_dir, season, queued_max_episode=queued_max)
+        next_ep, existing = self._detect_next_episode_safe(season_dir, season, queued_max_episode=queued_max)
         if existing or queued_max > 0:
             self.start_ep_spin.blockSignals(True)
             self.start_ep_spin.setValue(next_ep)
@@ -6233,7 +6273,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "rename_lookup_tv_btn"):
             self.rename_lookup_tv_btn.setText("Lookup Episodes")
             self.rename_lookup_tv_btn.setEnabled(True)
-        self.start_btn.setEnabled(True)
+        if not self._preflight_active:
+            self.start_btn.setEnabled(True)
 
     def _offer_custom_search_fallback(self, title: str, message: str, target_mode: str) -> None:
         box = QMessageBox(self)
@@ -6633,6 +6674,11 @@ class MainWindow(QMainWindow):
         self._refresh_rip_footer()
 
     def _cancel_active_scan(self) -> None:
+        if self._preflight_timer is not None:
+            self._preflight_timer.stop()
+            self._preflight_timer.deleteLater()
+            self._preflight_timer = None
+            self._preflight_active = False
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
             self.scan_status_label.setText("Cancelling drive detection...")
@@ -6743,6 +6789,11 @@ class MainWindow(QMainWindow):
     def _start_scan_all_drives(self) -> None:
         if not self._ensure_makemkv_exists():
             return
+        if self._preflight_timer is not None:
+            self._preflight_timer.stop()
+            self._preflight_timer.deleteLater()
+            self._preflight_timer = None
+            self._preflight_active = False
         if self._drive_worker and self._drive_worker.isRunning():
             return
         busy = self.queue_manager.busy_drives()
@@ -6786,6 +6837,11 @@ class MainWindow(QMainWindow):
     def _launch_disc_scan(self, disc_spec: str, prompt_duplicate: bool = True) -> None:
         if not self._ensure_makemkv_exists():
             return
+        if self._preflight_timer is not None:
+            self._preflight_timer.stop()
+            self._preflight_timer.deleteLater()
+            self._preflight_timer = None
+            self._preflight_active = False
         if self._drive_worker and self._drive_worker.isRunning():
             return
         if disc_spec in self._active_scanning_drives():
@@ -6933,7 +6989,7 @@ class MainWindow(QMainWindow):
             inflight = self._inflight_ranges_for(series_title, season_val, exclude_disc_spec=disc_spec)
             if inflight:
                 queued_max = max(queued_max, max(max(r.start_ep, r.end_ep) for r in inflight))
-            next_ep, existing = detect_next_episode_number(season_dir, season_val, queued_max_episode=queued_max)
+            next_ep, existing = self._detect_next_episode_safe(season_dir, season_val, queued_max_episode=queued_max)
             if existing or queued_max > 0:
                 start_ep = next_ep
                 note = f"Auto-set Start Ep to E{next_ep:02d}"
@@ -7117,9 +7173,10 @@ class MainWindow(QMainWindow):
         folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"
         return (str(extras_dir).strip().replace("/", "\\").rstrip("\\").lower(), folder)
 
-    def _renumber_auto_extras(self) -> None:
+    def _renumber_auto_extras(self, precomputed_next: Optional[dict[str, int]] = None) -> None:
         _, extras_dir = self._mode_a_output_dirs()
         cursors: dict[str, int] = {}
+        now = time.monotonic()
         for t in self.disc_titles:
             if self._get_title_role(t) != "Extra":
                 continue
@@ -7129,8 +7186,24 @@ class MainWindow(QMainWindow):
             if t.title_id in self.title_checked_ids:
                 etype = self.title_extra_types.get(t.title_id, "Featurettes")
                 if etype not in cursors:
-                    q_max = self.queued_extra_max.get(self._extras_queue_key(extras_dir, etype), 0)
-                    cursors[etype] = detect_next_extra_number(extras_dir, etype, queued_max=q_max)
+                    if precomputed_next is not None and etype in precomputed_next:
+                        cursors[etype] = precomputed_next[etype]
+                    else:
+                        ekey = self._extras_queue_key(extras_dir, etype)
+                        q_max = self.queued_extra_max.get(ekey, 0)
+                        cached = self._extra_disk_max_cache.get(ekey)
+                        if cached is not None and (now - cached[0]) < 10.0:
+                            disk_max = cached[1]
+                        else:
+                            ok, next_on_disk = run_with_timeout(
+                                lambda d=extras_dir, et=etype: detect_next_extra_number(d, et, queued_max=0),
+                                timeout_s=0.4,
+                                default=1,
+                            )
+                            disk_max = max(0, int(next_on_disk) - 1) if ok else 0
+                            if ok:
+                                self._extra_disk_max_cache[ekey] = (now, disk_max)
+                        cursors[etype] = max(disk_max, q_max) + 1
                 self.title_extra_names[t.title_id] = f"Extra {cursors[etype]}"
                 cursors[etype] += 1
             else:
@@ -7342,6 +7415,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _queue_mode_a_rip(self) -> None:
+        if self._preflight_active:
+            return
         if not self._ensure_makemkv_exists() or not self._ensure_mkvmerge_exists():
             return
         if self.pcm_to_flac_cb.isChecked() and not _safe_is_file(self.config.ffmpeg_path):
@@ -7414,73 +7489,10 @@ class MainWindow(QMainWindow):
             if clicked != proceed_btn:
                 return
 
-        # Pre-rip destination & mount sanity check
-        override_dir = self.output_dir_edit.text().strip()
-        dest_root = Path(override_dir) if override_dir else Path(lib.root_dir)
-        dest_issues: list[str] = []
-        probe = dest_root
-        if override_dir:
-            while not probe.exists() and probe.parent != probe:
-                probe = probe.parent
-        st = check_library_path(probe)
-        if not st.exists:
-            dest_issues.append(f"• Library Output ({st.path or dest_root}): directory does not exist.")
-        elif not st.writable:
-            dest_issues.append(f"• Library Output ({st.path}): not writable ({st.error or 'permission denied'}).")
-        elif st.suspicious_empty_mount:
-            dest_issues.append(
-                f"• Library Output ({st.path}): 0 subfolders visible and not a mountpoint — if this is a NAS/NFS share, it may be unmounted."
-            )
-        if dest_issues:
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Destination / Mount Check")
-            box.setText("There may be an issue with your destination folder:\n\n" + "\n".join(dest_issues))
-            box.setInformativeText("Fix the folder/mount in Settings (or on your host), or continue anyway?")
-            cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            proceed_btn = box.addButton("Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
-            box.setDefaultButton(cancel_btn)
-            box.exec()
-            if box.clickedButton() != proceed_btn:
-                return
-
-        # Pre-rip free-space check (silent unless staging or output free space is tighter than selected titles)
-        direct_rip_on = self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()
-        needed_bytes = sum(max(0, t.size_bytes) for t in checked_titles)
-        if needed_bytes > 0:
-            low_warnings: list[str] = []
-            targets = [("Output", main_out_dir)] if direct_rip_on else [("Staging", Path(self.config.staging_dir)), ("Output", main_out_dir)]
-            for label, target_path in targets:
-                try:
-                    probe = target_path
-                    while not probe.exists() and probe.parent != probe:
-                        probe = probe.parent
-                    if probe.exists():
-                        free_bytes = shutil.disk_usage(probe).free
-                        if free_bytes < int(needed_bytes * 1.05):
-                            low_warnings.append(
-                                f"• {label} ({probe}): {free_bytes / (1024 ** 3):.1f} GB free, "
-                                f"need ~{needed_bytes / (1024 ** 3):.1f} GB"
-                            )
-                except OSError:
-                    continue
-            if low_warnings:
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Icon.Warning)
-                box.setWindowTitle("Low Disk Space Warning")
-                box.setText("Available free space looks tight for the selected titles:\n\n" + "\n".join(low_warnings))
-                box.setInformativeText("Free up space or deselect some titles before ripping?")
-                cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-                proceed_btn = box.addButton("Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
-                box.setDefaultButton(cancel_btn)
-                box.exec()
-                if box.clickedButton() != proceed_btn:
-                    return
-
+        # Instant in-memory metadata & audio language sanity checks before touching NAS
         if not self._confirm_missing_metadata_before_queue(lib_mode, series, checked_titles):
             return
 
-        # Pre-rip audio language sanity check (zero false positives: checks actual scanned disc streams)
         non_extra_with_audio = [
             t for t in checked_titles
             if self._get_title_role(t) != "Extra"
@@ -7512,16 +7524,233 @@ class MainWindow(QMainWindow):
                 box.exec()
                 if box.clickedButton() != proceed_btn:
                     return
+
+        # Snapshot all inputs so NAS preflight runs off the Qt UI thread without freezing VNC/desktop
+        override_dir = self.output_dir_edit.text().strip()
+        dest_root = Path(override_dir) if override_dir else Path(lib.root_dir)
+        direct_rip_on = self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()
+        needed_bytes = sum(max(0, t.size_bytes) for t in checked_titles)
+        check_episodes = bool(not is_movie_lib and series and (ep_count > 0 or has_multi))
+
+        roles_snap = {t.title_id: self._get_title_role(t) for t in checked_titles}
+        extra_types_snap = {t.title_id: self.title_extra_types.get(t.title_id, "Featurettes") for t in checked_titles}
+        extra_names_snap = {t.title_id: self.title_extra_names.get(t.title_id, "") for t in checked_titles}
+        compress_ids_snap = {t.title_id for t in checked_titles if t.title_id in self.title_compress_ids}
+
+        auto_extra_types: list[str] = []
+        queued_extra_max_by_type: dict[str, int] = {}
+        for t in checked_titles:
+            if roles_snap[t.title_id] == "Extra" and is_auto_extra_name(extra_names_snap[t.title_id]):
+                etype = extra_types_snap[t.title_id]
+                if etype not in queued_extra_max_by_type:
+                    auto_extra_types.append(etype)
+                    queued_extra_max_by_type[etype] = self.queued_extra_max.get(
+                        self._extras_queue_key(extras_out_dir, etype),
+                        0,
+                    )
+
+        device_path = ""
+        for drv in self.discovered_drives:
+            if drv.spec == disc_spec:
+                device_path = drv.device_path
+                break
+
+        ctx = {
+            "disc_spec": disc_spec,
+            "device_path": device_path,
+            "checked_titles": list(checked_titles),
+            "series": series,
+            "profile": profile,
+            "lib": lib,
+            "lib_mode": lib_mode,
+            "is_movie_lib": is_movie_lib,
+            "season": season,
+            "start_ep": start_ep,
+            "main_out_dir": main_out_dir,
+            "extras_out_dir": extras_out_dir,
+            "override_dir": override_dir,
+            "dest_root": dest_root,
+            "direct_rip_on": direct_rip_on,
+            "needed_bytes": needed_bytes,
+            "ep_count": ep_count,
+            "has_multi": has_multi,
+            "check_episodes": check_episodes,
+            "roles": roles_snap,
+            "extra_types": extra_types_snap,
+            "extra_names": extra_names_snap,
+            "compress_ids": compress_ids_snap,
+            "auto_extra_types": auto_extra_types,
+            "queued_extra_max_by_type": queued_extra_max_by_type,
+            "auto_eject": self.auto_eject_cb.isChecked(),
+            "movie_year": self.movie_year_edit.text().strip(),
+            "imdb_id": extract_imdb_id(self.imdb_edit.text()),
+            "episode_titles": dict(self.episode_titles),
+            "keep_signs": self.keep_signs_cb.isChecked(),
+            "force_manual_review": self.manual_review_cb.isChecked(),
+            "pause_chapters": False if (is_movie_lib or profile.title_strategy == "feature_preferred") else self.pause_chapters_cb.isChecked(),
+            "convert_pcm_to_flac": self.pcm_to_flac_cb.isChecked(),
+            "staging_dir": Path(self.config.staging_dir),
+            "media_server": self.config.media_server_format,
+        }
+
+        preflight_timeout_s = 4.0
+        done_event = threading.Event()
+        result_box: dict[str, PreRipPreflightResult] = {}
+
+        def _worker() -> None:
+            try:
+                result_box["res"] = run_prerip_preflight(
+                    dest_root=dest_root,
+                    override_dir=override_dir,
+                    staging_dir=ctx["staging_dir"],
+                    main_out_dir=main_out_dir,
+                    extras_out_dir=extras_out_dir,
+                    direct_rip_on=direct_rip_on,
+                    needed_bytes=needed_bytes,
+                    check_episodes=check_episodes,
+                    season=season,
+                    extra_types=auto_extra_types,
+                    queued_extra_max_by_type=queued_extra_max_by_type,
+                    episode_detector=detect_next_episode_number,
+                    extra_detector=detect_next_extra_number,
+                )
+            finally:
+                done_event.set()
+
+        t = threading.Thread(target=_worker, name="ripdeck-prerip-preflight", daemon=True)
+        t.start()
+
+        # Fast-path for local disks / snappy shares: finishes in <15ms with zero button flicker
+        if done_event.wait(0.015) and "res" in result_box:
+            self._finish_queue_mode_a_rip(ctx, result_box["res"])
+            return
+
+        # Slow / busy NAS path: yield to Qt event loop so VNC/window repaints stay responsive
+        self._preflight_active = True
+        self.start_btn.setEnabled(False)
+        self.start_btn.setText("Checking NAS...")
+        self.process_status_label.setText(f"Checking destination folder ({dest_root})...")
+
+        deadline = time.monotonic() + preflight_timeout_s
+        timer = QTimer(self)
+        timer.setInterval(40)
+        self._preflight_timer = timer
+
+        def _poll_preflight() -> None:
+            finished = done_event.is_set()
+            timed_out = not finished and time.monotonic() >= deadline
+            if not finished and not timed_out:
+                return
+            timer.stop()
+            timer.deleteLater()
+            if self._preflight_timer is timer:
+                self._preflight_timer = None
+            self._preflight_active = False
+            self.start_btn.setText("Queue Rip")
+            self.start_btn.setEnabled(not self._meta_fetch_active)
+
+            if finished and "res" in result_box:
+                preflight = result_box["res"]
+            else:
+                preflight = PreRipPreflightResult(
+                    dest_probe_path=str(dest_root),
+                    dest_timed_out=True,
+                    extra_next_numbers={
+                        et: max(0, int(queued_extra_max_by_type.get(et, 0) or 0)) + 1
+                        for et in auto_extra_types
+                    },
+                    elapsed_s=preflight_timeout_s,
+                )
+            self._finish_queue_mode_a_rip(ctx, preflight)
+
+        timer.timeout.connect(_poll_preflight)
+        timer.start()
+
+    def _finish_queue_mode_a_rip(self, ctx: dict, preflight: PreRipPreflightResult) -> None:
+        disc_spec: str = ctx["disc_spec"]
+        if self.queue_manager.is_drive_busy(disc_spec):
+            QMessageBox.warning(self, "Drive Busy", f"{disc_spec} is already ripping. Choose another drive.")
+            return
+
+        checked_titles: list[DiscTitle] = ctx["checked_titles"]
+        series: str = ctx["series"]
+        profile: PublisherProfile = ctx["profile"]
+        lib: LibraryDestination = ctx["lib"]
+        lib_mode: str = ctx["lib_mode"]
+        is_movie_lib: bool = ctx["is_movie_lib"]
+        season: int = ctx["season"]
+        start_ep: int = ctx["start_ep"]
+        main_out_dir: Path = ctx["main_out_dir"]
+        extras_out_dir: Path = ctx["extras_out_dir"]
+        dest_root: Path = ctx["dest_root"]
+        has_multi: bool = ctx["has_multi"]
+        roles_snap: dict[int, str] = ctx["roles"]
+        extra_types_snap: dict[int, str] = ctx["extra_types"]
+        extra_names_snap: dict[int, str] = dict(ctx["extra_names"])
+        compress_ids_snap: set[int] = ctx["compress_ids"]
+
+        # Destination & mount sanity check result (computed off-thread)
+        dest_issues: list[str] = []
+        if preflight.dest_timed_out:
+            dest_issues.append(
+                f"• Library Output ({preflight.dest_probe_path or dest_root}): did not respond within "
+                f"{preflight.elapsed_s:.0f} seconds — NAS share may be busy copying, spinning up, or disconnected."
+            )
+            self.append_log(
+                f"[preflight] Destination check timed out after {preflight.elapsed_s:.1f}s for {preflight.dest_probe_path or dest_root}."
+            )
+        elif preflight.dest_status is not None:
+            st = preflight.dest_status
+            if not st.exists:
+                dest_issues.append(f"• Library Output ({st.path or dest_root}): directory does not exist.")
+            elif not st.writable:
+                dest_issues.append(f"• Library Output ({st.path}): not writable ({st.error or 'permission denied'}).")
+            elif st.suspicious_empty_mount:
+                dest_issues.append(
+                    f"• Library Output ({st.path}): 0 subfolders visible and not a mountpoint — if this is a NAS/NFS share, it may be unmounted."
+                )
+
+        if dest_issues:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Destination / Mount Check")
+            box.setText("There may be an issue with your destination folder:\n\n" + "\n".join(dest_issues))
+            if preflight.dest_timed_out:
+                box.setInformativeText(
+                    "If your NAS is just busy with another copy, you can safely click 'Rip Anyway' — "
+                    "MakeMKV will rip to local staging first."
+                )
+            else:
+                box.setInformativeText("Fix the folder/mount in Settings (or on your host), or continue anyway?")
+            cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            proceed_btn = box.addButton("Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(cancel_btn)
+            box.exec()
+            if box.clickedButton() != proceed_btn:
+                return
+
+        if preflight.low_space_warnings:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Low Disk Space Warning")
+            box.setText("Available free space looks tight for the selected titles:\n\n" + "\n".join(preflight.low_space_warnings))
+            box.setInformativeText("Free up space or deselect some titles before ripping?")
+            cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            proceed_btn = box.addButton("Rip Anyway", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(cancel_btn)
+            box.exec()
+            if box.clickedButton() != proceed_btn:
+                return
+
         est_span = sum(
             1
-            if self._get_title_role(t) == "Episode"
-            else (max(1, round(t.duration_seconds / (24 * 60))) if self._get_title_role(t) == "Multi-Episode" else 0)
+            if roles_snap[t.title_id] == "Episode"
+            else (max(1, round(t.duration_seconds / (24 * 60))) if roles_snap[t.title_id] == "Multi-Episode" else 0)
             for t in checked_titles
         )
-        if not is_movie_lib and series and (ep_count > 0 or has_multi):
-            _, existing_eps = detect_next_episode_number(main_out_dir, season)
+        if ctx["check_episodes"]:
             inflight = self._inflight_ranges_for(series, season, exclude_disc_spec=disc_spec)
-            overlap = detect_episode_overlap(start_ep, max(1, est_span), existing_eps, inflight)
+            overlap = detect_episode_overlap(start_ep, max(1, est_span), preflight.existing_episodes, inflight)
             if overlap.has_overlap:
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Icon.Warning)
@@ -7544,20 +7773,39 @@ class MainWindow(QMainWindow):
                     return
                 if clicked == use_next_btn:
                     start_ep = overlap.suggested_next_ep
-                    self.start_ep_spin.blockSignals(True)
-                    self.start_ep_spin.setValue(start_ep)
-                    self.start_ep_spin.blockSignals(False)
-                    self._populate_titles_table()
-                    self._save_ui_prefs()
+                    if self._active_drive_spec == disc_spec:
+                        self.start_ep_spin.blockSignals(True)
+                        self.start_ep_spin.setValue(start_ep)
+                        self.start_ep_spin.blockSignals(False)
+                        self._populate_titles_table()
+                        self._save_ui_prefs()
 
-        self._renumber_auto_extras()
-        self._save_current_drive_state(disc_spec)
+        # Assign sequential auto-extra numbers using off-thread preflight results (0 NAS I/O on UI thread)
+        extra_cursors: dict[str, int] = dict(preflight.extra_next_numbers)
+        for t in checked_titles:
+            if roles_snap[t.title_id] != "Extra":
+                continue
+            cur_name = extra_names_snap.get(t.title_id, "")
+            if not is_auto_extra_name(cur_name):
+                continue
+            etype = extra_types_snap[t.title_id]
+            next_num = extra_cursors.get(
+                etype,
+                self.queued_extra_max.get(self._extras_queue_key(extras_out_dir, etype), 0) + 1,
+            )
+            extra_names_snap[t.title_id] = f"Extra {next_num}"
+            extra_cursors[etype] = next_num + 1
+
+        if self._active_drive_spec == disc_spec:
+            self._renumber_auto_extras(precomputed_next=preflight.extra_next_numbers)
+            self._save_current_drive_state(disc_spec)
+
         jobs: list[ModeAJob] = []
         ep_cursor = start_ep
         for t in checked_titles:
-            role = self._get_title_role(t)
-            etype = self.title_extra_types.get(t.title_id, "Featurettes")
-            ename = self.title_extra_names.get(t.title_id, "").strip() or f"Extra Title {t.title_id}"
+            role = roles_snap[t.title_id]
+            etype = extra_types_snap[t.title_id]
+            ename = extra_names_snap.get(t.title_id, "").strip() or f"Extra Title {t.title_id}"
             jobs.append(
                 ModeAJob(
                     title=t,
@@ -7565,7 +7813,7 @@ class MainWindow(QMainWindow):
                     role=role,
                     extra_type=etype,
                     extra_name=ename,
-                    compress=(t.title_id in self.title_compress_ids),
+                    compress=(t.title_id in compress_ids_snap),
                 )
             )
             if role == "Episode":
@@ -7592,47 +7840,42 @@ class MainWindow(QMainWindow):
             )
             self.queued_episode_ranges[key] = existing_ranges
             self.queued_max_episodes[key] = max(self.queued_max_episodes.get(key, 0), end_ep)
-            self._inflight_series_meta[key] = (series, dict(self.episode_titles))
+            self._inflight_series_meta[key] = (series, dict(ctx["episode_titles"]))
 
         self._drive_series_map[disc_spec] = series or "Untitled"
-
-        device_path = ""
-        for drv in self.discovered_drives:
-            if drv.spec == disc_spec:
-                device_path = drv.device_path
-                break
 
         batch = DiscRipBatch(
             batch_id=f"batch_{int(time.time())}_{disc_spec.replace(':', '_')}",
             disc_spec=disc_spec,
-            device_path=device_path,
+            device_path=ctx["device_path"],
             makemkv_exe=self.config.makemkv_path,
             mkvmerge_exe=self.config.mkvmerge_path,
             ffmpeg_exe=self.config.ffmpeg_path,
             makemkv_profile_path=self.config.makemkv_profile_path,
             makemkv_directio=False,
-            staging_dir=Path(self.config.staging_dir),
-            auto_eject=self.auto_eject_cb.isChecked(),
+            staging_dir=ctx["staging_dir"],
+            auto_eject=ctx["auto_eject"],
             library_mode=lib_mode,
             library_kind=lib.kind,
-            direct_rip=(self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()),
-            media_server=self.config.media_server_format,
+            direct_rip=ctx["direct_rip_on"],
+            media_server=ctx["media_server"],
             series_title=series or "Untitled",
             season=season,
-            movie_year=self.movie_year_edit.text().strip(),
-            imdb_id=extract_imdb_id(self.imdb_edit.text()),
-            episode_titles=dict(self.episode_titles),
+            movie_year=ctx["movie_year"],
+            imdb_id=ctx["imdb_id"],
+            episode_titles=dict(ctx["episode_titles"]),
             main_output_dir=main_out_dir,
             extras_output_dir=extras_out_dir,
             profile=profile,
-            keep_signs_and_songs=self.keep_signs_cb.isChecked(),
-            force_manual_review=self.manual_review_cb.isChecked(),
-            pause_chapters_on_multi=False if (is_movie_lib or profile.title_strategy == "feature_preferred") else self.pause_chapters_cb.isChecked(),
-            convert_pcm_to_flac=self.pcm_to_flac_cb.isChecked(),
+            keep_signs_and_songs=ctx["keep_signs"],
+            force_manual_review=ctx["force_manual_review"],
+            pause_chapters_on_multi=ctx["pause_chapters"],
+            convert_pcm_to_flac=ctx["convert_pcm_to_flac"],
             jobs=jobs,
             handbrake_exe=self.config.handbrake_path,
         )
-        self._save_current_drive_state(disc_spec)
+        if self._active_drive_spec == disc_spec:
+            self._save_current_drive_state(disc_spec)
         self.queue_manager.enqueue_disc_batch(batch)
         self.append_log(f"[queue] Started rip on {disc_spec} ({len(jobs)} title(s)) -> {main_out_dir}")
         if self._active_drive_spec == disc_spec:

@@ -2242,6 +2242,102 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertEqual(_handbrake_creation_flags("normal", platform_name="win32"), no_win)
         self.assertEqual(_handbrake_creation_flags("below_normal", platform_name="linux"), 0)
 
+    def test_prerip_preflight_timeout_and_fast_path(self) -> None:
+        import time as _time
+        from types import SimpleNamespace
+        from config_manager import (
+            check_library_path,
+            run_prerip_preflight,
+            run_prerip_preflight_with_timeout,
+            run_with_timeout,
+        )
+
+        # 1. run_with_timeout returns fast value normally and times out promptly on hung call
+        ok, val = run_with_timeout(lambda: 42, timeout_s=1.0, default=-1)
+        self.assertTrue(ok)
+        self.assertEqual(val, 42)
+
+        t0 = _time.monotonic()
+        ok_slow, val_slow = run_with_timeout(lambda: (_time.sleep(2.0), 99)[1], timeout_s=0.1, default=-1)
+        elapsed = _time.monotonic() - t0
+        self.assertFalse(ok_slow)
+        self.assertEqual(val_slow, -1)
+        self.assertLess(elapsed, 0.8)
+
+        # 2. Normal fast path: check_library_path(quick=True), disk space, existing eps, extra numbering
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lib_dir = base / "Anime"
+            show_dir = lib_dir / "Argento Soma"
+            season_dir = show_dir / "Season 01"
+            feat_dir = show_dir / "Featurettes"
+            staging_dir = base / "staging"
+            season_dir.mkdir(parents=True)
+            feat_dir.mkdir(parents=True)
+            staging_dir.mkdir(parents=True)
+            (lib_dir / "Another Show").mkdir()
+            (season_dir / "Argento Soma - S01E01.mkv").write_bytes(b"")
+            (season_dir / "Argento Soma - S01E02.mkv").write_bytes(b"")
+            (feat_dir / "Extra 1.mkv").write_bytes(b"")
+
+            st_full = check_library_path(lib_dir, quick=False)
+            st_quick = check_library_path(lib_dir, quick=True)
+            self.assertEqual(st_full.subfolder_count, 2)
+            self.assertEqual(st_quick.subfolder_count, 1)
+            self.assertTrue(st_quick.exists and st_quick.writable)
+
+            res = run_prerip_preflight(
+                dest_root=lib_dir,
+                override_dir="",
+                staging_dir=staging_dir,
+                main_out_dir=season_dir,
+                extras_out_dir=show_dir,
+                direct_rip_on=False,
+                needed_bytes=10 * (1024 ** 3),
+                check_episodes=True,
+                season=1,
+                extra_types=["Featurettes", "Trailers"],
+                queued_extra_max_by_type={"Featurettes": 0, "Trailers": 2},
+                disk_usage_fn=lambda _p: SimpleNamespace(free=2 * (1024 ** 3)),
+                episode_detector=detect_next_episode_number,
+                extra_detector=detect_next_extra_number,
+            )
+            self.assertFalse(res.dest_timed_out)
+            self.assertIsNotNone(res.dest_status)
+            self.assertTrue(res.dest_status.exists and res.dest_status.writable)
+            self.assertEqual(res.existing_episodes, [1, 2])
+            self.assertEqual(res.extra_next_numbers["Featurettes"], 2)
+            self.assertEqual(res.extra_next_numbers["Trailers"], 3)
+            self.assertTrue(any("Staging" in w for w in res.low_space_warnings))
+
+            # 3. Hung NAS path: times out promptly with dest_timed_out=True and preserves queued extra fallback
+            def _hung_checker(_p, **_kw):
+                _time.sleep(2.0)
+                return check_library_path(lib_dir, quick=True)
+
+            t1 = _time.monotonic()
+            timed_res = run_prerip_preflight_with_timeout(
+                timeout_s=0.12,
+                dest_root=lib_dir,
+                override_dir="",
+                staging_dir=staging_dir,
+                main_out_dir=season_dir,
+                extras_out_dir=show_dir,
+                direct_rip_on=True,
+                needed_bytes=0,
+                check_episodes=True,
+                season=1,
+                extra_types=["Featurettes"],
+                queued_extra_max_by_type={"Featurettes": 3},
+                path_checker=_hung_checker,
+                episode_detector=detect_next_episode_number,
+                extra_detector=detect_next_extra_number,
+            )
+            elapsed_hung = _time.monotonic() - t1
+            self.assertTrue(timed_res.dest_timed_out)
+            self.assertEqual(timed_res.extra_next_numbers["Featurettes"], 4)
+            self.assertLess(elapsed_hung, 0.9)
+
 
 if __name__ == "__main__":
     unittest.main()
