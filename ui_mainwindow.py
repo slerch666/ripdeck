@@ -115,6 +115,7 @@ from makemkv_backend import (
     EPISODE_MIN_SECONDS,
     MEGA_TITLE_MIN_SECONDS,
     OpticalDrive,
+    discover_disc_playlist_splits,
     select_recommended_titles,
 )
 from metadata_backend import (
@@ -134,6 +135,7 @@ from mkvmerge_backend import (
     ChapterInfo,
     MkvInspection,
     TrackInfo,
+    analyze_playlist_splits,
     combine_splits_with_trim,
     compute_chapter_rows,
     detect_next_extra_number,
@@ -144,7 +146,9 @@ from mkvmerge_backend import (
     generate_chapter_split_pattern,
     is_auto_extra_name,
     parse_split_chapter_list,
+    read_split_sidecar,
     resolve_movie_output_dir,
+    resolve_splits_from_sidecar,
     resolve_tv_output_dirs,
     sanitize_filename,
     suggest_episode_splits,
@@ -542,6 +546,13 @@ class ChapterMapperWidget(QGroupBox):
         self.apply_splits_btn = QPushButton("Apply")
         self.apply_splits_btn.clicked.connect(self._apply_splits_text)
         pat_row.addWidget(self.apply_splits_btn)
+
+        self.import_splits_btn = QPushButton("Import Splits...")
+        self.import_splits_btn.setToolTip(
+            "Load chapter split points from a RipDeck split sidecar (.ripdeck_splits.json), job_meta.json, or Blu-ray .mpls playlist."
+        )
+        self.import_splits_btn.clicked.connect(self._import_splits_file)
+        pat_row.addWidget(self.import_splits_btn)
         layout.addLayout(pat_row)
 
     def set_chapters(
@@ -637,6 +648,51 @@ class ChapterMapperWidget(QGroupBox):
             return
         parsed = parse_split_chapter_list(self.splits_edit.text(), len(self._chapters))
         self.set_split_chapters(parsed)
+
+    def _import_splits_file(self) -> None:
+        if len(self._chapters) < 2:
+            QMessageBox.information(
+                self,
+                "No Chapters to Split",
+                "Load an MKV with at least 2 chapters before importing split boundaries.",
+            )
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Chapter Splits or Blu-ray Playlist",
+            "",
+            "RipDeck Splits / BD Playlist (*.json *.mpls);;All Files (*.*)",
+        )
+        if not path:
+            return
+        p = Path(path)
+        if p.suffix.lower() == ".mpls":
+            disc = discover_disc_playlist_splits(p.parent, p.name)
+            res = analyze_playlist_splits(
+                self._chapters,
+                playitem_durations_ns=disc.playitem_durations_ns or None,
+                is_multi_title=True,
+            )
+            if res.splits:
+                self.set_split_chapters(res.splits)
+                return
+            msg = "\n".join(res.audit_reasons) if res.audit_reasons else (disc.notes or "No episode splits matched in .mpls file.")
+            QMessageBox.warning(self, "Playlist Split Import", msg)
+            return
+
+        sidecar = read_split_sidecar(p)
+        if sidecar is None:
+            QMessageBox.warning(
+                self,
+                "Invalid Split File",
+                f"No RipDeck playlist timings or saved split chapters were found in:\n{p}",
+            )
+            return
+        splits, note = resolve_splits_from_sidecar(self._chapters, sidecar)
+        if splits:
+            self.set_split_chapters(splits)
+        else:
+            QMessageBox.warning(self, "Split Import Did Not Match", note)
 
     def _refresh(self) -> None:
         self._updating = True
@@ -1236,7 +1292,8 @@ class FirstRunDialog(QDialog):
         self.anime_sub_combo.clear()
         self.anime_sub_combo.addItem(f"Full Subtitles + Signs & Songs ({lang_name})", "anime_subbed")
         self.anime_sub_combo.addItem(f"Signs & Songs Only / Forced ({lang_name} Dubbed)", "anime_dubbed")
-        self.anime_sub_combo.addItem(f"Keep All Subtitles in {lang_name}", "keep_all_matching")
+        self.anime_sub_combo.addItem(f"Keep All Subtitles in {lang_name} (Non-Forced)", "keep_all_matching")
+        self.anime_sub_combo.addItem("Keep All Subtitles (All Languages, Non-Forced)", "keep_all")
         self.anime_sub_combo.setCurrentIndex(min(max(0, s_idx), self.anime_sub_combo.count() - 1))
 
         t_idx = self.tv_audio_combo.currentIndex()
@@ -1252,7 +1309,8 @@ class FirstRunDialog(QDialog):
         self.tv_sub_combo.addItem(f"Standard Subtitles + Closed Captions (Best Effort)", "std_plus_cc")
         self.tv_sub_combo.addItem("Closed Captions / SDH Only (Best Effort)", "cc_only")
         self.tv_sub_combo.addItem("Standard Subtitles Only (Drop CC)", "std_no_cc")
-        self.tv_sub_combo.addItem(f"Keep All {lang_name} Subtitles", "keep_all_matching")
+        self.tv_sub_combo.addItem(f"Keep All {lang_name} Subtitles (Non-Forced)", "keep_all_matching")
+        self.tv_sub_combo.addItem("Keep All Subtitles (All Languages, Non-Forced)", "keep_all")
         self.tv_sub_combo.setCurrentIndex(min(max(0, ts_idx), self.tv_sub_combo.count() - 1))
 
         ma_idx = self.movie_audio_combo.currentIndex()
@@ -1323,6 +1381,8 @@ class FirstRunDialog(QDialog):
                 ts_mode, ts_cc = "anime_subbed", True
             elif ts_choice == "keep_all_matching":
                 ts_mode, ts_cc = "keep_all_matching", True
+            elif ts_choice == "keep_all":
+                ts_mode, ts_cc = "keep_all", True
             else:
                 ts_mode, ts_cc = "anime_subbed", False
 
@@ -3462,10 +3522,13 @@ class MainWindow(QMainWindow):
                 clicked = box.clickedButton()
                 if clicked == backup_btn:
                     self._backup_files_to_folder()
+                elif clicked == skip_btn:
+                    self.config.last_backup_fingerprint = cur_fp
+                    self.config_manager.save(self.config)
                 elif clicked == mute_btn:
                     self.config.prompt_backup_on_close = False
                     self.config_manager.save(self.config)
-                elif clicked != skip_btn:
+                else:
                     event.ignore()
                     return
         if self._drive_worker and self._drive_worker.isRunning():
@@ -4068,6 +4131,12 @@ class MainWindow(QMainWindow):
         self.mode_b_extra_name_edit.textChanged.connect(self._update_mode_b_preview)
         _, ex_name_pair = _pair("Extra Name:", self.mode_b_extra_name_edit, expand_widget=True)
         ob_row2.addWidget(ex_name_pair, 1)
+
+        self.mode_b_compress_cb = QCheckBox("Compress after mux")
+        self.mode_b_compress_cb.setToolTip(
+            "Automatically queue the muxed/split MKV output(s) to HandBrakeCLI using your Tab 3 compression settings."
+        )
+        ob_row2.addWidget(self.mode_b_compress_cb)
 
         self.mode_b_queue_btn = QPushButton("Queue MKV")
         self.mode_b_queue_btn.setObjectName("approveBtn")
@@ -5068,6 +5137,17 @@ class MainWindow(QMainWindow):
                 self.compress_hw_hint.setText("")
         if hasattr(self, "titles_table"):
             self._update_extra_columns_visibility()
+        if hasattr(self, "mode_b_compress_cb"):
+            self.mode_b_compress_cb.setEnabled(hb_ok)
+            if not hb_ok:
+                self.mode_b_compress_cb.setChecked(False)
+                self.mode_b_compress_cb.setToolTip(
+                    f"Configure {_HANDBRAKE_EXE_LABEL} in Settings to enable post-mux compression."
+                )
+            else:
+                self.mode_b_compress_cb.setToolTip(
+                    "Automatically queue the muxed/split MKV output(s) to HandBrakeCLI using your Tab 3 compression settings."
+                )
 
     def _reload_all_from_disk(self) -> None:
         self.profile_manager.load()
@@ -5477,14 +5557,17 @@ class MainWindow(QMainWindow):
         if outcome.status == "succeeded":
             names = ", ".join(Path(p).name for p in outcome.output_files)
             self.append_log(f"[done] {outcome.title_label} -> {names}")
-            should_auto = outcome.source_mode == "disc" and outcome.output_files and bool(outcome.compress)
+            should_auto = outcome.source_mode in ("disc", "mkv") and outcome.output_files and bool(outcome.compress)
             if should_auto:
                 if _safe_is_file(self.config.handbrake_path):
                     preset_key = str(self.compress_preset_combo.currentData() or self.config.compress_preset)
                     audio_mode = str(self.compress_audio_combo.currentData() or self.config.compress_audio_mode)
                     enc_ov = str(self.compress_encoder_combo.currentData() or self.config.compress_encoder)
                     rf_val = self.compress_rf_spin.value()
-                    origin = "Auto (Extra)" if outcome.is_extra else "Auto (Rip)"
+                    json_preset = self.compress_json_preset_combo.currentText().strip()
+                    if json_preset == "(Default preset in file)":
+                        json_preset = ""
+                    origin = "Auto (Extra)" if outcome.is_extra else ("Auto (Mode B)" if outcome.source_mode == "mkv" else "Auto (Rip)")
                     if outcome.staged_encode_pairs:
                         for local_src, final_dst in outcome.staged_encode_pairs:
                             job = EncodeJob(
@@ -5495,7 +5578,7 @@ class MainWindow(QMainWindow):
                                 audio_mode=audio_mode,
                                 keep_all_subtitles=self.compress_keep_subs_cb.isChecked(),
                                 custom_json_path=self.compress_json_edit.text().strip(),
-                                custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
+                                custom_preset_name=json_preset,
                                 encoder_override=enc_ov,
                                 quality_rf=rf_val,
                                 preserve_grain=self.compress_preserve_grain_cb.isChecked(),
@@ -5519,7 +5602,7 @@ class MainWindow(QMainWindow):
                                 audio_mode=audio_mode,
                                 keep_all_subtitles=self.compress_keep_subs_cb.isChecked(),
                                 custom_json_path=self.compress_json_edit.text().strip(),
-                                custom_preset_name=self.compress_json_preset_combo.currentText().strip(),
+                                custom_preset_name=json_preset,
                                 encoder_override=enc_ov,
                                 quality_rf=rf_val,
                                 preserve_grain=self.compress_preserve_grain_cb.isChecked(),
@@ -7332,20 +7415,22 @@ class MainWindow(QMainWindow):
                 return
 
         # Pre-rip destination & mount sanity check
+        override_dir = self.output_dir_edit.text().strip()
+        dest_root = Path(override_dir) if override_dir else Path(lib.root_dir)
         dest_issues: list[str] = []
-        dest_targets: list[tuple[str, Path]] = [("Library Output", lib_root)]
-        if any(self._get_title_role(t) == "Extra" for t in checked_titles) and extras_out_dir != main_out_dir:
-            dest_targets.append(("Extras Output", extras_out_dir))
-        for d_label, d_path in dest_targets:
-            st = check_library_path(d_path)
-            if not st.exists:
-                dest_issues.append(f"• {d_label} ({st.path}): directory does not exist.")
-            elif not st.writable:
-                dest_issues.append(f"• {d_label} ({st.path}): not writable ({st.error or 'permission denied'}).")
-            elif st.suspicious_empty_mount:
-                dest_issues.append(
-                    f"• {d_label} ({st.path}): 0 subfolders visible and not a mountpoint — if this is a NAS/NFS share, it may be unmounted."
-                )
+        probe = dest_root
+        if override_dir:
+            while not probe.exists() and probe.parent != probe:
+                probe = probe.parent
+        st = check_library_path(probe)
+        if not st.exists:
+            dest_issues.append(f"• Library Output ({st.path or dest_root}): directory does not exist.")
+        elif not st.writable:
+            dest_issues.append(f"• Library Output ({st.path}): not writable ({st.error or 'permission denied'}).")
+        elif st.suspicious_empty_mount:
+            dest_issues.append(
+                f"• Library Output ({st.path}): 0 subfolders visible and not a mountpoint — if this is a NAS/NFS share, it may be unmounted."
+            )
         if dest_issues:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Warning)
@@ -7875,6 +7960,14 @@ class MainWindow(QMainWindow):
             meta_note = f"  |  Restored original job ({self.mode_b_library_combo.currentText()}, {role_disp})"
             self.append_log(f"[mode-b] Restored staged job_meta.json ({self.mode_b_library_combo.currentText()}, {role_disp}).")
 
+        if hasattr(self, "mode_b_compress_cb"):
+            hb_ok = _safe_is_file(self.config.handbrake_path)
+            self.mode_b_compress_cb.setEnabled(hb_ok)
+            if restored_meta and "compress" in restored_meta and hb_ok:
+                self.mode_b_compress_cb.setChecked(bool(restored_meta.get("compress")))
+            elif not hb_ok:
+                self.mode_b_compress_cb.setChecked(False)
+
         profile = self.profile_manager.get(self.mode_b_profile_combo.currentText())
         triage = triage_tracks(
             inspection.tracks,
@@ -7886,8 +7979,18 @@ class MainWindow(QMainWindow):
 
         chapters = inspection.chapters
         is_movie_b = self._is_movie_library(self.mode_b_library_combo.currentText())
-        if not is_movie_b and inspection.duration_ns > MEGA_TITLE_MIN_SECONDS * 1_000_000_000:
-            suggested = set(suggest_episode_splits(chapters))
+        sidecar_note = ""
+        if not is_movie_b and len(chapters) >= 2:
+            sidecar = read_split_sidecar(inspection.file_path)
+            loaded_splits: list[int] = []
+            if sidecar is not None:
+                loaded_splits, src_desc = resolve_splits_from_sidecar(chapters, sidecar)
+                if loaded_splits:
+                    sidecar_note = f"  |  Playlist splits loaded from {src_desc}"
+                    self.append_log(f"[mode-b] Auto-loaded playlist splits ({loaded_splits}) from {src_desc}.")
+            if not loaded_splits and inspection.duration_ns > MEGA_TITLE_MIN_SECONDS * 1_000_000_000:
+                loaded_splits = suggest_episode_splits(chapters)
+            suggested = set(loaded_splits)
             for idx, ch in enumerate(chapters):
                 ch.split_before = (idx > 0) and (ch.chapter_number in suggested)
 
@@ -7916,7 +8019,7 @@ class MainWindow(QMainWindow):
         drift_note = f"  |  Review flagged: {'; '.join(triage.drift_reasons)}" if triage.drift_detected else "  |  Track auto-triage clean."
         self.mode_b_summary_label.setText(
             f"Loaded {Path(inspection.file_path).name} — Runtime {dur_str}, "
-            f"{len(inspection.tracks)} tracks, {len(chapters)} chapters{drift_note}{meta_note}"
+            f"{len(inspection.tracks)} tracks, {len(chapters)} chapters{drift_note}{meta_note}{sidecar_note}"
         )
         self._update_mode_b_preview()
 
@@ -8085,6 +8188,20 @@ class MainWindow(QMainWindow):
         main_out_dir, extras_out_dir = self._mode_b_output_dirs()
         src = Path(self.mode_b_inspection.file_path)
 
+        compress_after = bool(
+            hasattr(self, "mode_b_compress_cb")
+            and self.mode_b_compress_cb.isEnabled()
+            and self.mode_b_compress_cb.isChecked()
+        )
+        if compress_after and not _safe_is_file(self.config.handbrake_path):
+            QMessageBox.warning(
+                self,
+                f"{_HANDBRAKE_EXE_LABEL} Not Configured",
+                f"Compress after mux is checked, but {_HANDBRAKE_EXE_LABEL} was not found.\n"
+                f"Open Settings to configure {_HANDBRAKE_EXE_LABEL} or uncheck Compress after mux.",
+            )
+            return
+
         item = PostProcessItem(
             item_id=f"modeb_{int(time.time())}",
             batch_id=f"modeb_{int(time.time())}",
@@ -8097,7 +8214,6 @@ class MainWindow(QMainWindow):
             extra_name=self.mode_b_extra_name_edit.text().strip() or src.stem,
             library_mode=lib_mode,
             library_kind=lib.kind,
-            direct_rip=(self.direct_rip_cb.isEnabled() and self.direct_rip_cb.isChecked()),
             media_server=self.config.media_server_format,
             series_title=series or "Untitled",
             season=self.mode_b_season_spin.value(),
@@ -8119,10 +8235,21 @@ class MainWindow(QMainWindow):
             pre_duration_ns=self.mode_b_inspection.duration_ns,
             pre_splits=splits,
             trim_end_chapter=trim_end,
+            compress=compress_after,
+            handbrake_exe=self.config.handbrake_path,
         )
         self.queue_manager.enqueue_mode_b(item)
-        self.append_log(f"[queue] Enqueued Mode B MKV: {src.name} -> {main_out_dir}")
-        self.process_status_label.setText(f"[Mode B] Queued {src.name} for post-processing.")
+        if self._review_active:
+            self.append_log(
+                f"[queue] Enqueued Mode B MKV: {src.name} -> {main_out_dir} "
+                "(waiting behind paused Review Queue item)"
+            )
+            self.process_status_label.setText(
+                f"[Mode B] Queued {src.name} (waiting behind paused Review Queue item)."
+            )
+        else:
+            self.append_log(f"[queue] Enqueued Mode B MKV: {src.name} -> {main_out_dir}")
+            self.process_status_label.setText(f"[Mode B] Queued {src.name} for post-processing.")
 
     # ------------------------------------------------------------------ Tab 4: Compress Video (HandBrakeCLI)
 

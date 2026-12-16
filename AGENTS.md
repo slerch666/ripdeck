@@ -25,4 +25,4 @@
 - `QComboBox.currentTextChanged` doesn't fire when re-clicking the already-selected item; keep `activated` connected on profile combos.
 - Never cache 0-title MakeMKV scans in `drive_states`; preserve non-empty `drive_states` when a rip is cancelled or aborts on `Failed to open disc` (unless ejected).
 - Do not re-add `--directio=true` to the UI; it breaks disc opening on ASUS BW-16D1HT drives.
-- AMD `vce_h265_10bit` crashes (`0xC0000005`) on some Adrenalin drivers; prefer `x265_10bit` CPU for 10-bit encodes.
+- HandBrakeCLI AMD VCE (`vce_h265` / `vce_h265_10bit`) segfaults (`0xC0000005`) in `libhb` `apply_vce_preset` if `--encoder-preset` is omitted; always pass a valid VCE preset (`speed`, `balanced`, or `quality`).

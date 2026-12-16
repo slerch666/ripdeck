@@ -247,7 +247,8 @@ SUBTITLE_MODES: tuple[tuple[str, str], ...] = (
     ("sentai_three_stream", "Drop Closed Captions (Sentai 3-Stream)"),
     ("movie_standard", "Movie Standard (Forced + Full + Secondary Non-Forced)"),
     ("cc_only", "Closed Captions / SDH Only (Best Effort)"),
-    ("keep_all_matching", "Keep All Matching Language Subs"),
+    ("keep_all_matching", "Keep All Matching Language Subs (Non-Forced)"),
+    ("keep_all", "Keep All Subtitles (Non-Forced Only)"),
 )
 
 TITLE_STRATEGIES: tuple[tuple[str, str], ...] = (
@@ -272,7 +273,7 @@ class PublisherProfile:
     exclude_commentary: bool = True
     subtitle_primary_lang: str = "eng"
     subtitle_secondary_lang: str = ""
-    subtitle_mode: str = "anime_subbed"  # "anime_subbed" | "anime_dubbed" | "sentai_three_stream" | "movie_standard" | "keep_all_matching"
+    subtitle_mode: str = "anime_subbed"  # "anime_subbed" | "anime_dubbed" | "sentai_three_stream" | "movie_standard" | "keep_all_matching" | "keep_all"
     keep_secondary_subs_non_forced: bool = False
     pause_chapters_for_mega: bool = True
     pause_on_drift: bool = True
@@ -307,10 +308,11 @@ class PublisherProfile:
             "sentai_three_stream": f"{sub_p} [Signs, Full, {'Keep CC' if self.include_closed_captions else 'Drop CC'}]",
             "movie_standard": f"{sub_p} Forced & Full" + (f" + All {sub_s} (non-forced)" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
             "cc_only": f"{sub_p} CC / SDH Only (best effort)",
-            "keep_all_matching": f"All {sub_p}" + (f"+{sub_s}" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
+            "keep_all_matching": f"All {sub_p}" + (f"+{sub_s}" if (self.keep_secondary_subs_non_forced and sub_s) else "") + " (non-forced)",
+            "keep_all": f"All Languages (Non-Forced; {sub_p} Default)" if sub_p else "All Languages (Non-Forced)",
         }
         sub_desc = sub_map.get(self.subtitle_mode, self.subtitle_mode)
-        if self.include_closed_captions and self.subtitle_mode not in ("sentai_three_stream", "cc_only", "keep_all_matching"):
+        if self.include_closed_captions and self.subtitle_mode not in ("sentai_three_stream", "cc_only", "keep_all_matching", "keep_all"):
             sub_desc += " + CC (best effort)"
 
         if self.always_manual_review:
@@ -1254,8 +1256,23 @@ def create_settings_backup(
     return snap_dir
 
 
+_FINGERPRINT_IGNORED_KEYS = frozenset({
+    "last_backup_dir",
+    "last_backup_fingerprint",
+    "prompt_backup_on_close",
+    "last_series_title",
+    "last_season",
+    "last_start_episode",
+    "last_movie_year",
+    "last_imdb_id",
+    "output_dir",
+    "last_library_mode",
+    "rip_options_expanded",
+})
+
+
 def compute_settings_fingerprint(config_path: Path, profiles_path: Path) -> str:
-    """Return a stable SHA-256 fingerprint of config.json and profiles.json (ignoring backup metadata fields)."""
+    """Return a stable SHA-256 fingerprint of config.json and profiles.json (ignoring backup metadata & transient UI state)."""
     h = hashlib.sha256()
     if config_path.is_file():
         try:
@@ -1264,7 +1281,7 @@ def compute_settings_fingerprint(config_path: Path, profiles_path: Path) -> str:
                 filtered = {
                     k: v
                     for k, v in raw.items()
-                    if k not in ("last_backup_dir", "last_backup_fingerprint", "prompt_backup_on_close")
+                    if k not in _FINGERPRINT_IGNORED_KEYS
                 }
                 h.update(json.dumps(filtered, sort_keys=True, ensure_ascii=False).encode("utf-8"))
         except (OSError, json.JSONDecodeError):

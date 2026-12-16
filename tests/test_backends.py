@@ -1335,20 +1335,51 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertIsNone(parse_handbrake_progress("Muxing: this may take awhile..."))
         self.assertIn("75.0% smaller", format_size_savings(4 * 1024**3, 1 * 1024**3))
 
-        # v3.1: AMD GPU hardware encoder strips software --encoder-preset and applies RF 18
-        cmd_amd = build_handbrake_cmd(
-            "HandBrakeCLI.exe",
-            "in.mkv",
-            "out.mkv",
-            preset_key="balanced_1080p_hevc",
-            audio_mode="flac_all",
-            encoder_override="vce_h265",
-            quality_rf=18,
-        )
-        self.assertEqual(cmd_amd[cmd_amd.index("-e") + 1], "vce_h265")
-        self.assertEqual(cmd_amd[cmd_amd.index("-q") + 1], "18")
-        self.assertNotIn("--encoder-preset", cmd_amd)
-        self.assertEqual(cmd_amd[cmd_amd.index("-E") + 1], "flac24")
+        # AMD GPU hardware encoder maps software --encoder-preset to valid VCE presets (speed/balanced/quality)
+        import handbrake_backend
+
+        with patch.object(handbrake_backend.sys, "platform", "win32"):
+            cmd_amd = build_handbrake_cmd(
+                "HandBrakeCLI.exe",
+                "in.mkv",
+                "out.mkv",
+                preset_key="balanced_1080p_hevc",
+                audio_mode="flac_all",
+                encoder_override="vce_h265",
+                quality_rf=18,
+            )
+            self.assertEqual(cmd_amd[cmd_amd.index("-e") + 1], "vce_h265")
+            self.assertEqual(cmd_amd[cmd_amd.index("-q") + 1], "18")
+            self.assertEqual(cmd_amd[cmd_amd.index("--encoder-preset") + 1], "balanced")
+            self.assertEqual(cmd_amd[cmd_amd.index("-E") + 1], "flac24")
+
+            cmd_vce_quality = build_handbrake_cmd(
+                "HandBrakeCLI.exe",
+                "in.mkv",
+                "out.mkv",
+                preset_key="high_quality_1080p_hevc",
+                encoder_override="vce_h265_10bit",
+            )
+            self.assertEqual(cmd_vce_quality[cmd_vce_quality.index("-e") + 1], "vce_h265_10bit")
+            self.assertEqual(cmd_vce_quality[cmd_vce_quality.index("--encoder-preset") + 1], "quality")
+
+            cmd_vce_speed = build_handbrake_cmd(
+                "HandBrakeCLI.exe",
+                "in.mkv",
+                "out.mkv",
+                preset_key="compact_extras_1080p",
+                encoder_override="vce_h265_10bit",
+            )
+            self.assertEqual(cmd_vce_speed[cmd_vce_speed.index("--encoder-preset") + 1], "speed")
+
+            vce_no_preset_args = handbrake_backend._apply_encoder_and_rf(
+                ("-f", "av_mkv", "-e", "x265"),
+                encoder_override="vce_h265_10bit",
+            )
+            self.assertEqual(
+                vce_no_preset_args[vce_no_preset_args.index("--encoder-preset") + 1],
+                "balanced",
+            )
 
         # v3.1: LibraryDestination.default_profile + find_orphaned_staged_rips
         from config_manager import find_orphaned_staged_rips
@@ -1938,8 +1969,11 @@ class TestMkvmergeBackend(unittest.TestCase):
             prof_p.write_text('{"profiles": []}', encoding="utf-8")
 
             fp1 = compute_settings_fingerprint(cfg_p, prof_p)
-            # Changing backup metadata alone must NOT change fingerprint
-            cfg_p.write_text('{"active_profile": "General", "last_backup_dir": "B"}', encoding="utf-8")
+            # Changing backup metadata or transient per-disc UI state must NOT change fingerprint
+            cfg_p.write_text(
+                '{"active_profile": "General", "last_backup_dir": "B", "last_series_title": "Cowboy Bebop", "last_season": 2}',
+                encoding="utf-8",
+            )
             fp2 = compute_settings_fingerprint(cfg_p, prof_p)
             self.assertEqual(fp1, fp2)
 
@@ -1953,6 +1987,227 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertTrue((out_dir / "config.json").is_file())
             self.assertTrue((out_dir / "profiles.json").is_file())
             self.assertTrue((out_dir / "manifest.json").is_file())
+
+    def test_v38_keep_all_non_forced_subs_and_bd_playlist_discovery_sidecars(self) -> None:
+        import xml.etree.ElementTree as ET
+        from makemkv_backend import (
+            discover_disc_playlist_splits,
+            parse_mpls_details,
+            write_auto_makemkv_profile,
+        )
+        from mkvmerge_backend import (
+            analyze_playlist_splits,
+            read_split_sidecar,
+            resolve_splits_from_sidecar,
+            write_split_sidecar,
+        )
+
+        # 1. keep_all subtitle mode keeps all languages, excludes MKV forced_track & "Forced" named tracks,
+        #    preserves source_forced across re-triage, and sets Default only on first primary-language track.
+        tracks = [
+            TrackInfo(track_id=0, track_type="video", codec="AVC", language="und"),
+            TrackInfo(track_id=1, track_type="audio", codec="PCM", language="jpn"),
+            TrackInfo(track_id=2, track_type="subtitles", codec="PGS", language="eng", forced_track=True, source_forced=True),
+            TrackInfo(track_id=3, track_type="subtitles", codec="PGS", language="eng", track_name="English"),
+            TrackInfo(track_id=4, track_type="subtitles", codec="PGS", language="jpn", track_name="Japanese"),
+            TrackInfo(track_id=5, track_type="subtitles", codec="PGS", language="fre", track_name="French (Forced)"),
+            TrackInfo(track_id=6, track_type="subtitles", codec="PGS", language="spa", track_name="Spanish"),
+        ]
+        keep_all_prof = PublisherProfile(
+            name="All Subs Non-Forced",
+            description="",
+            built_in=False,
+            audio_mode="all_non_commentary",
+            audio_primary_lang="jpn",
+            subtitle_primary_lang="eng",
+            subtitle_secondary_lang="jpn",
+            subtitle_mode="keep_all",
+        )
+        res = triage_tracks(tracks, keep_all_prof, keep_signs_and_songs=False)
+        by_id = {t.track_id: t for t in res.tracks}
+        self.assertFalse(by_id[2].keep)
+        self.assertTrue(by_id[2].source_forced)
+        self.assertTrue(by_id[3].keep and by_id[3].default_track and not by_id[3].forced_track)
+        self.assertTrue(by_id[4].keep and not by_id[4].default_track and not by_id[4].forced_track)
+        self.assertFalse(by_id[5].keep)
+        self.assertTrue(by_id[6].keep and not by_id[6].default_track and not by_id[6].forced_track)
+        self.assertFalse(res.drift_detected)
+
+        # Re-triaging the output tracks still remembers track 2 was source_forced
+        res2 = triage_tracks(res.tracks, keep_all_prof, keep_signs_and_songs=False)
+        by_id2 = {t.track_id: t for t in res2.tracks}
+        self.assertFalse(by_id2[2].keep)
+        self.assertTrue(by_id2[3].keep and by_id2[4].keep and by_id2[6].keep)
+
+        # keep_all_matching also excludes forced tracks while keeping non-forced matching languages
+        match_prof = PublisherProfile(
+            name="Match Non-Forced",
+            description="",
+            built_in=False,
+            subtitle_primary_lang="eng",
+            subtitle_secondary_lang="jpn",
+            subtitle_mode="keep_all_matching",
+            keep_secondary_subs_non_forced=True,
+        )
+        res_m = triage_tracks(tracks, match_prof, keep_signs_and_songs=False)
+        by_idm = {t.track_id: t for t in res_m.tracks}
+        self.assertFalse(by_idm[2].keep)
+        self.assertTrue(by_idm[3].keep and by_idm[4].keep)
+        self.assertFalse(by_idm[5].keep)
+        self.assertFalse(by_idm[6].keep)
+
+        # 2. Auto MakeMKV .mmcp.xml profile validity & forced-exclusion rules
+        with tempfile.TemporaryDirectory() as tmp:
+            mmcp_p = write_auto_makemkv_profile(Path(tmp) / "auto.mmcp.xml")
+            xml_text = mmcp_p.read_text(encoding="utf-8")
+            root = ET.fromstring(xml_text)
+            mkv_settings = root.find("mkvSettings")
+            self.assertIsNotNone(mkv_settings)
+            self.assertEqual(mkv_settings.attrib.get("ignoreForcedSubtitlesFlag"), "true")
+            outputs = root.findall("./trackSettings/output")
+            self.assertEqual(len(outputs), 3)
+            for out_el in outputs:
+                self.assertEqual(out_el.attrib.get("defaultSelection"), "+sel:all,-sel:mvcvideo,-sel:forced,=100:all")
+
+        # 3. MakeMKV SINFO attr 22 (0x200 forced flag) + subtitle_summary excluding forced child streams
+        raw_info = (
+            'CINFO:32,0,"TEST_DISC"\n'
+            'TINFO:0,9,0,"0:24:00"\n'
+            'SINFO:0,1,1,0,"Subtitles"\n'
+            'SINFO:0,1,3,0,"eng"\n'
+            'SINFO:0,1,30,0,"English"\n'
+            'SINFO:0,2,1,0,"Subtitles"\n'
+            'SINFO:0,2,3,0,"eng"\n'
+            'SINFO:0,2,22,0,"512"\n'
+            'SINFO:0,2,30,0,"English (forced only)"\n'
+            'SINFO:0,3,1,0,"Subtitles"\n'
+            'SINFO:0,3,3,0,"jpn"\n'
+            'SINFO:0,3,30,0,"Japanese"\n'
+        )
+        _, parsed_titles = parse_disc_info(raw_info)
+        self.assertEqual(len(parsed_titles), 1)
+        self.assertFalse(parsed_titles[0].streams[1].is_forced)
+        self.assertTrue(parsed_titles[0].streams[2].is_forced)
+        self.assertEqual(parsed_titles[0].subtitle_summary(), "ENG x1, JPN x1")
+
+        # 4. Synthetic MPLS0200 parser (PlayItems + PlayListMarks) + sibling episode playlist discovery
+        def _build_mpls(items: list[tuple[str, int, int]], marks: list[tuple[int, int]] | None = None) -> bytes:
+            # Header (60 bytes): magic + playlist_start + mark_start
+            pi_buf = bytearray()
+            for clip_id, in_t, out_t in items:
+                body = bytearray(20)
+                body[0:5] = clip_id.encode("ascii")[:5].ljust(5, b"0")
+                body[5:9] = b"M2TS"
+                struct.pack_into(">II", body, 12, in_t, out_t)
+                pi_buf += struct.pack(">H", len(body)) + body
+
+            pl_header = bytearray(10)
+            struct.pack_into(">I", pl_header, 0, 6 + len(pi_buf))
+            struct.pack_into(">H", pl_header, 6, len(items))
+            playlist_start = 60
+            pl_bytes = bytes(pl_header) + bytes(pi_buf)
+
+            mk_bytes = b""
+            mark_start = 0
+            if marks:
+                mark_start = playlist_start + len(pl_bytes)
+                mk_buf = bytearray()
+                for pid, ts in marks:
+                    entry = bytearray(14)
+                    entry[1] = 1  # entry mark
+                    struct.pack_into(">HI", entry, 2, pid, ts)
+                    mk_buf += entry
+                mk_hdr = bytearray(6)
+                struct.pack_into(">I", mk_hdr, 0, 2 + len(mk_buf))
+                struct.pack_into(">H", mk_hdr, 4, len(marks))
+                mk_bytes = bytes(mk_hdr) + bytes(mk_buf)
+
+            hdr = bytearray(playlist_start)
+            hdr[0:8] = b"MPLS0200"
+            struct.pack_into(">II", hdr, 8, playlist_start, mark_start)
+            return bytes(hdr) + pl_bytes + mk_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pl_dir = Path(tmp) / "BDMV" / "PLAYLIST"
+            pl_dir.mkdir(parents=True)
+            t0 = 600 * 45_000
+            ep1_len = 85 * 60 * 45_000  # 85-min TV drama special!
+            ep2_len = 46 * 60 * 45_000
+            ep3_len = 46 * 60 * 45_000
+
+            # Single PlayItem Play-All playlist (00001.mpls) + 3 sibling episode playlists on clip 00000
+            (pl_dir / "00001.mpls").write_bytes(
+                _build_mpls([("00000", t0, t0 + ep1_len + ep2_len + ep3_len)]),
+            )
+            (pl_dir / "00010.mpls").write_bytes(_build_mpls([("00000", t0, t0 + ep1_len)]))
+            (pl_dir / "00011.mpls").write_bytes(_build_mpls([("00000", t0 + ep1_len, t0 + ep1_len + ep2_len)]))
+            (pl_dir / "00012.mpls").write_bytes(_build_mpls([("00000", t0 + ep1_len + ep2_len, t0 + ep1_len + ep2_len + ep3_len)]))
+
+            # Multi-PlayItem playlist with PlayListMarks (00002.mpls)
+            (pl_dir / "00002.mpls").write_bytes(
+                _build_mpls(
+                    [("00001", t0, t0 + ep1_len), ("00002", t0, t0 + ep2_len)],
+                    marks=[(0, t0), (0, t0 + 30 * 60 * 45_000), (1, t0), (1, t0 + 20 * 60 * 45_000)],
+                )
+            )
+
+            info2 = parse_mpls_details(pl_dir / "00002.mpls")
+            self.assertIsNotNone(info2)
+            self.assertEqual(len(info2.play_items), 2)
+            self.assertEqual(len(info2.chapter_marks), 4)
+
+            disc_multi = discover_disc_playlist_splits(pl_dir, "00002.mpls")
+            self.assertEqual(disc_multi.discovery_method, "mpls_playitems")
+            self.assertEqual(disc_multi.mark_boundary_chapters, [3])
+
+            disc_sib = discover_disc_playlist_splits(pl_dir, "00001.mpls")
+            self.assertEqual(disc_sib.discovery_method, "sibling_episode_playlists")
+            self.assertEqual(disc_sib.sibling_playlists, ["00010.mpls", "00011.mpls", "00012.mpls"])
+            self.assertEqual(len(disc_sib.playitem_durations_ns), 3)
+
+            # Build matching MKV chapters for the 85m + 46m + 46m Play-All file
+            sec = 1_000_000_000
+            ep1_s = 85 * 60
+            ep2_s = 46 * 60
+            ep3_s = 46 * 60
+            chapters = [
+                ChapterInfo(chapter_number=1, start_ns=0, end_ns=2000 * sec),
+                ChapterInfo(chapter_number=2, start_ns=2000 * sec, end_ns=ep1_s * sec),
+                ChapterInfo(chapter_number=3, start_ns=ep1_s * sec, end_ns=(ep1_s + 1400) * sec),
+                ChapterInfo(chapter_number=4, start_ns=(ep1_s + 1400) * sec, end_ns=(ep1_s + ep2_s) * sec),
+                ChapterInfo(chapter_number=5, start_ns=(ep1_s + ep2_s) * sec, end_ns=(ep1_s + ep2_s + ep3_s) * sec),
+            ]
+            split_res = analyze_playlist_splits(chapters, playitem_durations_ns=disc_sib.playitem_durations_ns, is_multi_title=True)
+            self.assertTrue(split_res.used_mpls)
+            self.assertEqual(split_res.splits, [3, 5])
+
+            # 5. Sidecar write/read/resolve roundtrip + job_meta.json fallback
+            mkv_p = Path(tmp) / "title_t00.mkv"
+            mkv_p.write_bytes(b"")
+            sc_p = write_split_sidecar(
+                mkv_p,
+                source_playlist="00001.mpls",
+                discovery_method=disc_sib.discovery_method,
+                playitem_durations_ns=disc_sib.playitem_durations_ns,
+                suggested_split_chapters=split_res.splits,
+                sibling_playlists=disc_sib.sibling_playlists,
+            )
+            self.assertIsNotNone(sc_p)
+            loaded_sc = read_split_sidecar(mkv_p)
+            self.assertIsNotNone(loaded_sc)
+            resolved_splits, _ = resolve_splits_from_sidecar(chapters, loaded_sc)
+            self.assertEqual(resolved_splits, [3, 5])
+
+            # Delete sidecar and test job_meta.json fallback in parent dir
+            sc_p.unlink()
+            (Path(tmp) / "job_meta.json").write_text(
+                json.dumps({"source_playlist": "00001.mpls", "playitem_durations_ns": disc_sib.playitem_durations_ns}),
+                encoding="utf-8",
+            )
+            loaded_meta = read_split_sidecar(mkv_p)
+            self.assertIsNotNone(loaded_meta)
+            resolved_meta_splits, _ = resolve_splits_from_sidecar(chapters, loaded_meta)
+            self.assertEqual(resolved_meta_splits, [3, 5])
 
 
 if __name__ == "__main__":

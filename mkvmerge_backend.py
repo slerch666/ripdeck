@@ -68,6 +68,7 @@ class TrackInfo:
     keep: bool = True
     role_label: str = ""
     order_priority: int = 50
+    source_forced: bool = False
 
     @property
     def stats_metric(self) -> Optional[int]:
@@ -239,6 +240,7 @@ def parse_mkvmerge_json(raw_json: str, file_path: str = "") -> MkvInspection:
                 num_frames=_extract_stat_value(props, "tag_number_of_frames"),
                 num_bytes=_extract_stat_value(props, "tag_number_of_bytes"),
                 keep=True,
+                source_forced=bool(props.get("forced_track", False)),
             )
         )
 
@@ -454,6 +456,12 @@ def get_audio_ordinal(all_tracks: list[TrackInfo], target_track_id: int) -> int:
 
 
 _CC_NAME_RE = re.compile(r"\b(sdh|cc|hoh)\b|closed\s*caption|hearing\s*impaired", re.IGNORECASE)
+_FORCED_SUB_NAME_RE = re.compile(r"(?<!non[- ])\bforced\b", re.IGNORECASE)
+
+
+def _is_source_forced_subtitle(track: TrackInfo) -> bool:
+    """Return True if an MKV subtitle track originated as a forced-only/forced-flagged track."""
+    return bool(track.source_forced or _FORCED_SUB_NAME_RE.search(track.track_name or ""))
 
 
 def _has_commentary_hint(track: TrackInfo) -> bool:
@@ -504,6 +512,7 @@ def triage_tracks(
             keep=False,
             role_label="",
             order_priority=50,
+            source_forced=bool(t.source_forced or t.forced_track),
         )
         for t in tracks
     ]
@@ -740,15 +749,60 @@ def triage_tracks(
             if not jt.track_name:
                 jt.track_name = sub_s.upper()
 
-    elif profile.subtitle_mode == "keep_all_matching":
-        prim_subs = [t for t in sub_tracks if t.language == sub_p]
-        sec_subs = [t for t in sub_tracks if profile.keep_secondary_subs_non_forced and sub_s and t.language == sub_s and t.language != sub_p]
+    elif profile.subtitle_mode == "keep_all":
+        non_forced = [t for t in sub_tracks if not _is_source_forced_subtitle(t)]
         for st in sub_tracks:
             st.keep = False
             st.default_track = False
             st.forced_track = False
-            st.role_label = f"Non-{sub_p.upper()} ({st.language.upper()})"
-            st.order_priority = 90
+            if _is_source_forced_subtitle(st):
+                st.role_label = f"Forced Sub (Excluded — {st.language.upper()})"
+                st.order_priority = 95
+
+        def _lang_rank(tr: TrackInfo) -> int:
+            if sub_p and tr.language == sub_p:
+                return 0
+            if sub_s and tr.language == sub_s:
+                return 1
+            return 2
+
+        ordered_non_forced = sorted(
+            enumerate(non_forced),
+            key=lambda pair: (_lang_rank(pair[1]), pair[0]),
+        )
+        default_assigned = False
+        for out_idx, (_, st) in enumerate(ordered_non_forced):
+            st.keep = True
+            st.forced_track = False
+            is_def = (not default_assigned) and bool(sub_p) and st.language == sub_p
+            if is_def:
+                default_assigned = True
+            st.default_track = is_def
+            st.role_label = f"{st.language.upper()} Sub (Default)" if is_def else f"{st.language.upper()} Sub"
+            st.order_priority = 10 + out_idx
+        if not non_forced and not is_extra:
+            drift_reasons.append("No non-forced subtitle tracks found.")
+
+    elif profile.subtitle_mode == "keep_all_matching":
+        prim_subs = [t for t in sub_tracks if t.language == sub_p and not _is_source_forced_subtitle(t)]
+        sec_subs = [
+            t for t in sub_tracks
+            if profile.keep_secondary_subs_non_forced
+            and sub_s
+            and t.language == sub_s
+            and t.language != sub_p
+            and not _is_source_forced_subtitle(t)
+        ]
+        for st in sub_tracks:
+            st.keep = False
+            st.default_track = False
+            st.forced_track = False
+            if _is_source_forced_subtitle(st):
+                st.role_label = f"Forced Sub (Excluded — {st.language.upper()})"
+                st.order_priority = 95
+            else:
+                st.role_label = f"Non-{sub_p.upper()} ({st.language.upper()})"
+                st.order_priority = 90
         for idx, pt in enumerate(prim_subs):
             pt.keep = True
             pt.default_track = idx == 0
@@ -762,7 +816,7 @@ def triage_tracks(
             st.role_label = f"{sub_s.upper()} Sub #{idx + 1}"
             st.order_priority = 30 + idx
         if not prim_subs and not sec_subs and not is_extra:
-            drift_reasons.append(f"No {sub_p.upper()} subtitle tracks found.")
+            drift_reasons.append(f"No {sub_p.upper()} non-forced subtitle tracks found.")
 
     else:
         # "anime_subbed" | "anime_dubbed" | "sentai_three_stream"
@@ -1086,7 +1140,7 @@ def analyze_playlist_splits(
     """
     durations = list(playitem_durations_ns or [])
     ep_min_ns = 10 * 60 * 1_000_000_000
-    ep_max_ns = 75 * 60 * 1_000_000_000
+    ep_max_ns = 150 * 60 * 1_000_000_000
     ep_items = [d for d in durations if ep_min_ns <= d <= ep_max_ns]
 
     if not is_multi_title and len(ep_items) < 2:
@@ -1157,6 +1211,100 @@ def analyze_playlist_splits(
         )
 
     return PlaylistSplitResult(splits=matched, audit_reasons=[], used_mpls=True)
+
+
+def split_sidecar_path_for_mkv(mkv_path: str | Path) -> Path:
+    """Return the companion .ripdeck_splits.json sidecar path adjacent to an MKV file."""
+    p = Path(mkv_path)
+    return p.with_name(f"{p.stem}.ripdeck_splits.json")
+
+
+def write_split_sidecar(
+    mkv_path: str | Path,
+    *,
+    source_playlist: str = "",
+    discovery_method: str = "",
+    playitem_durations_ns: Optional[list[int]] = None,
+    suggested_split_chapters: Optional[list[int]] = None,
+    sibling_playlists: Optional[list[str]] = None,
+    chapter_timestamps_ns: Optional[list[int]] = None,
+    notes: str = "",
+) -> Optional[Path]:
+    """Persist discovered BD playlist timings & chapter splits beside an MKV for Mode B / recovery."""
+    sidecar = split_sidecar_path_for_mkv(mkv_path)
+    payload = {
+        "version": 1,
+        "mkv_filename": Path(mkv_path).name,
+        "source_playlist": source_playlist,
+        "discovery_method": discovery_method,
+        "playitem_durations_ns": [int(d) for d in (playitem_durations_ns or []) if int(d) > 0],
+        "suggested_split_chapters": [int(c) for c in (suggested_split_chapters or []) if int(c) >= 2],
+        "sibling_playlists": list(sibling_playlists or []),
+        "chapter_timestamps_ns": [int(t) for t in (chapter_timestamps_ns or []) if int(t) >= 0],
+        "notes": notes,
+    }
+    try:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return sidecar
+    except OSError:
+        return None
+
+
+def read_split_sidecar(path: str | Path) -> Optional[dict]:
+    """Load split sidecar JSON directly or look up <stem>.ripdeck_splits.json / job_meta.json beside an MKV."""
+    p = Path(path)
+    if p.suffix.lower() == ".json":
+        candidates = [p]
+    else:
+        candidates = [
+            split_sidecar_path_for_mkv(p),
+            p.parent / "job_meta.json",
+            p.parent.parent / "job_meta.json",
+        ]
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
+            has_durs = isinstance(raw.get("playitem_durations_ns"), list) and len(raw["playitem_durations_ns"]) > 0
+            has_splits = isinstance(raw.get("suggested_split_chapters"), list) and len(raw["suggested_split_chapters"]) > 0
+            if has_durs or has_splits or cand.name.endswith(".ripdeck_splits.json"):
+                raw["_sidecar_path"] = str(cand)
+                return raw
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def resolve_splits_from_sidecar(
+    chapters: list[ChapterInfo],
+    sidecar: dict,
+) -> tuple[list[int], str]:
+    """Resolve validated split chapters from a split sidecar or job_meta dict against loaded MKV chapters."""
+    if len(chapters) < 2 or not isinstance(sidecar, dict):
+        return [], "MKV has fewer than 2 chapters or sidecar data is invalid."
+
+    src_label = str(sidecar.get("source_playlist") or Path(str(sidecar.get("_sidecar_path") or "sidecar")).name)
+    raw_durs = sidecar.get("playitem_durations_ns")
+    if isinstance(raw_durs, list) and len(raw_durs) >= 2:
+        durs = [int(d) for d in raw_durs if isinstance(d, (int, float)) and int(d) > 0]
+        if len(durs) >= 2:
+            res = analyze_playlist_splits(chapters, playitem_durations_ns=durs, is_multi_title=True)
+            if res.splits:
+                return res.splits, f"{src_label} ({len(durs)} PlayItem timings)"
+
+    raw_splits = sidecar.get("suggested_split_chapters")
+    if isinstance(raw_splits, list) and raw_splits:
+        total = len(chapters)
+        valid = sorted({int(c) for c in raw_splits if isinstance(c, (int, float)) and 2 <= int(c) <= total})
+        if valid:
+            return valid, f"{src_label} (saved chapters)"
+
+    raw_durs_note = f" ({len(raw_durs)} PlayItem(s))" if isinstance(raw_durs, list) else ""
+    return [], f"No multi-episode split boundaries matched from {src_label}{raw_durs_note}."
 
 
 def _dp_best_fit_splits(

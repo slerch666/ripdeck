@@ -23,19 +23,23 @@ from handbrake_backend import (
     run_handbrake_command,
 )
 from makemkv_backend import (
+    DiscPlaylistDiscovery,
     DiscTitle,
     MEGA_TITLE_MIN_SECONDS,
     OpticalDrive,
     build_rip_cmd,
     build_scan_disc_cmd,
     build_scan_drives_cmd,
+    discover_disc_playlist_splits,
     eject_optical_drive,
     has_on_the_fly_decryption_warning,
     parse_disc_info,
     parse_drives,
     parse_mpls_playitem_durations_ns,
+    resolve_bdmv_playlist_dir,
     run_makemkv_command,
     terminate_process_tree,
+    write_auto_makemkv_profile,
 )
 from metadata_backend import (
     fetch_season_episodes,
@@ -71,6 +75,7 @@ from mkvmerge_backend import (
     run_ffmpeg_command,
     run_mkvmerge_command,
     triage_tracks,
+    write_split_sidecar,
 )
 
 
@@ -145,10 +150,15 @@ class DiscRipBatch:
         return self.library_mode == "Movie"
 
 
-def write_staging_job_meta(stage_dir: Path, batch: DiscRipBatch, job: ModeAJob) -> Optional[Path]:
+def write_staging_job_meta(
+    stage_dir: Path,
+    batch: DiscRipBatch,
+    job: ModeAJob,
+    playlist_discovery: Optional[DiscPlaylistDiscovery] = None,
+) -> Optional[Path]:
     """Persist original rip job metadata beside a staged MKV so Tab 4 can restore it after failures/restarts."""
     meta_path = Path(stage_dir) / "job_meta.json"
-    payload = {
+    payload: dict = {
         "library_mode": batch.library_mode,
         "library_kind": batch.library_kind,
         "profile_name": batch.profile.name,
@@ -160,8 +170,18 @@ def write_staging_job_meta(stage_dir: Path, batch: DiscRipBatch, job: ModeAJob) 
         "role": job.role,
         "extra_type": job.extra_type,
         "extra_name": job.extra_name,
+        "compress": bool(job.compress),
         "episode_titles": {str(k): v for k, v in (batch.episode_titles or {}).items()},
     }
+    if playlist_discovery is not None and playlist_discovery.playitem_durations_ns:
+        payload.update(
+            {
+                "source_playlist": playlist_discovery.source_playlist,
+                "discovery_method": playlist_discovery.discovery_method,
+                "playitem_durations_ns": list(playlist_discovery.playitem_durations_ns),
+                "sibling_playlists": list(playlist_discovery.sibling_playlists),
+            }
+        )
     try:
         meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return meta_path
@@ -573,13 +593,20 @@ class DriveRipWorker(QThread):
             write_staging_job_meta(stage_dir, b, job)
 
             try:
+                effective_mmcp = b.makemkv_profile_path.strip()
+                if not effective_mmcp and b.profile.subtitle_mode in ("keep_all", "keep_all_matching"):
+                    effective_mmcp = str(write_auto_makemkv_profile(stage_dir / "ripdeck_auto.mmcp.xml"))
+                    self.log_line.emit(
+                        f"[makemkv:{b.disc_spec}] Using auto MakeMKV profile (all languages, exclude forced-only subtitle tracks)."
+                    )
+
                 self.drive_progress.emit(b.disc_spec, 0, f"Ripping {completed_count}/{total_now}: Title {t.title_id}...")
                 cmd = build_rip_cmd(
                     b.makemkv_exe,
                     b.disc_spec,
                     t.title_id,
                     rip_dir,
-                    b.makemkv_profile_path,
+                    effective_mmcp,
                     directio=b.makemkv_directio,
                 )
                 self.log_line.emit(f"[makemkv:{b.disc_spec}] {' '.join(cmd)}")
@@ -699,6 +726,18 @@ class DriveRipWorker(QThread):
                     raise FileNotFoundError(f"No .mkv produced in {rip_dir}")
                 ripped_mkv = ripped_files[0]
 
+                discovery = DiscPlaylistDiscovery()
+                playlist_dir = resolve_bdmv_playlist_dir(b.device_path)
+                if playlist_dir is not None and t.source_file:
+                    discovery = discover_disc_playlist_splits(playlist_dir, t.source_file)
+                    if discovery.notes:
+                        self.log_line.emit(f"[mpls:{b.disc_spec}] {discovery.notes}")
+                    elif discovery.playitem_durations_ns:
+                        self.log_line.emit(
+                            f"[mpls:{b.disc_spec}] Read {len(discovery.playitem_durations_ns)} PlayItem timings from {t.source_file}."
+                        )
+                playitem_durs = list(discovery.playitem_durations_ns)
+
                 if b.direct_rip:
                     is_extra = job.role == "Extra"
                     is_movie = b.is_movie_library and not is_extra
@@ -733,6 +772,17 @@ class DriveRipWorker(QThread):
                             episode_titles=b.episode_titles,
                         )
                         intended = f"S{b.season:02d}E{job.assigned_start_episode:02d}"
+                    if produced and len(playitem_durs) >= 2:
+                        sidecar_p = write_split_sidecar(
+                            produced[0],
+                            source_playlist=discovery.source_playlist or t.source_file,
+                            discovery_method=discovery.discovery_method,
+                            playitem_durations_ns=playitem_durs,
+                            sibling_playlists=discovery.sibling_playlists,
+                            notes=discovery.notes,
+                        )
+                        if sidecar_p is not None:
+                            self.log_line.emit(f"[mpls:{b.disc_spec}] Saved playlist split sidecar -> {sidecar_p.name}")
                     shutil.rmtree(stage_dir, ignore_errors=True)
                     succeeded_count += 1
                     self.drive_progress.emit(b.disc_spec, 100, f"Direct-ripped Title {t.title_id} -> {produced[0].name}")
@@ -751,15 +801,16 @@ class DriveRipWorker(QThread):
                     )
                     continue
 
-                playitem_durs: list[int] = []
-                if b.device_path and t.source_file.lower().endswith(".mpls"):
-                    drv_root = b.device_path[:2] if (len(b.device_path) >= 2 and b.device_path[1] == ":") else b.device_path
-                    mpls_file = Path(f"{drv_root}\\") / "BDMV" / "PLAYLIST" / t.source_file
-                    playitem_durs = parse_mpls_playitem_durations_ns(mpls_file)
-                    if playitem_durs:
-                        self.log_line.emit(
-                            f"[mpls:{b.disc_spec}] Read {len(playitem_durs)} PlayItem timings from {t.source_file}."
-                        )
+                if playitem_durs:
+                    write_staging_job_meta(stage_dir, b, job, playlist_discovery=discovery)
+                    write_split_sidecar(
+                        ripped_mkv,
+                        source_playlist=discovery.source_playlist or t.source_file,
+                        discovery_method=discovery.discovery_method,
+                        playitem_durations_ns=playitem_durs,
+                        sibling_playlists=discovery.sibling_playlists,
+                        notes=discovery.notes,
+                    )
 
                 self.drive_progress.emit(b.disc_spec, 100, f"Queued Title {t.title_id} for post-processing.")
                 item = PostProcessItem(
@@ -1043,6 +1094,22 @@ class PostProcessQueueWorker(QThread):
             try:
                 outcome = self._process_one(item)
                 self.item_finished.emit(outcome)
+            except Exception as exc:
+                self._job_log(item, f"[ERROR] Unhandled post-process worker error: {exc}")
+                self.item_finished.emit(
+                    TitleOutcome(
+                        title_label=item.title_label,
+                        intended_episodes=item.target_summary,
+                        status="failed",
+                        error_message=str(exc),
+                        staging_mkv_path=str(item.source_mkv),
+                        finished_at=datetime.now().strftime("%H:%M:%S"),
+                        series_title=item.series_title,
+                        is_extra=item.role == "Extra",
+                        source_mode=item.mode,
+                        compress=item.compress,
+                    )
+                )
             finally:
                 with self._cond:
                     self._active_item = None
@@ -1068,35 +1135,14 @@ class PostProcessQueueWorker(QThread):
             else item.assigned_start_episode
         )
 
-        compress_locally = bool(
-            item.compress
-            and item.mode == "disc"
-            and item.staging_dir_to_clean is not None
-            and item.handbrake_exe
-            and Path(item.handbrake_exe).is_file()
-        )
-        local_ready_dir = (item.staging_dir_to_clean / "local_ready") if compress_locally else None
-        local_mux_dir = (item.staging_dir_to_clean / "local_mux") if compress_locally else None
-
-        if is_extra:
-            ep_label = str(format_extra_relative_path(item.extra_type, item.extra_name))
-            final_output_root = item.extras_output_dir
-            dest_dir = local_mux_dir if compress_locally else (item.extras_output_dir / format_extra_relative_path(item.extra_type, item.extra_name).parent)
-        elif is_movie:
-            _, mf = format_movie_folder_and_filename(item.series_title, item.movie_year, item.imdb_id, item.media_server)
-            ep_label = mf
-            final_output_root = item.main_output_dir
-            dest_dir = local_mux_dir if compress_locally else item.main_output_dir
-        else:
-            ep_label = f"S{item.season:02d}E{ep_start:02d}"
-            final_output_root = item.main_output_dir
-            dest_dir = local_mux_dir if compress_locally else item.main_output_dir
-
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        if local_ready_dir is not None:
-            local_ready_dir.mkdir(parents=True, exist_ok=True)
+        dest_dir: Path = item.main_output_dir
         temp_base_stem = f"_animemkv_tmp_{int(time.time())}"
-        flac_dir = (item.staging_dir_to_clean / "flac") if item.staging_dir_to_clean else (item.source_mkv.parent / f"_animemkv_tmp_flac_{int(time.time())}")
+        flac_dir = (
+            (item.staging_dir_to_clean / "flac")
+            if item.staging_dir_to_clean
+            else (item.source_mkv.parent / f"_animemkv_tmp_flac_{int(time.time())}")
+        )
+        ep_label = item.extra_name if is_extra else (item.series_title if is_movie else f"S{item.season:02d}E{ep_start:02d}")
 
         def _done_outcome(
             status: str,
@@ -1124,6 +1170,35 @@ class PostProcessQueueWorker(QThread):
             )
 
         try:
+            self._job_log(item, "[post] Starting post-processing...")
+            compress_locally = bool(
+                item.compress
+                and item.mode == "disc"
+                and item.staging_dir_to_clean is not None
+                and item.handbrake_exe
+                and Path(item.handbrake_exe).is_file()
+            )
+            local_ready_dir = (item.staging_dir_to_clean / "local_ready") if compress_locally else None
+            local_mux_dir = (item.staging_dir_to_clean / "local_mux") if compress_locally else None
+
+            if is_extra:
+                ep_label = str(format_extra_relative_path(item.extra_type, item.extra_name))
+                final_output_root = item.extras_output_dir
+                dest_dir = local_mux_dir if compress_locally else (item.extras_output_dir / format_extra_relative_path(item.extra_type, item.extra_name).parent)
+            elif is_movie:
+                _, mf = format_movie_folder_and_filename(item.series_title, item.movie_year, item.imdb_id, item.media_server)
+                ep_label = mf
+                final_output_root = item.main_output_dir
+                dest_dir = local_mux_dir if compress_locally else item.main_output_dir
+            else:
+                ep_label = f"S{item.season:02d}E{ep_start:02d}"
+                final_output_root = item.main_output_dir
+                dest_dir = local_mux_dir if compress_locally else item.main_output_dir
+
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            if local_ready_dir is not None:
+                local_ready_dir.mkdir(parents=True, exist_ok=True)
+
             final_trim_ch: Optional[int] = item.trim_end_chapter
             # 1. Inspect & Triage (Mode A) or use pre-configured (Mode B)
             if item.mode == "mkv" and item.pre_tracks is not None:
@@ -1173,6 +1248,15 @@ class PostProcessQueueWorker(QThread):
                 suggested_splits = playlist_res.splits
                 if playlist_res.used_mpls:
                     is_multi = True
+                if suggested_splits or item.playitem_durations_ns:
+                    write_split_sidecar(
+                        item.source_mkv,
+                        source_playlist=item.title_label,
+                        discovery_method="mpls_playitems" if playlist_res.used_mpls else "",
+                        playitem_durations_ns=item.playitem_durations_ns,
+                        suggested_split_chapters=suggested_splits,
+                        chapter_timestamps_ns=[c.start_ns for c in inspection.chapters],
+                    )
 
                 review_reasons: list[str] = []
                 if playlist_res.audit_reasons:
@@ -1188,6 +1272,7 @@ class PostProcessQueueWorker(QThread):
                 final_splits = suggested_splits
 
                 if review_reasons:
+                    self._job_log(item, f"[review] Paused in Review Queue: {' ; '.join(review_reasons)}")
                     self._set_stage(item, "Waiting for Review Queue...")
                     self._review_event.clear()
                     self._review_action = "approve"
@@ -1224,6 +1309,10 @@ class PostProcessQueueWorker(QThread):
                     final_tracks = self._approved_tracks
                     final_splits = self._approved_splits
                     final_trim_ch = self._approved_trim_end
+                    self._job_log(
+                        item,
+                        f"[review] Approved — splits={final_splits or 'none'}, trim_end={final_trim_ch or 'none'}",
+                    )
                     if self._approved_series_title:
                         item.series_title = self._approved_series_title
                     if self._approved_season is not None:
@@ -1591,6 +1680,20 @@ class EncodeQueueWorker(QThread):
             try:
                 outcome = self._encode_one(job)
                 self.job_finished.emit(outcome)
+            except Exception as exc:
+                self.log_line.emit(f"[{job.short_tag}] [ERROR] Unhandled compression worker error: {exc}")
+                self.job_finished.emit(
+                    EncodeOutcome(
+                        job_id=job.job_id,
+                        source_mkv=str(job.source_mkv),
+                        output_mkv="",
+                        origin_label=job.origin_label,
+                        preset_label=job.custom_preset_name or job.preset_key,
+                        status="failed",
+                        error_message=str(exc),
+                        finished_at=datetime.now().strftime("%H:%M:%S"),
+                    )
+                )
             finally:
                 with self._cond:
                     self._active_job = None

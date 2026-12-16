@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import traceback
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QDialog
@@ -53,6 +55,34 @@ def main(argv: list[str] | None = None) -> int:
         profile_manager=profile_mgr,
         auto_detect_drives=not smoke_test,
     )
+
+    if not smoke_test:
+        orig_sys_hook = sys.excepthook
+        orig_thread_hook = getattr(threading, "excepthook", None)
+
+        def _log_unhandled(exc_type, exc_val, exc_tb) -> None:
+            tb_text = "".join(traceback.format_exception(exc_type, exc_val, exc_tb)).rstrip()
+            try:
+                window._file_logger.error("Unhandled UI exception:\n%s", tb_text)
+            except Exception:
+                pass
+            if orig_sys_hook is not None:
+                orig_sys_hook(exc_type, exc_val, exc_tb)
+
+        def _log_thread_unhandled(args) -> None:
+            tb_text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)).rstrip()
+            try:
+                thread_name = args.thread.name if args.thread else "unknown"
+                window._file_logger.error("Unhandled thread (%s) exception:\n%s", thread_name, tb_text)
+            except Exception:
+                pass
+            if orig_thread_hook is not None:
+                orig_thread_hook(args)
+
+        sys.excepthook = _log_unhandled
+        if hasattr(threading, "excepthook"):
+            threading.excepthook = _log_thread_unhandled
+
     window.show()
 
     if smoke_test:
@@ -291,6 +321,98 @@ def main(argv: list[str] | None = None) -> int:
         assert not window.review_chapter_widget.isHidden()
         assert window.review_chapters_toggle_btn.isHidden()
         window._clear_review_banner()
+
+        # Regression guard: _queue_mode_a_rip completes without UnboundLocalError / NameError
+        if smoke_tmp is not None:
+            smoke_root = Path(smoke_tmp.name)
+            fake_makemkv = smoke_root / "makemkvcon64.exe"
+            fake_mkvmerge = smoke_root / "mkvmerge.exe"
+            fake_lib = smoke_root / "SmokeLibrary"
+            fake_staging = smoke_root / "SmokeStaging"
+            fake_makemkv.write_text("", encoding="utf-8")
+            fake_mkvmerge.write_text("", encoding="utf-8")
+            fake_lib.mkdir(parents=True, exist_ok=True)
+            fake_staging.mkdir(parents=True, exist_ok=True)
+            orig_mk = window.config.makemkv_path
+            orig_mm = window.config.mkvmerge_path
+            orig_staging = window.config.staging_dir
+            orig_remind = window.config.remind_metadata_lookup
+            orig_pcm = window.pcm_to_flac_cb.isChecked()
+            orig_enqueue = window.queue_manager.enqueue_disc_batch
+            captured_batches = []
+            try:
+                window.config.makemkv_path = str(fake_makemkv)
+                window.config.mkvmerge_path = str(fake_mkvmerge)
+                window.config.staging_dir = str(fake_staging)
+                window.config.remind_metadata_lookup = False
+                window.pcm_to_flac_cb.setChecked(False)
+                window.profile_combo.setCurrentText("General TV — Dual Audio")
+                window.library_mode_combo.setCurrentText("Anime TV")
+                window.series_edit.setText("Smoke Test Show")
+                tv_disc = [
+                    DiscTitle(title_id=0, duration_seconds=1440, duration_str="0:24:00", size_bytes=1024, chapter_count=5),
+                ]
+                window._on_disc_scanned(window._active_drive_spec, "SMOKE_DISC", tv_disc)
+                window.output_dir_edit.setText(str(fake_lib))
+                window.title_checked_ids = {0}
+                window.title_compress_ids.clear()
+                window.queue_manager.enqueue_disc_batch = lambda b: captured_batches.append(b)
+                window._queue_mode_a_rip()
+                assert len(captured_batches) == 1, f"Expected 1 queued batch, got {len(captured_batches)}"
+
+                # Regression guard: _queue_mode_b_mkv & _start_batch_compression enqueue cleanly without TypeError
+                fake_mkv = smoke_root / "sample_mode_b.mkv"
+                fake_mkv.write_bytes(b"mkv")
+                fake_hb = smoke_root / "HandBrakeCLI.exe"
+                fake_hb.write_text("", encoding="utf-8")
+                orig_hb = window.config.handbrake_path
+                orig_enq_b = window.queue_manager.enqueue_mode_b
+                orig_enq_enc = window.queue_manager.enqueue_encode_job
+                captured_b = []
+                captured_enc = []
+                try:
+                    window.config.handbrake_path = str(fake_hb)
+                    window._refresh_tool_warnings()
+                    b_insp = MkvInspection(
+                        file_path=str(fake_mkv),
+                        duration_ns=2880 * 1_000_000_000,
+                        tracks=[
+                            TrackInfo(track_id=0, track_type="video", codec="AVC", keep=True),
+                            TrackInfo(track_id=1, track_type="audio", codec="FLAC", language="jpn", keep=True, default_track=True),
+                        ],
+                        chapters=[
+                            ChapterInfo(chapter_number=1, start_ns=0, end_ns=1440 * 1_000_000_000),
+                            ChapterInfo(chapter_number=2, start_ns=1440 * 1_000_000_000, end_ns=2880 * 1_000_000_000),
+                        ],
+                    )
+                    window._on_mode_b_inspected(b_insp)
+                    window.mode_b_library_combo.setCurrentText("Anime TV")
+                    window.mode_b_series_edit.setText("Smoke Mode B Show")
+                    window.mode_b_override_edit.setText(str(fake_lib))
+                    window.mode_b_compress_cb.setChecked(True)
+                    window.queue_manager.enqueue_mode_b = lambda it: captured_b.append(it)
+                    window._queue_mode_b_mkv()
+                    assert len(captured_b) == 1, f"Expected 1 Mode B item, got {len(captured_b)}"
+                    assert captured_b[0].compress is True
+
+                    window._add_compress_files([str(fake_mkv)])
+                    window.queue_manager.enqueue_encode_job = lambda j: captured_enc.append(j)
+                    window._start_batch_compression()
+                    assert len(captured_enc) == 1, f"Expected 1 EncodeJob, got {len(captured_enc)}"
+                finally:
+                    window.queue_manager.enqueue_mode_b = orig_enq_b
+                    window.queue_manager.enqueue_encode_job = orig_enq_enc
+                    window.config.handbrake_path = orig_hb
+                    window._refresh_tool_warnings()
+                    window.mode_b_override_edit.clear()
+            finally:
+                window.queue_manager.enqueue_disc_batch = orig_enqueue
+                window.config.makemkv_path = orig_mk
+                window.config.mkvmerge_path = orig_mm
+                window.config.staging_dir = orig_staging
+                window.config.remind_metadata_lookup = orig_remind
+                window.pcm_to_flac_cb.setChecked(orig_pcm)
+                window.output_dir_edit.clear()
 
         # Exercise all theme modes and Sakura / Custom accents without QSS warnings
         for mode in ("Dark", "Light", "High Contrast Dark", "High Contrast Light"):

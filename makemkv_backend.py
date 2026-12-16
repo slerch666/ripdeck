@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -31,6 +32,7 @@ SINFO_LANG_NAME = 4
 SINFO_CODEC_ID = 5
 SINFO_CODEC_SHORT = 6
 SINFO_CHANNELS = 14
+SINFO_STREAM_FLAGS = 22
 SINFO_STREAM_NAME = 30
 
 EPISODE_MIN_SECONDS = 18 * 60
@@ -96,6 +98,7 @@ class MakeMKVStream:
     codec_short: str = ""
     channels: str = ""
     stream_name: str = ""
+    is_forced: bool = False
 
 
 @dataclass
@@ -141,8 +144,10 @@ class DiscTitle:
         ]
         if not sub_streams:
             return "None"
+        non_forced = [s for s in sub_streams if not s.is_forced]
+        pool = non_forced if non_forced else sub_streams
         counts: dict[str, int] = {}
-        for s in sub_streams:
+        for s in pool:
             lang = (s.lang_code or s.lang_name or "und").upper()
             counts[lang] = counts.get(lang, 0) + 1
         return ", ".join(f"{lang} x{cnt}" for lang, cnt in counts.items())
@@ -285,8 +290,16 @@ def parse_disc_info(output: str) -> tuple[str, list[DiscTitle]]:
                 stream.codec_short = value
             elif attr_id == SINFO_CHANNELS:
                 stream.channels = value
+            elif attr_id == SINFO_STREAM_FLAGS:
+                try:
+                    if int(value) & 0x200:
+                        stream.is_forced = True
+                except ValueError:
+                    pass
             elif attr_id == SINFO_STREAM_NAME:
                 stream.stream_name = value
+                if re.search(r"(?<!non[- ])\bforced\b", value, re.IGNORECASE):
+                    stream.is_forced = True
 
     ordered = [titles[tid] for tid in sorted(titles)]
     return disc_name, ordered
@@ -406,6 +419,52 @@ def build_scan_disc_cmd(makemkv_exe: str, disc_spec: str, directio: bool = False
         cmd.append("--directio=true")
     cmd.extend(["--progress=-same", "info", disc_spec])
     return cmd
+
+
+def build_auto_makemkv_profile_xml() -> str:
+    """Build a MakeMKV .mmcp.xml profile keeping all audio & non-forced subtitle tracks across all languages."""
+    sel = "+sel:all,-sel:mvcvideo,-sel:forced,=100:all"
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<profile>\n"
+        '    <name lang="eng">RipDeck All Non-Forced</name>\n'
+        "    <mkvSettings\n"
+        '        ignoreForcedSubtitlesFlag="true"\n'
+        '        useISO639Type2T="false"\n'
+        '        setFirstAudioTrackAsDefault="true"\n'
+        '        setFirstSubtitleTrackAsDefault="false"\n'
+        '        setFirstForcedSubtitleTrackAsDefault="false"\n'
+        '        insertFirstChapter00IfMissing="true"\n'
+        "    />\n"
+        f'    <profileSettings app_DefaultSelectionString="{sel}" />\n'
+        '    <outputSettings name="copy" outputFormat="directCopy">\n'
+        '        <description lang="eng">Copy track as is</description>\n'
+        "    </outputSettings>\n"
+        '    <outputSettings name="lpcm" outputFormat="LPCM-raw">\n'
+        '        <description lang="eng">Save as raw LPCM</description>\n'
+        "    </outputSettings>\n"
+        '    <outputSettings name="wavex" outputFormat="LPCM-wavex">\n'
+        '        <description lang="eng">Save as LPCM in WAV container</description>\n'
+        "    </outputSettings>\n"
+        '    <trackSettings input="default">\n'
+        f'        <output outputSettingsName="copy" defaultSelection="{sel}" />\n'
+        "    </trackSettings>\n"
+        '    <trackSettings input="LPCM-stereo">\n'
+        f'        <output outputSettingsName="lpcm" defaultSelection="{sel}" />\n'
+        "    </trackSettings>\n"
+        '    <trackSettings input="LPCM-multi">\n'
+        f'        <output outputSettingsName="wavex" defaultSelection="{sel}" />\n'
+        "    </trackSettings>\n"
+        "</profile>\n"
+    )
+
+
+def write_auto_makemkv_profile(dest_path: str | Path) -> Path:
+    """Write the auto-generated MakeMKV .mmcp.xml profile to disk and return its Path."""
+    p = Path(dest_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(build_auto_makemkv_profile_xml(), encoding="utf-8")
+    return p
 
 
 def build_rip_cmd(
@@ -818,36 +877,271 @@ def eject_optical_drive(device_path: str) -> bool:
         return False
 
 
-def parse_mpls_playitem_durations_ns(mpls_path: str | Path) -> list[int]:
-    """Parse Blu-ray .mpls PlayItem durations (45 kHz clock) into nanoseconds. Returns [] on failure."""
+def resolve_bdmv_playlist_dir(device_path: str) -> Optional[Path]:
+    """Resolve the BDMV/PLAYLIST directory for a mounted Blu-ray optical drive or folder."""
+    cleaned = (device_path or "").strip()
+    if not cleaned:
+        return None
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        root = Path(f"{cleaned[0].upper()}:\\")
+    else:
+        root = Path(cleaned)
+    playlist_dir = root / "BDMV" / "PLAYLIST"
     try:
-        data = Path(mpls_path).read_bytes()
+        if playlist_dir.is_dir():
+            return playlist_dir
     except OSError:
-        return []
+        return None
+    return None
+
+
+@dataclass
+class MplsPlayItem:
+    """Single PlayItem clip segment inside a Blu-ray .mpls playlist."""
+
+    clip_name: str
+    in_time_45k: int
+    out_time_45k: int
+    duration_ns: int
+
+
+@dataclass
+class MplsChapterMark:
+    """Single entry-mark (chapter) inside a Blu-ray .mpls playlist."""
+
+    mark_index: int
+    play_item_id: int
+    timestamp_45k: int
+    timeline_ns: int
+
+
+@dataclass
+class MplsPlaylistInfo:
+    """Parsed PlayItem and PlayListMark metadata from a Blu-ray .mpls file."""
+
+    source_file: str
+    play_items: list[MplsPlayItem] = field(default_factory=list)
+    chapter_marks: list[MplsChapterMark] = field(default_factory=list)
+    total_duration_ns: int = 0
+
+
+@dataclass
+class DiscPlaylistDiscovery:
+    """Disc-level Blu-ray playlist split discovery result persisted as a sidecar beside MKVs."""
+
+    source_playlist: str = ""
+    discovery_method: str = ""  # "mpls_playitems" | "sibling_episode_playlists" | "mpls_single" | ""
+    playitem_durations_ns: list[int] = field(default_factory=list)
+    mark_boundary_chapters: list[int] = field(default_factory=list)
+    sibling_playlists: list[str] = field(default_factory=list)
+    notes: str = ""
+
+
+def parse_mpls_details(mpls_path: str | Path) -> Optional[MplsPlaylistInfo]:
+    """Parse Blu-ray .mpls PlayItems and PlayListMark chapter marks (45 kHz clock)."""
+    path = Path(mpls_path)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
 
     if len(data) < 20:
-        return []
+        return None
     header = data[:8]
     if header not in (b"MPLS0100", b"MPLS0200", b"MPLS0300"):
-        return []
+        return None
 
     try:
-        (playlist_start,) = struct.unpack_from(">I", data, 8)
+        playlist_start, mark_start = struct.unpack_from(">II", data, 8)
         if playlist_start + 10 > len(data):
-            return []
+            return None
         num_play_items = struct.unpack_from(">H", data, playlist_start + 6)[0]
         offset = playlist_start + 10
-        durations_ns: list[int] = []
+        play_items: list[MplsPlayItem] = []
+        cum_before_ns: list[int] = []
+        total_ns = 0
         for _ in range(num_play_items):
             if offset + 22 > len(data):
                 break
             (item_len,) = struct.unpack_from(">H", data, offset)
             if item_len < 20 or offset + 2 + item_len > len(data):
                 break
+            clip_name = data[offset + 2 : offset + 7].decode("ascii", errors="ignore").strip("\x00 ")
             in_time, out_time = struct.unpack_from(">II", data, offset + 14)
-            if out_time > in_time:
-                durations_ns.append(((out_time - in_time) * 1_000_000_000) // 45_000)
+            dur_ns = ((out_time - in_time) * 1_000_000_000) // 45_000 if out_time > in_time else 0
+            cum_before_ns.append(total_ns)
+            total_ns += dur_ns
+            play_items.append(
+                MplsPlayItem(
+                    clip_name=clip_name,
+                    in_time_45k=in_time,
+                    out_time_45k=out_time,
+                    duration_ns=dur_ns,
+                )
+            )
             offset += 2 + item_len
-        return durations_ns
+
+        chapter_marks: list[MplsChapterMark] = []
+        if 0 < mark_start and mark_start + 6 <= len(data):
+            num_marks = struct.unpack_from(">H", data, mark_start + 4)[0]
+            m_off = mark_start + 6
+            entry_idx = 0
+            for _ in range(num_marks):
+                if m_off + 14 > len(data):
+                    break
+                mark_type = data[m_off + 1]
+                play_item_id = struct.unpack_from(">H", data, m_off + 2)[0]
+                mark_ts = struct.unpack_from(">I", data, m_off + 4)[0]
+                if mark_type == 1 and 0 <= play_item_id < len(play_items):
+                    entry_idx += 1
+                    pi = play_items[play_item_id]
+                    rel_ticks = max(0, mark_ts - pi.in_time_45k)
+                    timeline_ns = cum_before_ns[play_item_id] + (rel_ticks * 1_000_000_000) // 45_000
+                    chapter_marks.append(
+                        MplsChapterMark(
+                            mark_index=entry_idx,
+                            play_item_id=play_item_id,
+                            timestamp_45k=mark_ts,
+                            timeline_ns=timeline_ns,
+                        )
+                    )
+                m_off += 14
+
+        return MplsPlaylistInfo(
+            source_file=path.name,
+            play_items=play_items,
+            chapter_marks=chapter_marks,
+            total_duration_ns=total_ns,
+        )
     except struct.error:
+        return None
+
+
+def parse_mpls_playitem_durations_ns(mpls_path: str | Path) -> list[int]:
+    """Parse Blu-ray .mpls PlayItem durations (45 kHz clock) into nanoseconds. Returns [] on failure."""
+    info = parse_mpls_details(mpls_path)
+    if info is None:
         return []
+    return [pi.duration_ns for pi in info.play_items if pi.duration_ns > 0]
+
+
+def discover_disc_playlist_splits(
+    playlist_dir: str | Path,
+    target_source_file: str,
+) -> DiscPlaylistDiscovery:
+    """Discover episode split boundaries from a Blu-ray playlist or sibling episode playlists.
+
+    Case A: Target .mpls directly lists >= 2 episode-length PlayItems (10-150 min each).
+    Case B: Target is a single-PlayItem Play-All .mpls (or .m2ts clip), and sibling *.mpls
+            files in BDMV/PLAYLIST reference non-overlapping episode sub-ranges of the same clip.
+    """
+    p_dir = Path(playlist_dir)
+    src_name = Path(target_source_file).name if target_source_file else ""
+    if not src_name or not p_dir.is_dir():
+        return DiscPlaylistDiscovery()
+
+    ep_min_ns = 10 * 60 * 1_000_000_000
+    ep_max_ns = 150 * 60 * 1_000_000_000
+
+    target_info: Optional[MplsPlaylistInfo] = None
+    if src_name.lower().endswith(".mpls"):
+        target_info = parse_mpls_details(p_dir / src_name)
+        if target_info is not None:
+            valid_durs = [pi.duration_ns for pi in target_info.play_items if pi.duration_ns > 0]
+            ep_durs = [d for d in valid_durs if ep_min_ns <= d <= ep_max_ns]
+            if len(valid_durs) >= 2 and len(ep_durs) >= 2:
+                mark_chapters: list[int] = []
+                if target_info.chapter_marks:
+                    prev_pid = target_info.chapter_marks[0].play_item_id
+                    for mk in target_info.chapter_marks[1:]:
+                        if mk.play_item_id != prev_pid:
+                            if 0 <= prev_pid < len(target_info.play_items):
+                                if target_info.play_items[prev_pid].duration_ns >= ep_min_ns:
+                                    mark_chapters.append(mk.mark_index)
+                            prev_pid = mk.play_item_id
+                return DiscPlaylistDiscovery(
+                    source_playlist=target_info.source_file,
+                    discovery_method="mpls_playitems",
+                    playitem_durations_ns=valid_durs,
+                    mark_boundary_chapters=mark_chapters,
+                    notes=f"Discovered {len(ep_durs)} episode PlayItems in {target_info.source_file}.",
+                )
+
+    # Case B: Single-PlayItem Play-All .mpls or raw .m2ts clip -> inspect sibling *.mpls
+    target_clip = ""
+    t_in = 0
+    t_out = 0
+    t_dur_ns = 0
+    if target_info is not None and len(target_info.play_items) == 1:
+        pi0 = target_info.play_items[0]
+        target_clip = pi0.clip_name
+        t_in = pi0.in_time_45k
+        t_out = pi0.out_time_45k
+        t_dur_ns = pi0.duration_ns
+    elif src_name.lower().endswith(".m2ts"):
+        target_clip = Path(src_name).stem
+
+    if target_clip:
+        tol_45k = 90_000  # 2 seconds
+        candidates: list[tuple[str, MplsPlayItem]] = []
+        seen_ranges: list[tuple[int, int]] = []
+        for cand_path in sorted(p_dir.glob("*.mpls")):
+            if cand_path.name.lower() == src_name.lower():
+                continue
+            cand_info = parse_mpls_details(cand_path)
+            if cand_info is None or len(cand_info.play_items) != 1:
+                continue
+            cpi = cand_info.play_items[0]
+            if cpi.clip_name != target_clip:
+                continue
+            if not (ep_min_ns <= cpi.duration_ns <= ep_max_ns):
+                continue
+            if t_dur_ns > 0 and cpi.duration_ns >= int(t_dur_ns * 0.90):
+                continue
+            if t_out > t_in and (cpi.in_time_45k < t_in - tol_45k or cpi.out_time_45k > t_out + tol_45k):
+                continue
+            # Deduplicate mirror playlists pointing at the exact same time window
+            if any(abs(cpi.in_time_45k - si) <= tol_45k and abs(cpi.out_time_45k - so) <= tol_45k for si, so in seen_ranges):
+                continue
+            seen_ranges.append((cpi.in_time_45k, cpi.out_time_45k))
+            candidates.append((cand_path.name, cpi))
+
+        candidates.sort(key=lambda pair: (pair[1].in_time_45k, pair[0]))
+        selected: list[tuple[str, MplsPlayItem]] = []
+        for cname, cpi in candidates:
+            if not selected or cpi.in_time_45k >= selected[-1][1].out_time_45k - tol_45k:
+                selected.append((cname, cpi))
+
+        if len(selected) >= 2:
+            covered_ns = sum(cpi.duration_ns for _, cpi in selected)
+            if t_dur_ns <= 0 or covered_ns >= int(t_dur_ns * 0.65):
+                base_in = t_in if t_out > t_in else selected[0][1].in_time_45k
+                ep_durations_ns: list[int] = []
+                for idx, (_, cpi) in enumerate(selected):
+                    if idx + 1 < len(selected):
+                        start_t = base_in if idx == 0 else cpi.in_time_45k
+                        next_t = selected[idx + 1][1].in_time_45k
+                        seg_ns = ((next_t - start_t) * 1_000_000_000) // 45_000 if next_t > start_t else cpi.duration_ns
+                        ep_durations_ns.append(seg_ns)
+                    else:
+                        last_ns = ((t_out - cpi.in_time_45k) * 1_000_000_000) // 45_000 if t_out > cpi.in_time_45k else cpi.duration_ns
+                        ep_durations_ns.append(last_ns)
+                sib_names = [cname for cname, _ in selected]
+                return DiscPlaylistDiscovery(
+                    source_playlist=src_name,
+                    discovery_method="sibling_episode_playlists",
+                    playitem_durations_ns=ep_durations_ns,
+                    sibling_playlists=sib_names,
+                    notes=f"Discovered {len(selected)} sibling episode playlists ({', '.join(sib_names)}) for clip {target_clip}.",
+                )
+
+    if target_info is not None:
+        valid_durs = [pi.duration_ns for pi in target_info.play_items if pi.duration_ns > 0]
+        return DiscPlaylistDiscovery(
+            source_playlist=target_info.source_file,
+            discovery_method="mpls_single",
+            playitem_durations_ns=valid_durs,
+            notes=f"Single-item playlist {target_info.source_file} ({len(valid_durs)} PlayItem).",
+        )
+
+    return DiscPlaylistDiscovery()

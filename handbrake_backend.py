@@ -197,6 +197,16 @@ def parse_handbrake_preset_json(json_path: str | Path) -> list[str]:
     return names
 
 
+def _map_vce_encoder_preset(preset_name: str) -> str:
+    """Translate software preset names to valid AMD VCE presets (speed, balanced, quality)."""
+    cleaned = (preset_name or "").strip().lower()
+    if cleaned in {"ultrafast", "superfast", "veryfast", "faster", "fast", "speed"}:
+        return "speed"
+    if cleaned in {"slow", "slower", "veryslow", "placebo", "quality"}:
+        return "quality"
+    return "balanced"
+
+
 def _apply_encoder_and_rf(
     base_args: tuple[str, ...],
     encoder_override: str = "",
@@ -213,7 +223,14 @@ def _apply_encoder_and_rf(
                 args[idx + 1] = enc
         else:
             args.extend(["-e", enc])
-        if is_hw and "--encoder-preset" in args:
+        if enc.startswith("vce_"):
+            if "--encoder-preset" in args:
+                idx = args.index("--encoder-preset")
+                if idx + 1 < len(args):
+                    args[idx + 1] = _map_vce_encoder_preset(args[idx + 1])
+            else:
+                args.extend(["--encoder-preset", "balanced"])
+        elif is_hw and "--encoder-preset" in args:
             idx = args.index("--encoder-preset")
             del args[idx : idx + 2]
     if quality_rf is not None and 0 <= int(quality_rf) <= 51:
