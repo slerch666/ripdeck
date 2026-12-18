@@ -11,10 +11,10 @@
 
 ## Key Files
 - `main.py` — Entrypoint, FirstRunDialog trigger, and `--smoke-test` GUI regression suite.
-- `ui_mainwindow.py` — Main 5-tab PySide6 UI (`1. Rip Optical Disc`, `2. Review Queue`, `3. Process Existing MKV`, `4. Compress Video`, `5. Jobs & Log`), Settings, Profile Builder, and Theme dialog.
+- `ui_mainwindow.py` — Main 6-tab PySide6 UI (`1. Rip Optical Disc`, `2. Review Queue`, `3. Compress Video`, `4. Process Existing MKV` [Single + Join Multi-Part Movie], `5. Batch Rename`, `6. Jobs & Log`), Settings, Profile Builder, and Theme dialog.
 - `pipeline_worker.py` — `QueueManager`, `DriveRipWorker` (per-title MakeMKV + Direct Rip + mid-rip skip), `PostProcessQueueWorker` (mkvmerge/ffmpeg), and `EncodeQueueWorker` (HandBrakeCLI).
 - `makemkv_backend.py` — MakeMKV CLI parsing, title selection, Win32 eject, `terminate_process_tree`, `MSG:3334` detection.
-- `mkvmerge_backend.py` — Track triage, chapter splitting, filename sanitization, atomic cross-drive moves.
+- `mkvmerge_backend.py` — Track triage, chapter splitting, multi-part movie joining, filename sanitization, atomic cross-drive moves.
 - `handbrake_backend.py` — Compression presets, GPU/CPU encoders, JSON preset import, progress parsing.
 - `metadata_backend.py` — TMDB, OMDb, TVMaze, Jikan, IMDb lookups + pasted episode parser.
 - `config_manager.py` — `AppConfig`, `ProfileManager`, built-in/custom profiles, backup/restore, rotating file logger (`logs/animemkv.log`).

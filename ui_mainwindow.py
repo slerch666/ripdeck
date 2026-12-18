@@ -137,9 +137,12 @@ from metadata_backend import (
 )
 from mkvmerge_backend import (
     ChapterInfo,
+    JoinTrackPair,
     MkvInspection,
     TrackInfo,
     analyze_playlist_splits,
+    auto_match_join_tracks,
+    build_merged_chapters,
     combine_splits_with_trim,
     compute_chapter_rows,
     detect_next_extra_number,
@@ -148,6 +151,7 @@ from mkvmerge_backend import (
     format_movie_folder_and_filename,
     format_ns,
     generate_chapter_split_pattern,
+    has_kept_pcm_audio,
     is_auto_extra_name,
     parse_split_chapter_list,
     read_split_sidecar,
@@ -156,7 +160,9 @@ from mkvmerge_backend import (
     resolve_tv_output_dirs,
     sanitize_filename,
     suggest_episode_splits,
+    tracks_codec_compatible,
     triage_tracks,
+    validate_join_mappings,
 )
 from network_helper import (
     generate_linux_mount_snippets,
@@ -171,6 +177,7 @@ from pipeline_worker import (
     MetadataLookupWorker,
     MkvInspectWorker,
     ModeAJob,
+    MultiMkvInspectWorker,
     PostProcessItem,
     QueueManager,
     TitleOutcome,
@@ -320,6 +327,7 @@ class TrackTriageWidget(QGroupBox):
     """Reusable Track Triage table + reordering/re-triage controls (isolated per tab)."""
 
     retriage_requested = Signal()
+    tracks_changed = Signal()
 
     def __init__(self, title: str = "Track Triage (Audio & Subtitles)", parent=None) -> None:
         super().__init__(title, parent)
@@ -363,6 +371,7 @@ class TrackTriageWidget(QGroupBox):
     def set_tracks(self, tracks: list[TrackInfo]) -> None:
         self._tracks = list(tracks)
         self._populate()
+        self.tracks_changed.emit()
 
     def tracks(self) -> list[TrackInfo]:
         return list(self._tracks)
@@ -445,6 +454,7 @@ class TrackTriageWidget(QGroupBox):
                     self._updating = False
         elif col == 9 and tr.track_type == "subtitles":
             tr.forced_track = item.checkState() == Qt.CheckState.Checked
+        self.tracks_changed.emit()
 
     def _move_row(self, delta: int) -> None:
         row = self.table.currentRow()
@@ -456,6 +466,7 @@ class TrackTriageWidget(QGroupBox):
         self._tracks[row], self._tracks[target] = self._tracks[target], self._tracks[row]
         self._populate()
         self.table.selectRow(target)
+        self.tracks_changed.emit()
 
 
 class ChapterMapperWidget(QGroupBox):
@@ -764,6 +775,7 @@ class DropZoneWidget(QFrame):
     """Drag-and-drop target for selecting an existing .mkv file in Mode B."""
 
     file_dropped = Signal(str)
+    files_dropped = Signal(list)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -775,7 +787,7 @@ class DropZoneWidget(QFrame):
         layout.setContentsMargins(14, 8, 14, 8)
         layout.setSpacing(12)
 
-        self.info_label = QLabel("Drag and drop an existing .mkv file here, or click Browse...")
+        self.info_label = QLabel("Drag and drop an existing .mkv file here (or 2+ MKVs to join), or click Browse...")
         self.info_label.setWordWrap(True)
         _set_style_role(self.info_label, "dropZoneLabel")
 
@@ -790,13 +802,20 @@ class DropZoneWidget(QFrame):
             self.info_label.setText(f"Loaded MKV: {file_path}")
             _set_style_role(self.info_label, "dropZoneLabelActive")
         else:
-            self.info_label.setText("Drag and drop an existing .mkv file here, or click Browse...")
+            self.info_label.setText("Drag and drop an existing .mkv file here (or 2+ MKVs to join), or click Browse...")
             _set_style_role(self.info_label, "dropZoneLabel")
 
     def _browse_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select Existing MKV File", "", "Matroska Video (*.mkv);;All Files (*.*)")
-        if path:
-            self.file_dropped.emit(path)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Existing MKV File(s)",
+            "",
+            "Matroska Video (*.mkv);;All Files (*.*)",
+        )
+        if len(paths) >= 2:
+            self.files_dropped.emit(sorted(paths))
+        elif len(paths) == 1:
+            self.file_dropped.emit(paths[0])
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -807,13 +826,401 @@ class DropZoneWidget(QFrame):
         event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        files: list[str] = []
+        seen: set[str] = set()
         for url in event.mimeData().urls():
             local = url.toLocalFile()
             if local.lower().endswith(".mkv") and Path(local).is_file():
-                self.file_dropped.emit(local)
-                event.acceptProposedAction()
-                return
+                norm = str(Path(local))
+                if norm not in seen:
+                    seen.add(norm)
+                    files.append(norm)
+        if len(files) >= 2:
+            self.files_dropped.emit(sorted(files))
+            event.acceptProposedAction()
+            return
+        if len(files) == 1:
+            self.file_dropped.emit(files[0])
+            event.acceptProposedAction()
+            return
         event.ignore()
+
+
+class JoinPartsInputWidget(QGroupBox):
+    """Ordered list of 2+ MKV parts for seamless multi-disc movie joining."""
+
+    add_files_requested = Signal(list)
+    reorder_requested = Signal(int, int)
+    remove_requested = Signal(int)
+    clear_requested = Signal()
+    options_changed = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__("Parts to Join (In Playback Order — Disc 1, Disc 2, ...)", parent)
+        self.setAcceptDrops(True)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Part", "File", "Runtime", "Tracks / Chapters"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setMaximumHeight(130)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.table)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        self.add_btn = QPushButton("Add Part(s)...")
+        self.add_btn.clicked.connect(self._browse_parts)
+        self.up_btn = QPushButton("Move Up")
+        self.up_btn.clicked.connect(self._move_up)
+        self.down_btn = QPushButton("Move Down")
+        self.down_btn.clicked.connect(self._move_down)
+        self.remove_btn = QPushButton("Remove")
+        self.remove_btn.clicked.connect(self._remove_selected)
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.clicked.connect(self.clear_requested.emit)
+        ctrl_row.addWidget(self.add_btn)
+        ctrl_row.addWidget(self.up_btn)
+        ctrl_row.addWidget(self.down_btn)
+        ctrl_row.addWidget(self.remove_btn)
+        ctrl_row.addWidget(self.clear_btn)
+        ctrl_row.addStretch(1)
+
+        self.clean_chapters_cb = QCheckBox("Clean && renumber chapters across parts (trim <5s dummy end chapters)")
+        self.clean_chapters_cb.setChecked(True)
+        self.clean_chapters_cb.setToolTip(
+            "Drops <5s dummy end chapters before the disc break, shifts Part 2+ chapter timestamps, "
+            "and renumbers generic Chapter 01..NN entries seamlessly."
+        )
+        self.clean_chapters_cb.toggled.connect(lambda _c: self.options_changed.emit())
+        ctrl_row.addWidget(self.clean_chapters_cb)
+        layout.addLayout(ctrl_row)
+
+        note = QLabel("Drag & drop .mkv files here in order. Source MKVs are never deleted — verify the joined movie before removing originals.")
+        note.setObjectName("mutedSmall")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+    def set_inspections(self, inspections: list[MkvInspection], select_row: int = -1) -> None:
+        self.table.setRowCount(len(inspections))
+        for row, insp in enumerate(inspections):
+            p = Path(insp.file_path)
+            part_it = QTableWidgetItem(f"Part {row + 1}")
+            part_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            file_it = QTableWidgetItem(p.name)
+            file_it.setToolTip(str(p))
+            file_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            dur_it = QTableWidgetItem(format_ns(insp.duration_ns))
+            dur_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            info_it = QTableWidgetItem(f"{len(insp.tracks)} tracks / {len(insp.chapters)} ch")
+            info_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 0, part_it)
+            self.table.setItem(row, 1, file_it)
+            self.table.setItem(row, 2, dur_it)
+            self.table.setItem(row, 3, info_it)
+        if 0 <= select_row < len(inspections):
+            self.table.selectRow(select_row)
+
+    def _browse_parts(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select MKV Parts to Join",
+            "",
+            "Matroska Video (*.mkv);;All Files (*.*)",
+        )
+        if paths:
+            self.add_files_requested.emit(paths)
+
+    def _move_up(self) -> None:
+        row = self.table.currentRow()
+        if row > 0:
+            self.reorder_requested.emit(row, row - 1)
+
+    def _move_down(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < self.table.rowCount() - 1:
+            self.reorder_requested.emit(row, row + 1)
+
+    def _remove_selected(self) -> None:
+        row = self.table.currentRow()
+        if row >= 0:
+            self.remove_requested.emit(row)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.toLocalFile().lower().endswith(".mkv"):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        files: list[str] = []
+        seen: set[str] = set()
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if local.lower().endswith(".mkv") and Path(local).is_file():
+                norm = str(Path(local))
+                if norm not in seen:
+                    seen.add(norm)
+                    files.append(norm)
+        if files:
+            self.add_files_requested.emit(sorted(files))
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+
+class JoinTrackAlignmentWidget(QGroupBox):
+    """Displays and lets the user adjust 1-to-1 track pairing across joined MKV parts."""
+
+    auto_match_requested = Signal()
+    mapping_changed = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__("Track Alignment Across Parts (Part 1 <-> Part 2+)", parent)
+        self._inspections: list[MkvInspection] = []
+        self._pairs: list[JoinTrackPair] = []
+        self._clean_chapters: bool = True
+        self._updating = False
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Part 1 Track", "Part 2 Match", "Status"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setMinimumWidth(0)
+        self.table.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
+        layout.addWidget(self.table, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        self.auto_match_btn = QPushButton("Auto-Match Tracks")
+        self.auto_match_btn.clicked.connect(self.auto_match_requested.emit)
+        bottom.addWidget(self.auto_match_btn)
+
+        self.status_label = QLabel("Add 2 or more MKV parts above to inspect and align tracks across discs.")
+        _set_style_role(self.status_label, "mutedText")
+        self.status_label.setWordWrap(True)
+        bottom.addWidget(self.status_label, 1)
+        layout.addLayout(bottom)
+
+    @staticmethod
+    def _format_track_label(tr: TrackInfo, include_stats: bool = False) -> str:
+        extras: list[str] = []
+        if tr.audio_channels is not None:
+            extras.append(f"{tr.audio_channels}ch")
+        if tr.pixel_dimensions:
+            extras.append(tr.pixel_dimensions)
+        if tr.role_label:
+            extras.append(tr.role_label)
+        elif tr.track_name.strip():
+            extras.append(tr.track_name.strip())
+        elif tr.source_forced:
+            extras.append("Forced")
+        if include_stats:
+            extras.append(tr.stats_display())
+        extra_str = f" ({', '.join(extras)})" if extras else ""
+        return f"#{tr.track_id} {tr.track_type} | {tr.language} | {tr.codec}{extra_str}"
+
+    def clear(self) -> None:
+        self._inspections = []
+        self._pairs = []
+        self.table.setRowCount(0)
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["Part 1 Track", "Part 2 Match", "Status"])
+        self.status_label.setText("Add 2 or more MKV parts above to inspect and align tracks across discs.")
+        _set_style_role(self.status_label, "mutedText")
+
+    def set_data(
+        self,
+        inspections: list[MkvInspection],
+        pairs: list[JoinTrackPair],
+        clean_chapters: bool = True,
+    ) -> None:
+        self._inspections = list(inspections)
+        self._pairs = list(pairs)
+        self._clean_chapters = clean_chapters
+        self._populate()
+
+    def sync_part1_tracks(self, part1_tracks: list[TrackInfo], clean_chapters: bool = True) -> None:
+        self._clean_chapters = clean_chapters
+        existing_by_id = {p.part1_track.track_id: p.part_track_ids for p in self._pairs}
+        new_pairs: list[JoinTrackPair] = []
+        for tr in part1_tracks:
+            prev_map = existing_by_id.get(tr.track_id, {})
+            new_pairs.append(JoinTrackPair(part1_track=tr, part_track_ids=dict(prev_map)))
+        self._pairs = new_pairs
+        self._populate()
+
+    def current_pairs(self) -> list[JoinTrackPair]:
+        return list(self._pairs)
+
+    def validation_state(self) -> tuple[list[str], list[str]]:
+        return validate_join_mappings(self._inspections, self._pairs)
+
+    def _populate(self) -> None:
+        self._updating = True
+        try:
+            num_parts = max(2, len(self._inspections))
+            headers = ["Part 1 Track"] + [f"Part {i + 1} Match" for i in range(1, num_parts)] + ["Status"]
+            self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+            hdr = self.table.horizontalHeader()
+            for c_idx in range(len(headers) - 1):
+                hdr.setSectionResizeMode(c_idx, QHeaderView.ResizeMode.Stretch)
+            hdr.setSectionResizeMode(len(headers) - 1, QHeaderView.ResizeMode.ResizeToContents)
+
+            kept_pairs = [p for p in self._pairs if p.part1_track.keep]
+            self.table.setRowCount(len(kept_pairs))
+
+            for row, pair in enumerate(kept_pairs):
+                p1_tr = pair.part1_track
+                p1_item = QTableWidgetItem(self._format_track_label(p1_tr))
+                p1_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                p1_item.setToolTip(self._format_track_label(p1_tr, include_stats=True))
+                self.table.setItem(row, 0, p1_item)
+
+                for p_idx in range(1, num_parts):
+                    combo = QComboBox()
+                    combo.addItem("(None — Part 1 only)", None)
+                    if p_idx < len(self._inspections):
+                        candidates = [
+                            tr for tr in self._inspections[p_idx].tracks if tr.track_type == p1_tr.track_type
+                        ]
+                        for cand in candidates:
+                            combo.addItem(self._format_track_label(cand, include_stats=True), cand.track_id)
+                        target_tid = pair.part_track_ids.get(p_idx)
+                        match_idx = combo.findData(target_tid) if target_tid is not None else 0
+                        combo.setCurrentIndex(match_idx if match_idx >= 0 else 0)
+                    else:
+                        combo.setEnabled(False)
+                    combo.currentIndexChanged.connect(
+                        lambda _i, pr=pair, pidx=p_idx, cb=combo: self._on_combo_changed(pr, pidx, cb)
+                    )
+                    self.table.setCellWidget(row, p_idx, combo)
+
+                status_item = QTableWidgetItem("")
+                status_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, len(headers) - 1, status_item)
+
+            self._refresh_status_indicators()
+        finally:
+            self._updating = False
+
+    def _on_combo_changed(self, pair: JoinTrackPair, part_idx: int, combo: QComboBox) -> None:
+        if self._updating:
+            return
+        pair.part_track_ids[part_idx] = combo.currentData()
+        self._refresh_status_indicators()
+        self.mapping_changed.emit()
+
+    def _refresh_status_indicators(self) -> None:
+        kept_pairs = [p for p in self._pairs if p.part1_track.keep]
+        num_parts = max(2, len(self._inspections))
+        status_col = num_parts
+
+        if len(self._inspections) < 2:
+            for row in range(len(kept_pairs)):
+                if it := self.table.item(row, status_col):
+                    it.setText("Need 2+ parts")
+            self.status_label.setText("Add 2 or more MKV parts above to inspect and align tracks across discs.")
+            _set_style_role(self.status_label, "mutedText")
+            return
+
+        part_maps = [{tr.track_id: tr for tr in insp.tracks} for insp in self._inspections]
+        used_per_part: list[dict[int, int]] = [{} for _ in range(len(self._inspections))]
+        for pair in kept_pairs:
+            for p_idx in range(1, len(self._inspections)):
+                tid = pair.part_track_ids.get(p_idx)
+                if tid is not None:
+                    used_per_part[p_idx][tid] = used_per_part[p_idx].get(tid, 0) + 1
+
+        for row, pair in enumerate(kept_pairs):
+            p1_tr = pair.part1_track
+            row_msgs: list[str] = []
+            row_err = False
+            row_warn = False
+            for p_idx in range(1, len(self._inspections)):
+                tid = pair.part_track_ids.get(p_idx)
+                if tid is None:
+                    row_warn = True
+                    row_msgs.append(f"P{p_idx + 1}: None")
+                    continue
+                if used_per_part[p_idx].get(tid, 0) > 1:
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: Duplicate #{tid}")
+                    continue
+                if p_idx > 1 and pair.part_track_ids.get(p_idx - 1) is None:
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: Skipped P{p_idx}")
+                    continue
+                target_tr = part_maps[p_idx].get(tid)
+                if target_tr is None:
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: Missing")
+                elif not tracks_codec_compatible(p1_tr, target_tr):
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: Codec mismatch")
+                elif p1_tr.track_type == "video" and p1_tr.pixel_dimensions and target_tr.pixel_dimensions and p1_tr.pixel_dimensions != target_tr.pixel_dimensions:
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: Res mismatch")
+                elif p1_tr.track_type == "audio" and p1_tr.audio_channels is not None and target_tr.audio_channels is not None and p1_tr.audio_channels != target_tr.audio_channels:
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: {p1_tr.audio_channels}ch!={target_tr.audio_channels}ch")
+                elif (
+                    p1_tr.track_type == "audio"
+                    and p1_tr.audio_sampling_frequency is not None
+                    and target_tr.audio_sampling_frequency is not None
+                    and p1_tr.audio_sampling_frequency != target_tr.audio_sampling_frequency
+                ):
+                    row_err = True
+                    row_msgs.append(f"P{p_idx + 1}: {p1_tr.audio_sampling_frequency}Hz!={target_tr.audio_sampling_frequency}Hz")
+                elif p1_tr.language != target_tr.language:
+                    row_warn = True
+                    row_msgs.append(f"P{p_idx + 1}: {p1_tr.language}->{target_tr.language}")
+
+            if it := self.table.item(row, status_col):
+                if row_err:
+                    it.setText("ERR: " + "; ".join(row_msgs))
+                elif row_warn:
+                    it.setText("WARN: " + "; ".join(row_msgs))
+                else:
+                    it.setText("Matched")
+
+        errors, warnings = validate_join_mappings(self._inspections, self._pairs)
+        total_dur_ns = sum(i.duration_ns for i in self._inspections)
+        ch_hint = ""
+        if self._clean_chapters and any(i.chapters for i in self._inspections) and not any(i.chapters_estimated for i in self._inspections):
+            merged_ch = build_merged_chapters(self._inspections, trim_short_end_chapters=True)
+            trim_txt = f" (trimmed {', '.join(merged_ch.trimmed_notes)})" if merged_ch.trimmed_notes else ""
+            ch_hint = f" | {len(merged_ch.chapters)} chapters{trim_txt}"
+        else:
+            raw_ch_count = sum(len(i.chapters) for i in self._inspections)
+            ch_hint = f" | {raw_ch_count} raw chapters"
+
+        base_summary = f"Combined runtime {format_ns(total_dur_ns)}{ch_hint}."
+        if errors:
+            self.status_label.setText(f"{base_summary}  ERROR: {' | '.join(errors)}")
+            _set_style_role(self.status_label, "errorText")
+        elif warnings:
+            self.status_label.setText(f"{base_summary}  Note: {' | '.join(warnings)}")
+            _set_style_role(self.status_label, "warningBanner")
+        else:
+            self.status_label.setText(f"{base_summary}  All kept tracks paired cleanly.")
+            _set_style_role(self.status_label, "successText")
 
 
 class MultiMkvDropZone(QFrame):
@@ -3432,7 +3839,10 @@ class MainWindow(QMainWindow):
 
         # Mode B state (Tab 4 — Isolated Existing MKV)
         self.mode_b_inspection: Optional[MkvInspection] = None
+        self._mode_b_single_tracks: list[TrackInfo] = []
         self.mode_b_episode_titles: dict[int, str] = {}
+        self.mode_b_join_inspections: list[MkvInspection] = []
+        self.mode_b_join_pairs: list[JoinTrackPair] = []
 
         # Compress Video state (Tab 3 — HandBrakeCLI)
         self._compress_staged_files: list[Path] = []
@@ -3457,6 +3867,7 @@ class MainWindow(QMainWindow):
         self._disc_workers: dict[str, DiscInfoWorker] = {}
         self._scan_progress_map: dict[str, tuple[int, str]] = {}
         self._inspect_worker: Optional[MkvInspectWorker] = None
+        self._multi_inspect_worker: Optional[MultiMkvInspectWorker] = None
         self._meta_worker: Optional[MetadataLookupWorker] = None
         self._meta_target_mode: str = "mode_a"
         self._meta_target_disc_spec: str = ""
@@ -3551,6 +3962,14 @@ class MainWindow(QMainWindow):
         for worker in list(self._disc_workers.values()):
             if worker and worker.isRunning():
                 worker.cancel()
+        if self._inspect_worker and self._inspect_worker.isRunning():
+            self._inspect_worker.cancel()
+            self._inspect_worker.wait(3000)
+        if self._multi_inspect_worker and self._multi_inspect_worker.isRunning():
+            self._multi_inspect_worker.cancel()
+            self._multi_inspect_worker.wait(3000)
+        if self._meta_worker and self._meta_worker.isRunning():
+            self._meta_worker.wait(2000)
         self.queue_manager.shutdown()
         super().closeEvent(event)
 
@@ -4023,9 +4442,35 @@ class MainWindow(QMainWindow):
         tab_b_layout.setContentsMargins(10, 10, 10, 10)
         tab_b_layout.setSpacing(8)
 
+        mode_b_bar = QHBoxLayout()
+        mode_b_bar.setSpacing(14)
+        mode_b_bar.addWidget(QLabel("Mode:"))
+        self.mode_b_single_radio = QRadioButton("Single MKV (Remux / Split)")
+        self.mode_b_single_radio.setChecked(True)
+        self.mode_b_join_radio = QRadioButton("Join Multi-Part Movie (2+ Discs)")
+        self.mode_b_join_radio.setToolTip(
+            "Combine a 2+ disc movie (e.g. Doctor Zhivago, LOTR Extended) into one seamless MKV with matched audio/subtitles and clean chapters."
+        )
+        self.mode_b_single_radio.toggled.connect(self._on_mode_b_mode_toggled)
+        mode_b_bar.addWidget(self.mode_b_single_radio)
+        mode_b_bar.addWidget(self.mode_b_join_radio)
+        mode_b_bar.addStretch(1)
+        tab_b_layout.addLayout(mode_b_bar)
+
+        self.mode_b_input_stack = QStackedWidget()
         self.drop_zone = DropZoneWidget()
         self.drop_zone.file_dropped.connect(self.load_existing_mkv)
-        tab_b_layout.addWidget(self.drop_zone)
+        self.drop_zone.files_dropped.connect(self._on_drop_zone_multi_files)
+        self.mode_b_input_stack.addWidget(self.drop_zone)
+
+        self.mode_b_join_parts_widget = JoinPartsInputWidget()
+        self.mode_b_join_parts_widget.add_files_requested.connect(self._add_join_parts)
+        self.mode_b_join_parts_widget.reorder_requested.connect(self._reorder_join_parts)
+        self.mode_b_join_parts_widget.remove_requested.connect(self._remove_join_part)
+        self.mode_b_join_parts_widget.clear_requested.connect(self._clear_join_parts)
+        self.mode_b_join_parts_widget.options_changed.connect(self._on_join_options_changed)
+        self.mode_b_input_stack.addWidget(self.mode_b_join_parts_widget)
+        tab_b_layout.addWidget(self.mode_b_input_stack)
 
         self.mode_b_summary_label = QLabel("No MKV loaded yet. Drop an .mkv file above to inspect tracks and chapters.")
         self.mode_b_summary_label.setObjectName("mutedText")
@@ -4169,10 +4614,20 @@ class MainWindow(QMainWindow):
         b_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.mode_b_track_widget = TrackTriageWidget("Mode B Track Triage")
         self.mode_b_track_widget.retriage_requested.connect(self._reapply_mode_b_triage)
+        self.mode_b_track_widget.tracks_changed.connect(self._on_mode_b_tracks_changed)
+
+        self.mode_b_right_stack = QStackedWidget()
         self.mode_b_chapter_widget = ChapterMapperWidget("Mode B Chapter-to-Episode Mapper")
         self.mode_b_chapter_widget.splits_changed.connect(self._update_mode_b_preview)
+        self.mode_b_right_stack.addWidget(self.mode_b_chapter_widget)
+
+        self.mode_b_join_align_widget = JoinTrackAlignmentWidget()
+        self.mode_b_join_align_widget.auto_match_requested.connect(self._auto_match_join_tracks_ui)
+        self.mode_b_join_align_widget.mapping_changed.connect(self._update_mode_b_preview)
+        self.mode_b_right_stack.addWidget(self.mode_b_join_align_widget)
+
         b_splitter.addWidget(self.mode_b_track_widget)
-        b_splitter.addWidget(self.mode_b_chapter_widget)
+        b_splitter.addWidget(self.mode_b_right_stack)
         b_splitter.setStretchFactor(0, 1)
         b_splitter.setStretchFactor(1, 1)
         tab_b_layout.addWidget(b_splitter, 1)
@@ -5114,8 +5569,11 @@ class MainWindow(QMainWindow):
                 "rather than TV libraries.",
             )
 
+    def _is_mode_b_join_mode(self) -> bool:
+        return hasattr(self, "mode_b_join_radio") and self.mode_b_join_radio.isChecked()
+
     def _apply_mode_b_visibility(self) -> None:
-        is_movie = self._is_movie_library(self.mode_b_library_combo.currentText())
+        is_movie = self._is_movie_library(self.mode_b_library_combo.currentText()) or self._is_mode_b_join_mode()
         self.mode_b_title_label.setText("Movie Title:" if is_movie else "Series Title:")
         self.mode_b_series_edit.setPlaceholderText("e.g. The Matrix" if is_movie else "e.g. Toradora!")
         self.mode_b_fetch_btn.setVisible(not is_movie)
@@ -6104,7 +6562,7 @@ class MainWindow(QMainWindow):
 
     def _on_signs_toggle_changed(self, _checked: bool) -> None:
         self._save_ui_prefs()
-        if self.mode_b_inspection is not None:
+        if self.mode_b_inspection is not None or self.mode_b_join_inspections:
             self._reapply_mode_b_triage()
 
     def _on_mode_a_imdb_changed(self, text: str) -> None:
@@ -6603,7 +7061,7 @@ class MainWindow(QMainWindow):
         self.append_log(f"[meta-error] {msg}")
         self.process_status_label.setText(f"Metadata lookup failed: {msg}")
         is_tv_mode = (
-            not self._is_movie_library(self.mode_b_library_combo.currentText())
+            not (self._is_movie_library(self.mode_b_library_combo.currentText()) or self._is_mode_b_join_mode())
             if self._meta_target_mode == "mode_b"
             else not self._is_movie_library(self.library_mode_combo.currentText())
         )
@@ -8124,6 +8582,8 @@ class MainWindow(QMainWindow):
         if not self._ensure_mkvmerge_exists():
             return
         self.mode_tabs.setCurrentIndex(self.TAB_EXISTING)
+        if self._is_mode_b_join_mode():
+            self.mode_b_single_radio.setChecked(True)
         self.drop_zone.set_selected_file(mkv_path)
         self.mode_b_summary_label.setText(f"Inspecting {Path(mkv_path).name}...")
         self.process_status_label.setText(f"[Mode B] Inspecting {Path(mkv_path).name}...")
@@ -8132,6 +8592,257 @@ class MainWindow(QMainWindow):
         self._inspect_worker.error_occurred.connect(self._on_mode_b_inspect_error)
         self._inspect_worker.start()
 
+    def _on_drop_zone_multi_files(self, paths: list[str]) -> None:
+        self.mode_tabs.setCurrentIndex(self.TAB_EXISTING)
+        self.mode_b_join_radio.setChecked(True)
+        self._add_join_parts(paths)
+
+    def _on_mode_b_mode_toggled(self, _checked: bool = False) -> None:
+        is_join = self._is_mode_b_join_mode()
+        if is_join:
+            if self.mode_b_inspection is not None:
+                self._mode_b_single_tracks = self.mode_b_track_widget.tracks()
+        else:
+            if self.mode_b_join_inspections:
+                self.mode_b_join_pairs = self.mode_b_join_align_widget.current_pairs()
+
+        self.mode_b_input_stack.setCurrentIndex(1 if is_join else 0)
+        self.mode_b_right_stack.setCurrentIndex(1 if is_join else 0)
+        if is_join:
+            if not self._is_movie_library(self.mode_b_library_combo.currentText()):
+                for lib_name in self.config.library_names():
+                    if self._is_movie_library(lib_name) and self.mode_b_library_combo.findText(lib_name) >= 0:
+                        self.mode_b_library_combo.blockSignals(True)
+                        try:
+                            self.mode_b_library_combo.setCurrentText(lib_name)
+                        finally:
+                            self.mode_b_library_combo.blockSignals(False)
+                        if not self.mode_b_join_pairs:
+                            lib = self._get_library(lib_name)
+                            target_prof = ""
+                            if lib.default_profile and self.mode_b_profile_combo.findText(lib.default_profile) >= 0:
+                                target_prof = lib.default_profile
+                            elif self.mode_b_profile_combo.findText("Feature Film / Movie") >= 0:
+                                target_prof = "Feature Film / Movie"
+                            if target_prof:
+                                self.mode_b_profile_combo.blockSignals(True)
+                                try:
+                                    self.mode_b_profile_combo.setCurrentText(target_prof)
+                                finally:
+                                    self.mode_b_profile_combo.blockSignals(False)
+                        break
+            if self.mode_b_extra_cb.isChecked():
+                self.mode_b_extra_cb.setChecked(False)
+            self.mode_b_extra_cb.setEnabled(False)
+            self.mode_b_extra_type_combo.setEnabled(False)
+            self.mode_b_extra_name_edit.setEnabled(False)
+            self.mode_b_queue_btn.setText("Queue Joined Movie")
+            self._apply_mode_b_visibility()
+            if self.mode_b_join_inspections:
+                if self.mode_b_join_pairs:
+                    self.mode_b_track_widget.blockSignals(True)
+                    try:
+                        self.mode_b_track_widget.set_tracks([p.part1_track for p in self.mode_b_join_pairs])
+                    finally:
+                        self.mode_b_track_widget.blockSignals(False)
+                    self.mode_b_join_align_widget.set_data(
+                        self.mode_b_join_inspections,
+                        self.mode_b_join_pairs,
+                        clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+                    )
+                    total_dur = sum(i.duration_ns for i in self.mode_b_join_inspections)
+                    self.mode_b_summary_label.setText(
+                        f"Join Mode: {len(self.mode_b_join_inspections)} part(s) loaded — Combined runtime {format_ns(total_dur)}."
+                    )
+                else:
+                    self.load_join_inspections(self.mode_b_join_inspections)
+            else:
+                self.mode_b_track_widget.clear()
+                self.mode_b_join_align_widget.clear()
+                self.mode_b_summary_label.setText(
+                    "Join mode ready. Add 2 or more MKV parts in playback order (Disc 1, Disc 2, ...)."
+                )
+        else:
+            self.mode_b_extra_cb.setEnabled(True)
+            ex_on = self.mode_b_extra_cb.isChecked()
+            self.mode_b_extra_type_combo.setEnabled(ex_on)
+            self.mode_b_extra_name_edit.setEnabled(ex_on)
+            self.mode_b_queue_btn.setText("Queue MKV")
+            self._apply_mode_b_visibility()
+            if self.mode_b_inspection is not None:
+                if self._mode_b_single_tracks:
+                    self.mode_b_track_widget.blockSignals(True)
+                    try:
+                        self.mode_b_track_widget.set_tracks(self._mode_b_single_tracks)
+                    finally:
+                        self.mode_b_track_widget.blockSignals(False)
+                else:
+                    self._reapply_mode_b_triage()
+                dur_str = format_ns(self.mode_b_inspection.duration_ns)
+                self.mode_b_summary_label.setText(
+                    f"Loaded {Path(self.mode_b_inspection.file_path).name} — Runtime {dur_str}, "
+                    f"{len(self.mode_b_inspection.tracks)} tracks, {len(self.mode_b_inspection.chapters)} chapters."
+                )
+            else:
+                self.mode_b_track_widget.clear()
+                self.mode_b_summary_label.setText(
+                    "No MKV loaded yet. Drop an .mkv file above to inspect tracks and chapters."
+                )
+        self._update_mode_b_preview()
+
+    def _add_join_parts(self, paths: list[str]) -> None:
+        if not self._ensure_mkvmerge_exists():
+            return
+        existing_norms = {str(Path(i.file_path)) for i in self.mode_b_join_inspections}
+        to_inspect: list[str] = []
+        for raw in paths:
+            norm = str(Path(raw))
+            if norm not in existing_norms and Path(norm).is_file():
+                existing_norms.add(norm)
+                to_inspect.append(norm)
+        if not to_inspect:
+            return
+        if self._multi_inspect_worker is not None and self._multi_inspect_worker.isRunning():
+            QMessageBox.information(self, "Inspection Running", "Already inspecting MKV parts; please wait a moment.")
+            return
+        self.mode_b_summary_label.setText(f"Inspecting {len(to_inspect)} MKV part(s)...")
+        self.process_status_label.setText(f"[Mode B Join] Inspecting {len(to_inspect)} MKV part(s)...")
+        self._multi_inspect_worker = MultiMkvInspectWorker(self.config.mkvmerge_path, to_inspect, self)
+        self._multi_inspect_worker.progress_text.connect(
+            lambda txt: self.mode_b_summary_label.setText(txt) if self._is_mode_b_join_mode() else None
+        )
+        self._multi_inspect_worker.inspected.connect(self._on_join_parts_inspected)
+        self._multi_inspect_worker.error_occurred.connect(self._on_mode_b_inspect_error)
+        self._multi_inspect_worker.start()
+
+    def _on_join_parts_inspected(self, new_inspections: list[MkvInspection]) -> None:
+        existing_paths = {str(Path(i.file_path)) for i in self.mode_b_join_inspections}
+        combined = list(self.mode_b_join_inspections)
+        for insp in new_inspections:
+            if str(Path(insp.file_path)) not in existing_paths:
+                combined.append(insp)
+                existing_paths.add(str(Path(insp.file_path)))
+        if not self._is_mode_b_join_mode():
+            self.mode_b_join_inspections = combined
+            self.mode_b_join_parts_widget.set_inspections(combined)
+            self.mode_b_join_pairs = []
+            self.append_log(f"[mode-b join] Finished inspecting {len(new_inspections)} part(s) in background.")
+            return
+        self.load_join_inspections(combined)
+
+    def load_join_inspections(self, inspections: list[MkvInspection], select_row: int = -1) -> None:
+        self.mode_b_join_inspections = list(inspections)
+        self.mode_b_join_parts_widget.set_inspections(self.mode_b_join_inspections, select_row=select_row)
+        for insp in self.mode_b_join_inspections:
+            for w in insp.warnings:
+                self.append_log(f"[warn] {Path(insp.file_path).name}: {w}")
+
+        if not self.mode_b_join_inspections:
+            self.mode_b_join_pairs = []
+            self.mode_b_track_widget.clear()
+            self.mode_b_join_align_widget.clear()
+            self.mode_b_summary_label.setText(
+                "Join mode ready. Add 2 or more MKV parts in playback order (Disc 1, Disc 2, ...)."
+            )
+            self._update_mode_b_preview()
+            return
+
+        if hasattr(self, "mode_b_compress_cb"):
+            hb_ok = _safe_is_file(self.config.handbrake_path)
+            self.mode_b_compress_cb.setEnabled(hb_ok)
+            if not hb_ok:
+                self.mode_b_compress_cb.setChecked(False)
+
+        part1 = self.mode_b_join_inspections[0]
+        if not self.mode_b_series_edit.text().strip():
+            parsed = parse_disc_label(Path(part1.file_path).stem)
+            if parsed.series_title:
+                self.mode_b_series_edit.blockSignals(True)
+                self.mode_b_series_edit.setText(parsed.series_title)
+                self.mode_b_series_edit.blockSignals(False)
+
+        profile = self.profile_manager.get(self.mode_b_profile_combo.currentText())
+        triage = triage_tracks(
+            part1.tracks,
+            profile=profile,
+            keep_signs_and_songs=self.keep_signs_cb.isChecked(),
+            is_extra=False,
+        )
+        self.mode_b_track_widget.blockSignals(True)
+        try:
+            self.mode_b_track_widget.set_tracks(triage.tracks)
+        finally:
+            self.mode_b_track_widget.blockSignals(False)
+
+        self.mode_b_join_pairs = auto_match_join_tracks(
+            self.mode_b_track_widget.tracks(),
+            self.mode_b_join_inspections,
+        )
+        self.mode_b_join_align_widget.set_data(
+            self.mode_b_join_inspections,
+            self.mode_b_join_pairs,
+            clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+        )
+
+        total_dur = sum(i.duration_ns for i in self.mode_b_join_inspections)
+        self.mode_b_summary_label.setText(
+            f"Join Mode: {len(self.mode_b_join_inspections)} part(s) loaded — Combined runtime {format_ns(total_dur)}."
+        )
+        self.process_status_label.setText(
+            f"[Mode B Join] Loaded {len(self.mode_b_join_inspections)} part(s)."
+        )
+        self._update_mode_b_preview()
+
+    def _reorder_join_parts(self, from_idx: int, to_idx: int) -> None:
+        if not (0 <= from_idx < len(self.mode_b_join_inspections) and 0 <= to_idx < len(self.mode_b_join_inspections)):
+            return
+        self.mode_b_join_inspections[from_idx], self.mode_b_join_inspections[to_idx] = (
+            self.mode_b_join_inspections[to_idx],
+            self.mode_b_join_inspections[from_idx],
+        )
+        self.load_join_inspections(self.mode_b_join_inspections, select_row=to_idx)
+
+    def _remove_join_part(self, row: int) -> None:
+        if 0 <= row < len(self.mode_b_join_inspections):
+            self.mode_b_join_inspections.pop(row)
+            next_sel = min(row, len(self.mode_b_join_inspections) - 1)
+            self.load_join_inspections(self.mode_b_join_inspections, select_row=next_sel)
+
+    def _clear_join_parts(self) -> None:
+        self.load_join_inspections([])
+
+    def _on_join_options_changed(self) -> None:
+        if self._is_mode_b_join_mode() and self.mode_b_join_inspections:
+            self.mode_b_join_align_widget.set_data(
+                self.mode_b_join_inspections,
+                self.mode_b_join_pairs,
+                clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+            )
+            self._update_mode_b_preview()
+
+    def _on_mode_b_tracks_changed(self) -> None:
+        if self._is_mode_b_join_mode() and self.mode_b_join_inspections:
+            self.mode_b_join_align_widget.sync_part1_tracks(
+                self.mode_b_track_widget.tracks(),
+                clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+            )
+            self.mode_b_join_pairs = self.mode_b_join_align_widget.current_pairs()
+            self._update_mode_b_preview()
+
+    def _auto_match_join_tracks_ui(self) -> None:
+        if not self.mode_b_join_inspections:
+            return
+        self.mode_b_join_pairs = auto_match_join_tracks(
+            self.mode_b_track_widget.tracks(),
+            self.mode_b_join_inspections,
+        )
+        self.mode_b_join_align_widget.set_data(
+            self.mode_b_join_inspections,
+            self.mode_b_join_pairs,
+            clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+        )
+        self._update_mode_b_preview()
+
     def _on_mode_b_inspect_error(self, msg: str) -> None:
         self.append_log(f"[mode-b error] {msg}")
         self.mode_b_summary_label.setText(f"Inspection failed: {msg}")
@@ -8139,6 +8850,13 @@ class MainWindow(QMainWindow):
 
     def _on_mode_b_inspected(self, inspection: MkvInspection) -> None:
         self.mode_b_inspection = inspection
+        self._mode_b_single_tracks = []
+        if self._is_mode_b_join_mode():
+            self.append_log(
+                f"[mode-b] Finished inspecting {Path(inspection.file_path).name} in background "
+                "(switch back to Single MKV mode to review)."
+            )
+            return
 
         # Restore original rip job context (library, profile, Movie/Extra role, naming) if staged by RipDeck
         restored_meta = read_staging_job_meta(inspection.file_path)
@@ -8270,6 +8988,8 @@ class MainWindow(QMainWindow):
         profile = self.profile_manager.get(name)
         if not self._syncing_profile_lib:
             target_lib = self._resolve_target_library_for_profile(profile, self.mode_b_library_combo.currentText())
+            if self._is_mode_b_join_mode() and target_lib and not self._is_movie_library(target_lib):
+                target_lib = None
             if target_lib and self.mode_b_library_combo.currentText() != target_lib:
                 self._syncing_profile_lib = True
                 try:
@@ -8281,6 +9001,32 @@ class MainWindow(QMainWindow):
         self._update_mode_b_preview()
 
     def _reapply_mode_b_triage(self) -> None:
+        if self._is_mode_b_join_mode():
+            if not self.mode_b_join_inspections:
+                return
+            profile = self.profile_manager.get(self.mode_b_profile_combo.currentText())
+            triage = triage_tracks(
+                self.mode_b_join_inspections[0].tracks,
+                profile=profile,
+                keep_signs_and_songs=self.keep_signs_cb.isChecked(),
+                is_extra=False,
+            )
+            self.mode_b_track_widget.blockSignals(True)
+            try:
+                self.mode_b_track_widget.set_tracks(triage.tracks)
+            finally:
+                self.mode_b_track_widget.blockSignals(False)
+            self.mode_b_join_pairs = auto_match_join_tracks(
+                self.mode_b_track_widget.tracks(),
+                self.mode_b_join_inspections,
+            )
+            self.mode_b_join_align_widget.set_data(
+                self.mode_b_join_inspections,
+                self.mode_b_join_pairs,
+                clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+            )
+            self._update_mode_b_preview()
+            return
         if self.mode_b_inspection is None:
             return
         profile = self.profile_manager.get(self.mode_b_profile_combo.currentText())
@@ -8343,7 +9089,7 @@ class MainWindow(QMainWindow):
         override = self.mode_b_override_edit.text().strip()
         title = self.mode_b_series_edit.text().strip() or "Untitled"
         lib = self._get_library(self.mode_b_library_combo.currentText())
-        if lib.kind == "Movie":
+        if lib.kind == "Movie" or self._is_mode_b_join_mode():
             m_dir = resolve_movie_output_dir(
                 lib.root_dir,
                 title,
@@ -8362,6 +9108,21 @@ class MainWindow(QMainWindow):
 
     def _update_mode_b_preview(self) -> None:
         main_dir, extras_dir = self._mode_b_output_dirs()
+        if self._is_mode_b_join_mode():
+            title = self.mode_b_series_edit.text().strip() or "Untitled"
+            _, mf = format_movie_folder_and_filename(
+                title,
+                self.mode_b_year_edit.text().strip(),
+                extract_imdb_id(self.mode_b_imdb_edit.text()),
+                self.config.media_server_format,
+            )
+            n_parts = len(self.mode_b_join_inspections)
+            dur_hint = f"  [{format_ns(sum(i.duration_ns for i in self.mode_b_join_inspections))}]" if n_parts else ""
+            ch_hint = "  [Clean chapters]" if self.mode_b_join_parts_widget.clean_chapters_cb.isChecked() else ""
+            self.mode_b_preview_label.setText(
+                f"Preview (Join {n_parts} Parts -> {self.config.media_server_format} Movie): {main_dir / mf}{dur_hint}{ch_hint}"
+            )
+            return
         trim_ch = self.mode_b_chapter_widget.trim_end_chapter()
         trim_hint = f"  [Trim Ch {trim_ch}+]" if trim_ch else ""
         if self.mode_b_extra_cb.isChecked():
@@ -8398,6 +9159,9 @@ class MainWindow(QMainWindow):
 
     def _queue_mode_b_mkv(self) -> None:
         if not self._ensure_mkvmerge_exists():
+            return
+        if self._is_mode_b_join_mode():
+            self._queue_mode_b_join()
             return
         if self.pcm_to_flac_cb.isChecked() and not _safe_is_file(self.config.ffmpeg_path):
             QMessageBox.warning(
@@ -8480,6 +9244,7 @@ class MainWindow(QMainWindow):
             trim_end_chapter=trim_end,
             compress=compress_after,
             handbrake_exe=self.config.handbrake_path,
+            temp_work_root=Path(self.config.staging_dir) if self.config.staging_dir else None,
         )
         self.queue_manager.enqueue_mode_b(item)
         if self._review_active:
@@ -8493,6 +9258,136 @@ class MainWindow(QMainWindow):
         else:
             self.append_log(f"[queue] Enqueued Mode B MKV: {src.name} -> {main_out_dir}")
             self.process_status_label.setText(f"[Mode B] Queued {src.name} for post-processing.")
+
+    def _queue_mode_b_join(self) -> None:
+        inspections = list(self.mode_b_join_inspections)
+        if len(inspections) < 2:
+            QMessageBox.warning(self, "Need 2+ MKV Parts", "Add at least 2 MKV files in playback order before joining.")
+            return
+        missing = [i.file_path for i in inspections if not Path(i.file_path).is_file()]
+        if missing:
+            QMessageBox.warning(
+                self,
+                "Missing Source File",
+                "One or more selected MKV parts could not be found on disk:\n" + "\n".join(missing),
+            )
+            return
+
+        tracks = self.mode_b_track_widget.tracks()
+        if not any(t.keep for t in tracks):
+            QMessageBox.warning(self, "No Tracks Kept", "Keep at least one track from Part 1 before joining.")
+            return
+        if self.pcm_to_flac_cb.isChecked() and has_kept_pcm_audio(tracks) and not _safe_is_file(self.config.ffmpeg_path):
+            QMessageBox.warning(
+                self,
+                f"{_FFMPEG_EXE_LABEL} Not Configured",
+                f"PCM -> FLAC is enabled, but {_FFMPEG_EXE_LABEL} was not found.\nOpen Settings to configure {_FFMPEG_EXE_LABEL} or uncheck PCM -> FLAC.",
+            )
+            return
+
+        movie_title = self.mode_b_series_edit.text().strip()
+        if not movie_title:
+            QMessageBox.warning(self, "Movie Title Required", "Please enter a Movie Title in Tab 4 before joining.")
+            self.mode_b_series_edit.setFocus()
+            return
+
+        self.mode_b_join_align_widget.sync_part1_tracks(
+            tracks,
+            clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+        )
+        pairs = self.mode_b_join_align_widget.current_pairs()
+        errors, warnings = validate_join_mappings(inspections, pairs)
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Track Alignment Errors",
+                "Please resolve the following track alignment errors before joining:\n\n• " + "\n• ".join(errors),
+            )
+            return
+        if warnings:
+            reply = QMessageBox.question(
+                self,
+                "Join Alignment Warnings",
+                "Proceed with joining despite these track warnings?\n\n• " + "\n• ".join(warnings),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        compress_after = bool(
+            hasattr(self, "mode_b_compress_cb")
+            and self.mode_b_compress_cb.isEnabled()
+            and self.mode_b_compress_cb.isChecked()
+        )
+        if compress_after and not _safe_is_file(self.config.handbrake_path):
+            QMessageBox.warning(
+                self,
+                f"{_HANDBRAKE_EXE_LABEL} Not Configured",
+                f"Compress after mux is checked, but {_HANDBRAKE_EXE_LABEL} was not found.\n"
+                f"Open Settings to configure {_HANDBRAKE_EXE_LABEL} or uncheck Compress after mux.",
+            )
+            return
+
+        lib = self._get_library(self.mode_b_library_combo.currentText())
+        profile = self.profile_manager.get(self.mode_b_profile_combo.currentText())
+        main_out_dir, extras_out_dir = self._mode_b_output_dirs()
+        part1_path = Path(inspections[0].file_path)
+        ts_ms = int(time.time() * 1000)
+
+        item = PostProcessItem(
+            item_id=f"modeb_join_{ts_ms}",
+            batch_id=f"modeb_join_{ts_ms}",
+            mode="mkv",
+            source_mkv=part1_path,
+            staging_dir_to_clean=None,  # NEVER delete Mode B source files
+            title_label=f"{movie_title} ({len(inspections)} parts)",
+            role="Feature Film",
+            extra_type=self.mode_b_extra_type_combo.currentText(),
+            extra_name="",
+            library_mode=lib.name,
+            library_kind="Movie",
+            media_server=self.config.media_server_format,
+            series_title=movie_title,
+            season=1,
+            assigned_start_episode=1,
+            movie_year=self.mode_b_year_edit.text().strip(),
+            imdb_id=extract_imdb_id(self.mode_b_imdb_edit.text()),
+            episode_titles={},
+            main_output_dir=main_out_dir,
+            extras_output_dir=extras_out_dir,
+            profile=profile,
+            keep_signs_and_songs=self.keep_signs_cb.isChecked(),
+            force_manual_review=self.manual_review_cb.isChecked(),
+            pause_chapters_on_multi=False,
+            convert_pcm_to_flac=self.pcm_to_flac_cb.isChecked(),
+            mkvmerge_exe=self.config.mkvmerge_path,
+            ffmpeg_exe=self.config.ffmpeg_path,
+            pre_tracks=tracks,
+            pre_all_tracks=list(inspections[0].tracks),
+            pre_duration_ns=sum(i.duration_ns for i in inspections),
+            pre_splits=[],
+            trim_end_chapter=None,
+            compress=compress_after,
+            handbrake_exe=self.config.handbrake_path,
+            join_source_mkvs=[Path(i.file_path) for i in inspections],
+            join_track_pairs=pairs,
+            join_inspections=inspections,
+            join_clean_chapters=self.mode_b_join_parts_widget.clean_chapters_cb.isChecked(),
+            temp_work_root=Path(self.config.staging_dir) if self.config.staging_dir else None,
+        )
+        self.queue_manager.enqueue_mode_b(item)
+        if self._review_active:
+            self.append_log(
+                f"[queue] Enqueued Join ({len(inspections)} parts): {movie_title} -> {main_out_dir} "
+                "(waiting behind paused Review Queue item)"
+            )
+            self.process_status_label.setText(
+                f"[Mode B Join] Queued {movie_title} (waiting behind paused Review Queue item)."
+            )
+        else:
+            self.append_log(f"[queue] Enqueued Join ({len(inspections)} parts): {movie_title} -> {main_out_dir}")
+            self.process_status_label.setText(f"[Mode B Join] Queued {movie_title} for joining.")
 
     # ------------------------------------------------------------------ Tab 4: Compress Video (HandBrakeCLI)
 

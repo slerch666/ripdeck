@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,10 @@ from config_manager import (
     PublisherProfile,
     available_tv_providers,
     create_settings_backup,
+    detect_ffmpeg_path,
+    detect_handbrake_path,
+    detect_makemkv_path,
+    detect_mkvmerge_path,
     detect_system_language,
     get_profile,
     init_file_logger,
@@ -71,10 +76,15 @@ from theme_manager import (
 )
 from mkvmerge_backend import (
     ChapterInfo,
+    JoinTrackPair,
+    MkvInspection,
     TrackInfo,
     apply_learned_track_override,
+    auto_match_join_tracks,
     build_ffmpeg_pcm_to_flac_cmd,
+    build_merged_chapters,
     build_mkvmerge_cmd,
+    build_mkvmerge_join_cmd,
     build_track_override_template,
     cleanup_temp_parts,
     collect_and_rename_extra_output,
@@ -88,8 +98,10 @@ from mkvmerge_backend import (
     format_episode_filename,
     format_extra_relative_path,
     format_movie_folder_and_filename,
+    format_ogm_chapters_text,
     generate_chapter_split_pattern,
     get_audio_ordinal,
+    inspect_mkv,
     is_auto_extra_name,
     is_pcm_audio,
     parse_chapters_simple,
@@ -103,6 +115,7 @@ from mkvmerge_backend import (
     sanitize_filename,
     suggest_episode_splits,
     triage_tracks,
+    validate_join_mappings,
 )
 from network_helper import (
     build_windows_net_use_cmd,
@@ -2337,6 +2350,442 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertTrue(timed_res.dest_timed_out)
             self.assertEqual(timed_res.extra_next_numbers["Featurettes"], 4)
             self.assertLess(elapsed_hung, 0.9)
+
+
+class TestMultiPartJoin(unittest.TestCase):
+    def test_parse_mkvmerge_json_enriched_properties(self) -> None:
+        raw = json.dumps(
+            {
+                "container": {"properties": {"duration": 5_400_000_000_000}},
+                "tracks": [
+                    {
+                        "id": 0,
+                        "type": "video",
+                        "codec": "HEVC/H.265/MPEG-H",
+                        "properties": {
+                            "codec_id": "V_MPEGH/ISO/HEVC",
+                            "pixel_dimensions": "3840x2160",
+                            "language": "und",
+                        },
+                    },
+                    {
+                        "id": 1,
+                        "type": "audio",
+                        "codec": "DTS-HD Master Audio",
+                        "properties": {
+                            "codec_id": "A_DTS",
+                            "language": "eng",
+                            "audio_channels": 6,
+                            "audio_sampling_frequency": 48000,
+                        },
+                    },
+                ],
+                "chapters": [{"num_entries": 2}],
+            }
+        )
+        insp = parse_mkvmerge_json(raw, file_path="part1.mkv")
+        self.assertTrue(insp.chapters_estimated)
+        self.assertEqual(insp.tracks[0].codec_id, "V_MPEGH/ISO/HEVC")
+        self.assertEqual(insp.tracks[0].pixel_dimensions, "3840x2160")
+        self.assertEqual(insp.tracks[1].audio_channels, 6)
+        self.assertEqual(insp.tracks[1].audio_sampling_frequency, 48000)
+
+    def test_auto_match_join_tracks_handles_swapped_ids_channels_forced_and_3parts(self) -> None:
+        p1 = MkvInspection(
+            file_path="disc1.mkv",
+            duration_ns=3_600_000_000_000,
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160", keep=True),
+                TrackInfo(1, "audio", "DTS-HD MA", language="eng", codec_id="A_DTS", audio_channels=6, keep=True, default_track=True),
+                TrackInfo(2, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=2, track_name="Commentary", keep=True),
+                TrackInfo(3, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", source_forced=True, forced_track=True, keep=True),
+                TrackInfo(4, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", source_forced=False, keep=True),
+                TrackInfo(5, "audio", "AC3", language="rus", codec_id="A_AC3", audio_channels=2, keep=True),
+            ],
+        )
+        p2 = MkvInspection(
+            file_path="disc2.mkv",
+            duration_ns=3_200_000_000_000,
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160"),
+                TrackInfo(1, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=2, track_name="Director Commentary"),
+                TrackInfo(2, "audio", "DTS-HD MA", language="eng", codec_id="A_DTS", audio_channels=6),
+                TrackInfo(3, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", source_forced=False),
+                TrackInfo(4, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", source_forced=True),
+            ],
+        )
+        p3 = MkvInspection(
+            file_path="disc3.mkv",
+            duration_ns=1_000_000_000_000,
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160"),
+                TrackInfo(1, "audio", "DTS-HD MA", language="eng", codec_id="A_DTS", audio_channels=6),
+                TrackInfo(2, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=2),
+                TrackInfo(3, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", source_forced=True),
+                TrackInfo(4, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", source_forced=False),
+            ],
+        )
+
+        pairs = auto_match_join_tracks(p1.tracks, [p1, p2, p3])
+        by_id = {p.part1_track.track_id: p.part_track_ids for p in pairs}
+        self.assertEqual(by_id[0], {1: 0, 2: 0})
+        self.assertEqual(by_id[1], {1: 2, 2: 1})
+        self.assertEqual(by_id[2], {1: 1, 2: 2})
+        self.assertEqual(by_id[3], {1: 4, 2: 3})
+        self.assertEqual(by_id[4], {1: 3, 2: 4})
+        self.assertEqual(by_id[5], {1: None, 2: None})
+
+        # Ensure triage_tracks preserves join metadata (codec_id, pixel_dimensions, audio_channels)
+        triaged = triage_tracks(p1.tracks, get_profile("Feature Film / Movie"), keep_signs_and_songs=True)
+        triaged_video = next(t for t in triaged.tracks if t.track_type == "video")
+        triaged_audio = next(t for t in triaged.tracks if t.track_id == 1)
+        self.assertEqual(triaged_video.pixel_dimensions, "3840x2160")
+        self.assertEqual(triaged_video.codec_id, "V_MPEGH/ISO/HEVC")
+        self.assertEqual(triaged_audio.audio_channels, 6)
+
+    def test_validate_join_mappings_errors_and_warnings(self) -> None:
+        p1 = MkvInspection(
+            file_path="p1.mkv",
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160", keep=True),
+                TrackInfo(1, "audio", "DTS-HD", language="eng", codec_id="A_DTS", audio_channels=6, keep=True),
+                TrackInfo(2, "audio", "AC3", language="fra", codec_id="A_AC3", audio_channels=2, keep=False),
+            ],
+        )
+        p2 = MkvInspection(
+            file_path="p2.mkv",
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160"),
+                TrackInfo(1, "audio", "DTS-HD", language="eng", codec_id="A_DTS", audio_channels=6),
+                TrackInfo(2, "audio", "AC3", language="fra", codec_id="A_AC3", audio_channels=2),
+                TrackInfo(3, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS"),
+            ],
+        )
+        pairs = auto_match_join_tracks(p1.tracks, [p1, p2])
+        errs, warns = validate_join_mappings([p1, p2], pairs)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(warns), 1)
+        self.assertIn("#3", warns[0])
+
+        bad_pairs = [
+            JoinTrackPair(p1.tracks[0], {1: 0}),
+            JoinTrackPair(p1.tracks[1], {1: 2}),
+            JoinTrackPair(TrackInfo(9, "audio", "DTS-HD", language="eng", codec_id="A_DTS", audio_channels=6, keep=True), {1: 2}),
+        ]
+        errs2, _ = validate_join_mappings([p1, p2], bad_pairs)
+        self.assertTrue(any("multiple Part 1 tracks" in e for e in errs2))
+        self.assertTrue(any("Codec mismatch" in e for e in errs2))
+
+        p3 = MkvInspection(file_path="p3.mkv", tracks=[TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC")])
+        non_contig = [JoinTrackPair(p1.tracks[0], {1: None, 2: 0})]
+        errs3, _ = validate_join_mappings([p1, p2, p3], non_contig)
+        self.assertTrue(any("contiguous" in e for e in errs3))
+
+    def test_build_merged_chapters_trims_short_end_preserves_names_and_offsets(self) -> None:
+        sec = 1_000_000_000
+        p1 = MkvInspection(
+            file_path="p1.mkv",
+            duration_ns=120 * sec,
+            chapters=[
+                ChapterInfo(1, 0, 40 * sec, "Overture"),
+                ChapterInfo(2, 40 * sec, 119 * sec, "Chapter 02"),
+                ChapterInfo(3, 119 * sec, 120 * sec, "Chapter 03"),
+            ],
+        )
+        p2 = MkvInspection(
+            file_path="p2.mkv",
+            duration_ns=100 * sec,
+            chapters=[
+                ChapterInfo(1, 0, 50 * sec, "Entr'acte"),
+                ChapterInfo(2, 50 * sec, 98 * sec, "Chapter 02"),
+                ChapterInfo(3, 98 * sec, 100 * sec, "Final Credits"),
+            ],
+        )
+        res = build_merged_chapters([p1, p2], trim_short_end_chapters=True)
+        self.assertEqual(len(res.trimmed_notes), 1)
+        self.assertIn("Part 1 Ch 3", res.trimmed_notes[0])
+        self.assertEqual(len(res.chapters), 5)
+        self.assertEqual([c.name for c in res.chapters], ["Overture", "Chapter 02", "Entr'acte", "Chapter 04", "Final Credits"])
+        self.assertEqual(res.chapters[2].start_ns, 120 * sec)
+        self.assertEqual(res.chapters[3].start_ns, 170 * sec)
+        ogm = format_ogm_chapters_text(res.chapters)
+        self.assertIn("CHAPTER03=00:02:00.000", ogm)
+        self.assertIn("CHAPTER03NAME=Entr'acte", ogm)
+
+        p1_long_end = MkvInspection(
+            file_path="p1.mkv",
+            duration_ns=120 * sec,
+            chapters=[
+                ChapterInfo(1, 0, 114 * sec, "Chapter 01"),
+                ChapterInfo(2, 114 * sec, 120 * sec, "Intermission"),
+            ],
+        )
+        res2 = build_merged_chapters([p1_long_end, p2], trim_short_end_chapters=True)
+        self.assertEqual(res2.trimmed_notes, [])
+        self.assertEqual(len(res2.chapters), 5)
+
+    def test_build_mkvmerge_join_cmd_flags_and_partial_part1_only(self) -> None:
+        pairs = [
+            JoinTrackPair(TrackInfo(0, "video", "HEVC", keep=True), {1: 0, 2: 0}),
+            JoinTrackPair(TrackInfo(1, "audio", "DTS-HD", language="eng", keep=True, default_track=True, track_name="Main 5.1"), {1: 2, 2: 1}),
+            JoinTrackPair(TrackInfo(2, "subtitles", "PGS", language="eng", keep=True, forced_track=True, track_name="Forced"), {1: None, 2: None}),
+            JoinTrackPair(TrackInfo(3, "audio", "AC3", language="fra", keep=False), {1: 3, 2: 2}),
+        ]
+        cmd = build_mkvmerge_join_cmd(
+            "mkvmerge.exe",
+            ["d1.mkv", "d2.mkv", "d3.mkv"],
+            "joined.mkv",
+            pairs,
+            chapters_file="merged_chapters.txt",
+        )
+        self.assertIn("--append-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--track-order") + 1], "0:0,0:1,0:2")
+        self.assertEqual(cmd[cmd.index("--append-to") + 1], "1:0:0:0,2:0:1:0,1:2:0:1,2:1:1:2")
+        self.assertEqual(cmd[cmd.index("--chapters") + 1], "merged_chapters.txt")
+        self.assertEqual(cmd.count("--no-chapters"), 3)
+        self.assertEqual(cmd.count("+"), 2)
+        d2_idx = cmd.index("d2.mkv")
+        d2_slice = cmd[cmd.index("+") : d2_idx]
+        self.assertIn("-S", d2_slice)
+        self.assertIn("2", d2_slice)
+
+    def test_real_mkvmerge_join_integration(self) -> None:
+        mm = detect_mkvmerge_path()
+        if not mm or not Path(mm).is_file():
+            fallback = Path(r"C:\Program Files\MKVToolNix\mkvmerge.exe")
+            mm = str(fallback) if fallback.is_file() else ""
+        if not mm:
+            self.skipTest("mkvmerge.exe not installed on host")
+
+        def _write_wav(path: Path, channels: int, dur_sec: int = 2, sr: int = 48000) -> None:
+            n_samples = sr * dur_sec
+            data_size = n_samples * channels * 2
+            hdr = struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF",
+                36 + data_size,
+                b"WAVE",
+                b"fmt ",
+                16,
+                1,
+                channels,
+                sr,
+                sr * channels * 2,
+                channels * 2,
+                16,
+                b"data",
+                data_size,
+            )
+            path.write_bytes(hdr + (b"\x00" * data_size))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav_stereo = root / "stereo.wav"
+            wav_mono = root / "mono.wav"
+            _write_wav(wav_stereo, 2, dur_sec=2)
+            _write_wav(wav_mono, 1, dur_sec=2)
+            srt = root / "sub.srt"
+            srt.write_text("1\n00:00:00,100 --> 00:00:01,500\nTest\n", encoding="utf-8")
+
+            ch1 = root / "ch1.txt"
+            ch1.write_text(
+                "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Overture\n"
+                "CHAPTER02=00:00:01.600\nCHAPTER02NAME=Chapter 02\n",
+                encoding="utf-8",
+            )
+            ch2 = root / "ch2.txt"
+            ch2.write_text(
+                "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Chapter 01\n"
+                "CHAPTER02=00:00:01.000\nCHAPTER02NAME=Chapter 02\n",
+                encoding="utf-8",
+            )
+
+            part1 = root / "part1.mkv"
+            part2 = root / "part2.mkv"
+            subprocess.run(
+                [
+                    mm, "-o", str(part1),
+                    "--chapters", str(ch1),
+                    "--language", "0:eng", str(wav_stereo),
+                    "--language", "0:jpn", str(wav_mono),
+                    "--language", "0:eng", str(srt),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    mm, "-o", str(part2),
+                    "--chapters", str(ch2),
+                    "--language", "0:jpn", str(wav_mono),
+                    "--language", "0:eng", str(wav_stereo),
+                    "--language", "0:eng", str(srt),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            insp1 = inspect_mkv(mm, part1)
+            insp2 = inspect_mkv(mm, part2)
+            pairs = auto_match_join_tracks(insp1.tracks, [insp1, insp2])
+            errs, warns = validate_join_mappings([insp1, insp2], pairs)
+            self.assertEqual(errs, [])
+            self.assertEqual(warns, [])
+
+            merged_ch = build_merged_chapters([insp1, insp2], trim_short_end_chapters=True)
+            self.assertEqual(len(merged_ch.trimmed_notes), 1)
+            merged_ch_file = root / "merged_ch.txt"
+            merged_ch_file.write_text(format_ogm_chapters_text(merged_ch.chapters), encoding="utf-8")
+
+            joined = root / "joined.mkv"
+            cmd = build_mkvmerge_join_cmd(mm, [part1, part2], joined, pairs, chapters_file=merged_ch_file)
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertIn(proc.returncode, (0, 1), msg=proc.stdout + "\n" + proc.stderr)
+
+            joined_insp = inspect_mkv(mm, joined)
+            self.assertGreaterEqual(joined_insp.duration_ns, 3_800_000_000)
+            self.assertEqual(len(joined_insp.tracks), 3)
+            self.assertEqual([c.name for c in joined_insp.chapters], ["Overture", "Chapter 02", "Chapter 03"])
+
+    def test_auto_match_kept_tracks_take_priority_over_unkept(self) -> None:
+        p1 = MkvInspection(
+            file_path="disc1.mkv",
+            duration_ns=1_000_000_000,
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="1920x1080", keep=True),
+                TrackInfo(1, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=2, keep=False),
+                TrackInfo(2, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=2, keep=True),
+            ],
+        )
+        p2 = MkvInspection(
+            file_path="disc2.mkv",
+            duration_ns=1_000_000_000,
+            tracks=[
+                TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="1920x1080"),
+                TrackInfo(1, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=2),
+            ],
+        )
+        pairs = auto_match_join_tracks(p1.tracks, [p1, p2])
+        by_id = {pr.part1_track.track_id: pr.part_track_ids.get(1) for pr in pairs}
+        self.assertEqual(by_id[2], 1)
+        self.assertIsNone(by_id[1])
+        errs, warns = validate_join_mappings([p1, p2], pairs)
+        self.assertEqual(errs, [])
+        self.assertEqual(warns, [])
+
+    def test_sample_rate_mismatch_rejected_and_validated(self) -> None:
+        p1 = MkvInspection(
+            file_path="disc1.mkv",
+            duration_ns=1_000_000_000,
+            tracks=[
+                TrackInfo(0, "audio", "FLAC", language="eng", codec_id="A_FLAC", audio_channels=2, audio_sampling_frequency=48000, keep=True),
+            ],
+        )
+        p2 = MkvInspection(
+            file_path="disc2.mkv",
+            duration_ns=1_000_000_000,
+            tracks=[
+                TrackInfo(0, "audio", "FLAC", language="eng", codec_id="A_FLAC", audio_channels=2, audio_sampling_frequency=96000),
+            ],
+        )
+        pairs = auto_match_join_tracks(p1.tracks, [p1, p2])
+        self.assertIsNone(pairs[0].part_track_ids[1])
+
+        forced_pair = [JoinTrackPair(part1_track=p1.tracks[0], part_track_ids={1: 0})]
+        errs, _warns = validate_join_mappings([p1, p2], forced_pair)
+        self.assertTrue(any("sample rate mismatch" in e.lower() for e in errs), msg=errs)
+
+    def test_join_temp_work_root_keeps_source_dir_clean(self) -> None:
+        from unittest.mock import patch
+        from pipeline_worker import PostProcessItem, PostProcessQueueWorker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "source_ro"
+            out_dir = root / "out"
+            work_dir = root / "local_staging"
+            src_dir.mkdir()
+            out_dir.mkdir()
+            work_dir.mkdir()
+
+            p1 = src_dir / "part1.mkv"
+            p2 = src_dir / "part2.mkv"
+            p1.write_bytes(b"1")
+            p2.write_bytes(b"2")
+
+            insp1 = MkvInspection(
+                file_path=str(p1),
+                duration_ns=10_000_000_000,
+                tracks=[TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="1920x1080", keep=True)],
+                chapters=[ChapterInfo(1, 0, 10_000_000_000, "Chapter 01")],
+            )
+            insp2 = MkvInspection(
+                file_path=str(p2),
+                duration_ns=10_000_000_000,
+                tracks=[TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="1920x1080", keep=True)],
+                chapters=[ChapterInfo(1, 0, 10_000_000_000, "Chapter 01")],
+            )
+            pairs = auto_match_join_tracks(insp1.tracks, [insp1, insp2])
+
+            item = PostProcessItem(
+                item_id="j1",
+                batch_id="j1",
+                mode="mkv",
+                source_mkv=p1,
+                staging_dir_to_clean=None,
+                title_label="Test Join (2 parts)",
+                role="Feature Film",
+                extra_type="Featurettes",
+                extra_name="",
+                library_mode="Movies",
+                library_kind="Movie",
+                media_server="Plex",
+                series_title="Test Join",
+                season=1,
+                assigned_start_episode=1,
+                movie_year="2025",
+                imdb_id="",
+                episode_titles={},
+                main_output_dir=out_dir,
+                extras_output_dir=out_dir,
+                profile=get_profile("Feature Film / Movie"),
+                keep_signs_and_songs=True,
+                force_manual_review=False,
+                pause_chapters_on_multi=False,
+                convert_pcm_to_flac=False,
+                mkvmerge_exe="mkvmerge.exe",
+                ffmpeg_exe="",
+                pre_tracks=list(insp1.tracks),
+                pre_all_tracks=list(insp1.tracks),
+                pre_duration_ns=20_000_000_000,
+                join_source_mkvs=[p1, p2],
+                join_track_pairs=pairs,
+                join_inspections=[insp1, insp2],
+                join_clean_chapters=True,
+                temp_work_root=work_dir,
+            )
+
+            seen_chapters_paths: list[Path] = []
+            seen_src_dir_entries_during_run: list[list[str]] = []
+
+            def _fake_run(cmd, **_kwargs):
+                seen_src_dir_entries_during_run.append(sorted(p.name for p in src_dir.iterdir()))
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"joined")
+                if "--chapters" in cmd:
+                    seen_chapters_paths.append(Path(cmd[cmd.index("--chapters") + 1]))
+                return 0, ""
+
+            worker = PostProcessQueueWorker()
+            with patch("pipeline_worker.run_mkvmerge_command", side_effect=_fake_run):
+                outcome = worker._process_one(item)
+
+            self.assertEqual(outcome.status, "succeeded", msg=outcome.error_message)
+            self.assertEqual(seen_src_dir_entries_during_run, [["part1.mkv", "part2.mkv"]])
+            self.assertEqual(len(seen_chapters_paths), 1)
+            self.assertTrue(str(seen_chapters_paths[0]).startswith(str(work_dir)))
+            self.assertEqual(list(work_dir.iterdir()), [])
+            self.assertTrue(p1.is_file() and p2.is_file())
 
 
 if __name__ == "__main__":

@@ -69,6 +69,10 @@ class TrackInfo:
     role_label: str = ""
     order_priority: int = 50
     source_forced: bool = False
+    audio_channels: Optional[int] = None
+    audio_sampling_frequency: Optional[int] = None
+    pixel_dimensions: str = ""
+    codec_id: str = ""
 
     @property
     def stats_metric(self) -> Optional[int]:
@@ -118,6 +122,24 @@ class MkvInspection:
     tracks: list[TrackInfo] = field(default_factory=list)
     chapters: list[ChapterInfo] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    chapters_estimated: bool = False
+
+
+@dataclass
+class JoinTrackPair:
+    """Maps one Part 1 track to its matching track IDs in subsequent MKV parts."""
+
+    part1_track: TrackInfo
+    part_track_ids: dict[int, Optional[int]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MergedChaptersResult:
+    """Merged, trimmed, and sequentially renumbered chapters across joined MKV parts."""
+
+    chapters: list[ChapterInfo] = field(default_factory=list)
+    trimmed_notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -217,6 +239,15 @@ def _norm_lang(lang: str) -> str:
     return aliases.get(code, code or "und")
 
 
+def _opt_int(val: object) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_mkvmerge_json(raw_json: str, file_path: str = "") -> MkvInspection:
     """Parse mkvmerge -J JSON output into an MkvInspection (tracks + duration + chapter count placeholder)."""
     data = json.loads(raw_json)
@@ -241,15 +272,21 @@ def parse_mkvmerge_json(raw_json: str, file_path: str = "") -> MkvInspection:
                 num_bytes=_extract_stat_value(props, "tag_number_of_bytes"),
                 keep=True,
                 source_forced=bool(props.get("forced_track", False)),
+                audio_channels=_opt_int(props.get("audio_channels")),
+                audio_sampling_frequency=_opt_int(props.get("audio_sampling_frequency")),
+                pixel_dimensions=str(props.get("pixel_dimensions", "") or ""),
+                codec_id=str(props.get("codec_id", "") or ""),
             )
         )
 
     chapters: list[ChapterInfo] = []
+    chapters_estimated = False
     raw_chapters = data.get("chapters", []) or []
     if raw_chapters and isinstance(raw_chapters[0], dict) and "num_entries" in raw_chapters[0]:
         num_entries = int(raw_chapters[0].get("num_entries", 0) or 0)
         if num_entries > 0 and duration_ns > 0:
             # Placeholder timestamps when mkvextract wasn't available; replaced when mkvextract succeeds.
+            chapters_estimated = True
             step = duration_ns // num_entries
             for i in range(num_entries):
                 start = i * step
@@ -268,6 +305,7 @@ def parse_mkvmerge_json(raw_json: str, file_path: str = "") -> MkvInspection:
         duration_ns=duration_ns,
         tracks=tracks,
         chapters=chapters,
+        chapters_estimated=chapters_estimated,
     )
 
 
@@ -390,6 +428,7 @@ def inspect_mkv(mkvmerge_exe: str, mkv_path: str | Path) -> MkvInspection:
             parsed = parse_chapters_simple(ch_proc.stdout, inspection.duration_ns)
             if parsed:
                 inspection.chapters = parsed
+                inspection.chapters_estimated = False
                 return inspection
 
         xml_proc = subprocess.run(
@@ -404,6 +443,7 @@ def inspect_mkv(mkvmerge_exe: str, mkv_path: str | Path) -> MkvInspection:
             parsed_xml = parse_chapters_xml(xml_proc.stdout, inspection.duration_ns)
             if parsed_xml:
                 inspection.chapters = parsed_xml
+                inspection.chapters_estimated = False
                 return inspection
 
         if inspection.chapters:
@@ -513,6 +553,10 @@ def triage_tracks(
             role_label="",
             order_priority=50,
             source_forced=bool(t.source_forced or t.forced_track),
+            audio_channels=t.audio_channels,
+            audio_sampling_frequency=t.audio_sampling_frequency,
+            pixel_dimensions=t.pixel_dimensions,
+            codec_id=t.codec_id,
         )
         for t in tracks
     ]
@@ -1078,6 +1122,11 @@ def apply_learned_track_override(
                 keep=bool(entry.get("keep", False)),
                 role_label=str(entry.get("role_label", "")),
                 order_priority=len(ordered),
+                source_forced=src.source_forced,
+                audio_channels=src.audio_channels,
+                audio_sampling_frequency=src.audio_sampling_frequency,
+                pixel_dimensions=src.pixel_dimensions,
+                codec_id=src.codec_id,
             )
         )
 
@@ -1097,6 +1146,11 @@ def apply_learned_track_override(
                     keep=False,
                     role_label=tr.role_label,
                     order_priority=len(ordered),
+                    source_forced=tr.source_forced,
+                    audio_channels=tr.audio_channels,
+                    audio_sampling_frequency=tr.audio_sampling_frequency,
+                    pixel_dimensions=tr.pixel_dimensions,
+                    codec_id=tr.codec_id,
                 )
             )
     return ordered
@@ -1729,6 +1783,407 @@ def build_mkvmerge_cmd(
         if t.track_name.strip():
             cmd.extend(["--track-name", f"0:{t.track_name.strip()}"])
         cmd.append(str(flac_path))
+
+    return cmd
+
+
+_GENERIC_CHAPTER_NAME_RE = re.compile(r"^(?:chapter\s*\d+|ch\.?\s*\d+)$", re.IGNORECASE)
+
+
+def format_chapter_timestamp_ogm(ns: int) -> str:
+    """Format nanoseconds as OGM chapter timestamp HH:MM:SS.mmm."""
+    return format_ns(max(0, int(ns)), include_ms=True)
+
+
+def format_ogm_chapters_text(chapters: list[ChapterInfo]) -> str:
+    """Serialize ChapterInfo entries to OGM simple chapter format for mkvmerge --chapters."""
+    if not chapters:
+        return ""
+    pad = 3 if len(chapters) >= 100 else 2
+    lines: list[str] = []
+    for idx, ch in enumerate(chapters, start=1):
+        tag = f"CHAPTER{idx:0{pad}d}"
+        lines.append(f"{tag}={format_chapter_timestamp_ogm(ch.start_ns)}")
+        lines.append(f"{tag}NAME={ch.name or f'Chapter {idx:0{pad}d}'}")
+    return "\n".join(lines) + "\n"
+
+
+def build_merged_chapters(
+    inspections: list[MkvInspection],
+    trim_short_end_chapters: bool = True,
+    short_threshold_ns: int = 5_000_000_000,
+) -> MergedChaptersResult:
+    """Merge chapters across ordered MKV parts, optionally trimming <5s dummy trailing chapters and renumbering."""
+    merged: list[ChapterInfo] = []
+    trimmed_notes: list[str] = []
+    offset_ns = 0
+    total_parts = len(inspections)
+    total_duration_ns = sum(max(0, int(insp.duration_ns)) for insp in inspections)
+
+    for idx, insp in enumerate(inspections):
+        part_chapters = [
+            ChapterInfo(
+                chapter_number=c.chapter_number,
+                start_ns=max(0, int(c.start_ns)),
+                end_ns=c.end_ns,
+                name=c.name,
+            )
+            for c in (insp.chapters or [])
+        ]
+        part_chapters.sort(key=lambda c: (c.start_ns, c.chapter_number))
+
+        if trim_short_end_chapters and idx < total_parts - 1 and len(part_chapters) >= 2:
+            last_ch = part_chapters[-1]
+            tail_ns = (
+                max(0, int(insp.duration_ns) - last_ch.start_ns)
+                if insp.duration_ns > 0
+                else last_ch.duration_ns
+            )
+            if tail_ns < short_threshold_ns:
+                part_chapters.pop()
+                trimmed_notes.append(
+                    f"Part {idx + 1} Ch {last_ch.chapter_number} ({tail_ns / 1_000_000_000:.1f}s before end)"
+                )
+
+        for ch in part_chapters:
+            shifted_start = offset_ns + ch.start_ns
+            if merged and abs(shifted_start - merged[-1].start_ns) <= 500_000_000:
+                continue
+            merged.append(
+                ChapterInfo(
+                    chapter_number=len(merged) + 1,
+                    start_ns=shifted_start,
+                    end_ns=None,
+                    name=ch.name.strip(),
+                )
+            )
+
+        offset_ns += max(0, int(insp.duration_ns))
+
+    _finalize_chapter_ends(merged, total_duration_ns)
+    pad = 3 if len(merged) >= 100 else 2
+    for idx, ch in enumerate(merged, start=1):
+        ch.chapter_number = idx
+        if not ch.name or _GENERIC_CHAPTER_NAME_RE.match(ch.name):
+            ch.name = f"Chapter {idx:0{pad}d}"
+
+    return MergedChaptersResult(chapters=merged, trimmed_notes=trimmed_notes)
+
+
+def _normalized_codec_key(track: TrackInfo) -> str:
+    return (track.codec_id or track.codec).strip().upper()
+
+
+def tracks_codec_compatible(a: TrackInfo, b: TrackInfo) -> bool:
+    if a.track_type != b.track_type:
+        return False
+    if a.codec_id and b.codec_id:
+        return a.codec_id.strip().upper() == b.codec_id.strip().upper()
+    if a.codec and b.codec:
+        return a.codec.strip().upper() == b.codec.strip().upper()
+    return _normalized_codec_key(a) == _normalized_codec_key(b)
+
+
+_tracks_codec_compatible = tracks_codec_compatible
+
+
+def _track_group_ordinals(tracks: list[TrackInfo]) -> dict[int, int]:
+    counts: dict[tuple[str, str, str], int] = {}
+    ordinals: dict[int, int] = {}
+    for tr in tracks:
+        key = (tr.track_type, _normalized_codec_key(tr), tr.language)
+        idx = counts.get(key, 0)
+        ordinals[tr.track_id] = idx
+        counts[key] = idx + 1
+    return ordinals
+
+
+def auto_match_join_tracks(
+    part1_tracks: list[TrackInfo],
+    inspections: list[MkvInspection],
+) -> list[JoinTrackPair]:
+    """Deterministically match Part 1 tracks 1-to-1 against tracks in subsequent MKV parts."""
+    pairs = [JoinTrackPair(part1_track=tr) for tr in part1_tracks]
+    if len(inspections) < 2:
+        return pairs
+
+    p1_ords = _track_group_ordinals(part1_tracks)
+    for p_idx in range(1, len(inspections)):
+        cand_tracks = list(inspections[p_idx].tracks)
+        cand_ords = _track_group_ordinals(cand_tracks)
+        scored: list[tuple[int, int, int, int, int]] = []
+
+        for p1_idx, p1_tr in enumerate(part1_tracks):
+            p1_name = p1_tr.track_name.strip().lower()
+            for c_idx, c_tr in enumerate(cand_tracks):
+                if not tracks_codec_compatible(p1_tr, c_tr):
+                    continue
+                if (
+                    p1_tr.audio_channels is not None
+                    and c_tr.audio_channels is not None
+                    and p1_tr.audio_channels != c_tr.audio_channels
+                ):
+                    continue
+                if (
+                    p1_tr.audio_sampling_frequency is not None
+                    and c_tr.audio_sampling_frequency is not None
+                    and p1_tr.audio_sampling_frequency != c_tr.audio_sampling_frequency
+                ):
+                    continue
+                if (
+                    p1_tr.pixel_dimensions
+                    and c_tr.pixel_dimensions
+                    and p1_tr.pixel_dimensions != c_tr.pixel_dimensions
+                ):
+                    continue
+
+                score = 0
+                if p1_tr.language == c_tr.language:
+                    score += 40
+                if p1_tr.audio_channels is not None and p1_tr.audio_channels == c_tr.audio_channels:
+                    score += 30
+                if p1_tr.pixel_dimensions and p1_tr.pixel_dimensions == c_tr.pixel_dimensions:
+                    score += 30
+                if p1_tr.track_type == "subtitles" and p1_tr.source_forced == c_tr.source_forced:
+                    score += 25
+                c_name = c_tr.track_name.strip().lower()
+                if p1_name and p1_name == c_name:
+                    score += 20
+                if _has_commentary_hint(p1_tr) == _has_commentary_hint(c_tr) and _is_cc_or_sdh_track(p1_tr) == _is_cc_or_sdh_track(c_tr):
+                    score += 15
+                if p1_ords.get(p1_tr.track_id) == cand_ords.get(c_tr.track_id):
+                    score += 15
+                if (
+                    p1_tr.audio_sampling_frequency is not None
+                    and p1_tr.audio_sampling_frequency == c_tr.audio_sampling_frequency
+                ):
+                    score += 10
+                if p1_tr.track_id == c_tr.track_id:
+                    score += 5
+
+                scored.append((1 if p1_tr.keep else 0, score, -abs(p1_idx - c_idx), -p1_idx, -c_idx, p1_idx * 10000 + c_idx))
+
+        scored.sort(reverse=True)
+        used_p1: set[int] = set()
+        used_c: set[int] = set()
+        for _keep_prio, _score, _dist, _neg_p1, _neg_c, packed in scored:
+            p1_idx = packed // 10000
+            c_idx = packed % 10000
+            if p1_idx in used_p1 or c_idx in used_c:
+                continue
+            used_p1.add(p1_idx)
+            used_c.add(c_idx)
+            pairs[p1_idx].part_track_ids[p_idx] = cand_tracks[c_idx].track_id
+
+        for p1_idx, pair in enumerate(pairs):
+            if p_idx not in pair.part_track_ids:
+                pair.part_track_ids[p_idx] = None
+
+    return pairs
+
+
+def validate_join_mappings(
+    inspections: list[MkvInspection],
+    pairs: list[JoinTrackPair],
+) -> tuple[list[str], list[str]]:
+    """Validate paired tracks across MKV parts and return (errors, warnings)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if len(inspections) < 2:
+        errors.append("Select at least 2 MKV files to join.")
+        return errors, warnings
+
+    kept_pairs = [p for p in pairs if p.part1_track.keep]
+    if not kept_pairs:
+        errors.append("Keep at least one track from Part 1 before joining.")
+        return errors, warnings
+
+    part_track_maps: list[dict[int, TrackInfo]] = [
+        {tr.track_id: tr for tr in insp.tracks} for insp in inspections
+    ]
+
+    for p_idx in range(1, len(inspections)):
+        part_num = p_idx + 1
+        seen_tids: dict[int, int] = {}
+        paired_count = 0
+
+        for pair in kept_pairs:
+            p1_tr = pair.part1_track
+            target_tid = pair.part_track_ids.get(p_idx)
+            if target_tid is None:
+                if p1_tr.track_type == "video":
+                    warnings.append(
+                        f"Part 1 video track #{p1_tr.track_id} is not paired on Part {part_num} (video will stop after Part {part_num - 1})."
+                    )
+                else:
+                    warnings.append(
+                        f"Part 1 {p1_tr.track_type} track #{p1_tr.track_id} ({p1_tr.language}) has no match on Part {part_num} (Part 1 only)."
+                    )
+                continue
+
+            paired_count += 1
+            if target_tid in seen_tids:
+                errors.append(
+                    f"Part {part_num} track #{target_tid} is mapped to multiple Part 1 tracks (#{seen_tids[target_tid]} and #{p1_tr.track_id})."
+                )
+            else:
+                seen_tids[target_tid] = p1_tr.track_id
+
+            if p_idx > 1 and pair.part_track_ids.get(p_idx - 1) is None:
+                errors.append(
+                    f"Part 1 track #{p1_tr.track_id} skips Part {part_num - 1} before pairing with Part {part_num} track #{target_tid} (contiguous pairing required)."
+                )
+
+            target_tr = part_track_maps[p_idx].get(target_tid)
+            if target_tr is None:
+                errors.append(
+                    f"Part {part_num} track #{target_tid} (mapped from Part 1 #{p1_tr.track_id}) no longer exists in Part {part_num}."
+                )
+                continue
+
+            if not tracks_codec_compatible(p1_tr, target_tr):
+                errors.append(
+                    f"Codec mismatch for Part 1 #{p1_tr.track_id} ({p1_tr.codec}) vs Part {part_num} #{target_tid} ({target_tr.codec})."
+                )
+            elif (
+                p1_tr.track_type == "video"
+                and p1_tr.pixel_dimensions
+                and target_tr.pixel_dimensions
+                and p1_tr.pixel_dimensions != target_tr.pixel_dimensions
+            ):
+                errors.append(
+                    f"Video resolution mismatch for Part 1 #{p1_tr.track_id} ({p1_tr.pixel_dimensions}) vs Part {part_num} #{target_tid} ({target_tr.pixel_dimensions})."
+                )
+            elif (
+                p1_tr.track_type == "audio"
+                and p1_tr.audio_channels is not None
+                and target_tr.audio_channels is not None
+                and p1_tr.audio_channels != target_tr.audio_channels
+            ):
+                errors.append(
+                    f"Audio channel count mismatch for Part 1 #{p1_tr.track_id} ({p1_tr.audio_channels}ch) vs Part {part_num} #{target_tid} ({target_tr.audio_channels}ch)."
+                )
+            elif (
+                p1_tr.track_type == "audio"
+                and p1_tr.audio_sampling_frequency is not None
+                and target_tr.audio_sampling_frequency is not None
+                and p1_tr.audio_sampling_frequency != target_tr.audio_sampling_frequency
+            ):
+                errors.append(
+                    f"Audio sample rate mismatch for Part 1 #{p1_tr.track_id} ({p1_tr.audio_sampling_frequency} Hz) vs Part {part_num} #{target_tid} ({target_tr.audio_sampling_frequency} Hz)."
+                )
+            elif p1_tr.language != target_tr.language:
+                warnings.append(
+                    f"Language differs on Part 1 #{p1_tr.track_id} ({p1_tr.language}) -> Part {part_num} #{target_tid} ({target_tr.language})."
+                )
+
+        if paired_count == 0:
+            errors.append(f"Part {part_num} has no tracks paired with Part 1.")
+
+        paired_all_tids = {
+            pair.part_track_ids.get(p_idx)
+            for pair in pairs
+            if pair.part_track_ids.get(p_idx) is not None
+        }
+        unmatched_part_tracks = [
+            tr for tr in inspections[p_idx].tracks if tr.track_id not in paired_all_tids
+        ]
+        if unmatched_part_tracks:
+            summary = ", ".join(
+                f"#{tr.track_id} ({tr.track_type}/{tr.language})"
+                for tr in unmatched_part_tracks[:4]
+            )
+            extra = f" (+{len(unmatched_part_tracks) - 4} more)" if len(unmatched_part_tracks) > 4 else ""
+            warnings.append(
+                f"Part {part_num} has {len(unmatched_part_tracks)} unpaired track(s) that will be omitted: {summary}{extra}."
+            )
+
+    return errors, warnings
+
+
+def build_mkvmerge_join_cmd(
+    mkvmerge_exe: str,
+    part_paths: list[str | Path],
+    output_mkv: str | Path,
+    pairs: list[JoinTrackPair],
+    chapters_file: Optional[str | Path] = None,
+) -> list[str]:
+    """Build an mkvmerge append command with explicit --track-order, --append-to, and optional merged chapters."""
+    if len(part_paths) < 2:
+        raise ValueError("At least two MKV files are required to build a join command.")
+
+    kept_pairs = [p for p in pairs if p.part1_track.keep]
+    if not kept_pairs:
+        raise ValueError("At least one Part 1 track must be kept to build a join command.")
+
+    cmd: list[str] = [
+        mkvmerge_exe,
+        "--gui-mode",
+        "-o",
+        str(output_mkv),
+        "--append-mode",
+        "file",
+    ]
+
+    order_tokens = [f"0:{p.part1_track.track_id}" for p in kept_pairs]
+    cmd.extend(["--track-order", ",".join(order_tokens)])
+
+    append_tokens: list[str] = []
+    for p in kept_pairs:
+        prev_tid: Optional[int] = p.part1_track.track_id
+        for p_idx in range(1, len(part_paths)):
+            cur_tid = p.part_track_ids.get(p_idx)
+            if cur_tid is not None:
+                if prev_tid is None:
+                    raise ValueError(
+                        f"Non-contiguous pairing for Part 1 track #{p.part1_track.track_id} at part {p_idx + 1}."
+                    )
+                append_tokens.append(f"{p_idx}:{int(cur_tid)}:{p_idx - 1}:{int(prev_tid)}")
+            prev_tid = int(cur_tid) if cur_tid is not None else None
+    if append_tokens:
+        cmd.extend(["--append-to", ",".join(append_tokens)])
+
+    if chapters_file:
+        cmd.extend(["--chapters", str(chapters_file)])
+
+    # Input 0 (Part 1) track selection & flags
+    if chapters_file:
+        cmd.append("--no-chapters")
+
+    p1_kept = [p.part1_track for p in kept_pairs]
+    p1_video = [t for t in p1_kept if t.track_type == "video"]
+    p1_audio = [t for t in p1_kept if t.track_type == "audio"]
+    p1_subs = [t for t in p1_kept if t.track_type == "subtitles"]
+
+    cmd.extend(["-d", ",".join(str(t.track_id) for t in p1_video)] if p1_video else ["-D"])
+    cmd.extend(["-a", ",".join(str(t.track_id) for t in p1_audio)] if p1_audio else ["-A"])
+    cmd.extend(["-s", ",".join(str(t.track_id) for t in p1_subs)] if p1_subs else ["-S"])
+
+    for t in p1_kept:
+        if t.track_type in ("audio", "subtitles"):
+            cmd.extend(["--default-track-flag", f"{t.track_id}:{'1' if t.default_track else '0'}"])
+        if t.track_type == "subtitles":
+            cmd.extend(["--forced-display-flag", f"{t.track_id}:{'1' if t.forced_track else '0'}"])
+        if t.track_name.strip():
+            cmd.extend(["--track-name", f"{t.track_id}:{t.track_name.strip()}"])
+
+    cmd.extend(["(", str(part_paths[0]), ")"])
+
+    # Inputs 1..N-1 (Part 2+)
+    for p_idx in range(1, len(part_paths)):
+        cmd.append("+")
+        if chapters_file:
+            cmd.append("--no-chapters")
+        part_pairs = [p for p in kept_pairs if p.part_track_ids.get(p_idx) is not None]
+        pv = [int(p.part_track_ids[p_idx]) for p in part_pairs if p.part1_track.track_type == "video"]
+        pa = [int(p.part_track_ids[p_idx]) for p in part_pairs if p.part1_track.track_type == "audio"]
+        ps = [int(p.part_track_ids[p_idx]) for p in part_pairs if p.part1_track.track_type == "subtitles"]
+
+        cmd.extend(["-d", ",".join(str(tid) for tid in pv)] if pv else ["-D"])
+        cmd.extend(["-a", ",".join(str(tid) for tid in pa)] if pa else ["-A"])
+        cmd.extend(["-s", ",".join(str(tid) for tid in ps)] if ps else ["-S"])
+        cmd.extend(["(", str(part_paths[p_idx]), ")"])
 
     return cmd
 

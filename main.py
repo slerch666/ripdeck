@@ -395,6 +395,98 @@ def main(argv: list[str] | None = None) -> int:
                     assert len(captured_b) == 1, f"Expected 1 Mode B item, got {len(captured_b)}"
                     assert captured_b[0].compress is True
 
+                    # Regression guard: Tab 4 Join Multi-Part Movie mode
+                    fake_p1 = smoke_root / "Doctor_Zhivago_Disc1.mkv"
+                    fake_p2 = smoke_root / "Doctor_Zhivago_Disc2.mkv"
+                    fake_p1.write_bytes(b"mkv1")
+                    fake_p2.write_bytes(b"mkv2")
+                    j_insp1 = MkvInspection(
+                        file_path=str(fake_p1),
+                        duration_ns=6000 * 1_000_000_000,
+                        tracks=[
+                            TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160", keep=True),
+                            TrackInfo(1, "audio", "DTS-HD MA", language="eng", codec_id="A_DTS", audio_channels=6, keep=True, default_track=True),
+                            TrackInfo(2, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", keep=True),
+                        ],
+                        chapters=[
+                            ChapterInfo(1, 0, 5998 * 1_000_000_000, "Overture"),
+                            ChapterInfo(2, 5998 * 1_000_000_000, 6000 * 1_000_000_000, "Chapter 02"),
+                        ],
+                    )
+                    j_insp2 = MkvInspection(
+                        file_path=str(fake_p2),
+                        duration_ns=5800 * 1_000_000_000,
+                        tracks=[
+                            TrackInfo(0, "video", "HEVC", codec_id="V_MPEGH/ISO/HEVC", pixel_dimensions="3840x2160", keep=True),
+                            TrackInfo(1, "subtitles", "PGS", language="eng", codec_id="S_HDMV/PGS", keep=True),
+                            TrackInfo(2, "audio", "DTS-HD MA", language="eng", codec_id="A_DTS", audio_channels=6, keep=True),
+                        ],
+                        chapters=[
+                            ChapterInfo(1, 0, 5800 * 1_000_000_000, "Entr'acte"),
+                        ],
+                    )
+                    window.mode_b_join_radio.setChecked(True)
+                    window.load_join_inspections([j_insp1, j_insp2])
+                    assert window.mode_b_join_align_widget.table.rowCount() >= 2
+                    window.mode_b_series_edit.setText("Doctor Zhivago")
+                    window.mode_b_year_edit.setText("1965")
+                    window._queue_mode_b_mkv()
+                    assert len(captured_b) == 2, f"Expected 2 Mode B items (single + join), got {len(captured_b)}"
+                    join_item = captured_b[1]
+                    assert len(join_item.join_source_mkvs) == 2
+                    assert join_item.staging_dir_to_clean is None
+                    assert join_item.temp_work_root is not None
+                    assert join_item.join_track_pairs[1].part_track_ids[1] == 2
+
+                    # Audit regression guards for Join Mode
+                    # 1. Per-row status flags codec mismatch as ERR:
+                    j_insp2.tracks.append(
+                        TrackInfo(3, "audio", "AC3", language="eng", codec_id="A_AC3", audio_channels=6, keep=True)
+                    )
+                    window.load_join_inspections([j_insp1, j_insp2])
+                    audio_combo = window.mode_b_join_align_widget.table.cellWidget(1, 1)
+                    ac3_idx = audio_combo.findData(3)
+                    assert ac3_idx >= 0
+                    audio_combo.setCurrentIndex(ac3_idx)
+                    assert "ERR:" in window.mode_b_join_align_widget.table.item(1, 2).text()
+                    assert "Codec mismatch" in window.mode_b_join_align_widget.table.item(1, 2).text()
+
+                    # 2. Single <-> Join toggle preserves manual Join alignment selection
+                    audio_combo = window.mode_b_join_align_widget.table.cellWidget(1, 1)
+                    audio_combo.setCurrentIndex(0)  # (None — Part 1 only)
+                    assert window.mode_b_join_align_widget.current_pairs()[1].part_track_ids[1] is None
+                    window.mode_b_single_radio.setChecked(True)
+                    window.mode_b_join_radio.setChecked(True)
+                    assert window.mode_b_join_align_widget.current_pairs()[1].part_track_ids[1] is None
+
+                    # 3. Async Single MKV inspection completing while in Join Mode doesn't clobber Join UI
+                    saved_summary = window.mode_b_summary_label.text()
+                    saved_rows = window.mode_b_track_widget.table.rowCount()
+                    window._on_mode_b_inspected(
+                        MkvInspection(
+                            file_path=str(fake_mkv),
+                            duration_ns=120 * 1_000_000_000,
+                            tracks=[TrackInfo(0, "audio", "FLAC", language="jpn", keep=True)],
+                        )
+                    )
+                    assert window.mode_b_summary_label.text() == saved_summary
+                    assert window.mode_b_track_widget.table.rowCount() == saved_rows
+
+                    # 4. Selecting a TV profile in Join Mode keeps library on Movie
+                    assert window._is_movie_library(window.mode_b_library_combo.currentText())
+                    for idx in range(window.mode_b_profile_combo.count()):
+                        p_name = window.mode_b_profile_combo.itemText(idx)
+                        if "Discotek" in p_name or "Anime" in p_name:
+                            window.mode_b_profile_combo.setCurrentText(p_name)
+                            break
+                    assert window._is_movie_library(window.mode_b_library_combo.currentText())
+
+                    # 5. Global Keep Signs & Songs toggle in Join Mode re-triages cleanly
+                    window.keep_signs_cb.setChecked(not window.keep_signs_cb.isChecked())
+                    window.keep_signs_cb.setChecked(not window.keep_signs_cb.isChecked())
+
+                    window.mode_b_single_radio.setChecked(True)
+
                     window._add_compress_files([str(fake_mkv)])
                     window.queue_manager.enqueue_encode_job = lambda j: captured_enc.append(j)
                     window._start_batch_compression()
