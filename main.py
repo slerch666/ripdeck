@@ -244,6 +244,61 @@ def main(argv: list[str] | None = None) -> int:
         assert window.title_extra_names[2] == "Clean Opening"
         assert window.title_extra_names[3] == "Extra 1"
 
+        # Regression guard: Start Extra # auto-detects existing extras (incl. [Compressed]), supports manual override, resets on show change
+        assert window.start_extra_spin is not None
+        assert not window.start_extra_pair_a.isHidden()
+        with tempfile.TemporaryDirectory() as extra_tmp:
+            lib_root = Path(extra_tmp)
+            feat_dir = lib_root / "Series X" / "Featurettes"
+            feat_dir.mkdir(parents=True)
+            (feat_dir / "Extra 1.mkv").write_bytes(b"")
+            (feat_dir / "Extra 10.mkv").write_bytes(b"")
+            (feat_dir / "Extra 11 [Compressed].mkv").write_bytes(b"")
+
+            old_libs = list(window.config.libraries)
+            old_lib_mode = window.library_mode_combo.currentText()
+            try:
+                window.config.libraries = [
+                    {"name": "Anime TV", "kind": "TV", "root_dir": str(lib_root)},
+                    {"name": "Movies", "kind": "Movie", "root_dir": str(lib_root)},
+                ]
+                window._refresh_library_combos()
+                window.library_mode_combo.setCurrentText("Anime TV")
+                assert not window.start_extra_pair_a.isHidden()
+                window._on_disc_scanned("disc:1", "SERIES_X_DISC_2", extra_disc)
+                window.title_checked_ids = {1, 2, 3}
+                window.title_extra_names[1] = "Clean Opening"
+                window.series_edit.setText("Series X")
+                window._auto_suggest_start_extras(force_refresh=True)
+                assert window.start_extra_spin.value() == 12, f"Got {window.start_extra_spin.value()}"
+                assert not window._start_extra_manual
+                assert window.title_extra_names[1] == "Clean Opening"
+                assert window.title_extra_names[2] == "Extra 12", f"Got {window.title_extra_names}"
+                assert window.title_extra_names[3] == "Extra 13", f"Got {window.title_extra_names}"
+
+                window.start_extra_spin.setValue(25)
+                assert window._start_extra_manual
+                assert window.title_extra_names[1] == "Clean Opening"
+                assert window.title_extra_names[2] == "Extra 25", f"Got {window.title_extra_names}"
+                assert window.title_extra_names[3] == "Extra 26", f"Got {window.title_extra_names}"
+
+                window.series_edit.setText("Series Y")
+                window._auto_suggest_start_extras(force_refresh=True)
+                assert not window._start_extra_manual
+                assert window.start_extra_spin.value() == 1, f"Got {window.start_extra_spin.value()}"
+                assert window.title_extra_names[1] == "Clean Opening"
+                assert window.title_extra_names[2] == "Extra 1", f"Got {window.title_extra_names}"
+                assert window.title_extra_names[3] == "Extra 2", f"Got {window.title_extra_names}"
+
+                window.library_mode_combo.setCurrentText("Movies")
+                assert not window.start_extra_pair_a.isHidden()
+            finally:
+                window.config.libraries = old_libs
+                window._refresh_library_combos()
+                window.library_mode_combo.setCurrentText(old_lib_mode)
+                window._start_extra_manual = False
+                window._start_extra_manual_dir = ""
+
         # Regression guard: scan updates OpticalDrive.disc_name and eject clears it
         from makemkv_backend import OpticalDrive
 

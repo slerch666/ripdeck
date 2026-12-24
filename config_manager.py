@@ -624,6 +624,7 @@ class PreRipPreflightResult:
     low_space_warnings: list[str] = field(default_factory=list)
     existing_episodes: list[int] = field(default_factory=list)
     extra_next_numbers: dict[str, int] = field(default_factory=dict)
+    extra_existing_numbers: dict[str, list[int]] = field(default_factory=dict)
     elapsed_s: float = 0.0
 
 
@@ -654,6 +655,7 @@ def run_prerip_preflight(
     disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
     episode_detector: Optional[Callable[[Path, int], tuple[int, list[int]]]] = None,
     extra_detector: Optional[Callable[..., int]] = None,
+    extra_existing_detector: Optional[Callable[[Path, str], list[int]]] = None,
 ) -> PreRipPreflightResult:
     """Execute all pre-rip filesystem probes (safe to run on a background daemon thread)."""
     t0 = time.monotonic()
@@ -708,7 +710,7 @@ def run_prerip_preflight(
             except OSError:
                 res.existing_episodes = []
 
-        if extra_types and extra_detector is not None:
+        if extra_types and (extra_detector is not None or extra_existing_detector is not None):
             seen_types: set[str] = set()
             for etype in extra_types:
                 if etype in seen_types:
@@ -716,8 +718,17 @@ def run_prerip_preflight(
                 seen_types.add(etype)
                 q_max = max(0, int(queued_extra_max_by_type.get(etype, 0) or 0))
                 try:
-                    res.extra_next_numbers[etype] = extra_detector(extras_out_dir, etype, queued_max=q_max)
+                    if extra_existing_detector is not None:
+                        existing_nums = list(extra_existing_detector(extras_out_dir, etype))
+                        res.extra_existing_numbers[etype] = existing_nums
+                        if extra_detector is not None:
+                            res.extra_next_numbers[etype] = extra_detector(extras_out_dir, etype, queued_max=q_max)
+                        else:
+                            res.extra_next_numbers[etype] = max(max(existing_nums, default=0), q_max) + 1
+                    else:
+                        res.extra_next_numbers[etype] = extra_detector(extras_out_dir, etype, queued_max=q_max)
                 except OSError:
+                    res.extra_existing_numbers[etype] = []
                     res.extra_next_numbers[etype] = q_max + 1
 
     res.elapsed_s = time.monotonic() - t0

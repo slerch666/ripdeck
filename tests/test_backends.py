@@ -92,6 +92,7 @@ from mkvmerge_backend import (
     collect_and_rename_outputs,
     combine_splits_with_trim,
     compute_chapter_rows,
+    detect_existing_extra_numbers,
     detect_next_extra_number,
     discard_trimmed_tail_part,
     find_mpls_split_chapters,
@@ -1125,14 +1126,29 @@ class TestMkvmergeBackend(unittest.TestCase):
         self.assertFalse(is_auto_extra_name("Clean Opening"))
         with tempfile.TemporaryDirectory() as tmp:
             show_dir = Path(tmp)
+            self.assertEqual(detect_existing_extra_numbers(show_dir, "Featurettes"), [])
             self.assertEqual(detect_next_extra_number(show_dir, "Featurettes"), 1)
             feat = show_dir / "Featurettes"
             feat.mkdir()
             (feat / "Extra 1.mkv").write_bytes(b"")
-            (feat / "Extra 2.mkv").write_bytes(b"")
+            (feat / "Extra 02.mkv").write_bytes(b"")
+            (feat / "Extra 10 [Compressed].mkv").write_bytes(b"")
+            (feat / "Extra 11 (2).mkv").write_bytes(b"")
+            (feat / "Extra 12_1.mkv").write_bytes(b"")
+            (feat / "Extra 13 - Part 1.mkv").write_bytes(b"")
+            (feat / "Extra 14.mp4").write_bytes(b"")
+            (feat / "._tmp_Extra 99.mkv").write_bytes(b"")
+            (feat / "_animemkv_tmp_Extra 99.mkv").write_bytes(b"")
+            (feat / "_animemkv_enc_tmp_Extra 99.mkv").write_bytes(b"")
+            (feat / "Clean Opening 50.mkv").write_bytes(b"")
+            (feat / "Extra Commentary.mkv").write_bytes(b"")
             (feat / "Clean Opening.mkv").write_bytes(b"")
-            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes"), 3)
-            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes", queued_max=4), 5)
+            self.assertEqual(
+                detect_existing_extra_numbers(show_dir, "Featurettes"),
+                [1, 2, 10, 11, 12, 13, 14],
+            )
+            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes"), 15)
+            self.assertEqual(detect_next_extra_number(show_dir, "Featurettes", queued_max=18), 19)
             self.assertEqual(detect_next_extra_number(show_dir, "Trailers"), 1)
 
     def test_v25_log_filter_libraries_trim_and_placeholders(self) -> None:
@@ -2313,12 +2329,15 @@ class TestMkvmergeBackend(unittest.TestCase):
                 queued_extra_max_by_type={"Featurettes": 0, "Trailers": 2},
                 disk_usage_fn=lambda _p: SimpleNamespace(free=2 * (1024 ** 3)),
                 episode_detector=detect_next_episode_number,
-                extra_detector=detect_next_extra_number,
+                extra_detector=None,
+                extra_existing_detector=detect_existing_extra_numbers,
             )
             self.assertFalse(res.dest_timed_out)
             self.assertIsNotNone(res.dest_status)
             self.assertTrue(res.dest_status.exists and res.dest_status.writable)
             self.assertEqual(res.existing_episodes, [1, 2])
+            self.assertEqual(res.extra_existing_numbers["Featurettes"], [1])
+            self.assertEqual(res.extra_existing_numbers["Trailers"], [])
             self.assertEqual(res.extra_next_numbers["Featurettes"], 2)
             self.assertEqual(res.extra_next_numbers["Trailers"], 3)
             self.assertTrue(any("Staging" in w for w in res.low_space_warnings))

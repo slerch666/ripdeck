@@ -753,6 +753,69 @@ QLabel#dropZoneLabelActive {{
     color: {t["text"]};
     font-weight: 600;
 }}
+QFrame#vSep {{
+    background-color: {t["border"]};
+    min-width: 1px;
+    max-width: 1px;
+    margin: 2px 4px;
+}}
+QFrame#hSep {{
+    background-color: {t["border"]};
+    min-height: 1px;
+    max-height: 1px;
+    margin: 4px 0px;
+}}
+QLabel#clusterTag {{
+    background-color: transparent;
+    color: {t["muted"]};
+    font-size: 11px;
+    font-weight: 700;
+}}
+QToolButton#menuBtn {{
+    background-color: {t["button"]};
+    border: {t["border_width"]} solid {t["border_strong"]};
+    border-radius: 5px;
+    padding: 5px 22px 5px 11px;
+    color: {t["text"]};
+    font-weight: 600;
+}}
+QToolButton#menuBtn:hover {{
+    background-color: {t["button_hover"]};
+    border-color: {accent};
+}}
+QToolButton#menuBtn:pressed {{
+    background-color: {t["button_pressed"]};
+}}
+QToolButton#menuBtn::menu-indicator {{
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 7px;
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid {t["text"]};
+}}
+QMenu {{
+    background-color: {t["surface"]};
+    color: {t["text"]};
+    border: 1px solid {t["border_strong"]};
+    border-radius: 6px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 6px 18px 6px 12px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background-color: {accent};
+    color: {accent_fg};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {t["border"]};
+    margin: 4px 6px;
+}}
 """
 
 

@@ -1592,6 +1592,11 @@ def resolve_movie_output_dir(
 
 
 _AUTO_EXTRA_NAME_RE = re.compile(r"^\s*extra(?:\s+title)?\s+(\d+)\s*$", re.IGNORECASE)
+_EXTRA_VIDEO_EXTS: tuple[str, ...] = (".mkv", ".mp4", ".m4v", ".avi", ".ts")
+_DISK_EXTRA_NAME_RE = re.compile(
+    r"^\s*extra(?:\s+title)?\s+(\d+)(?:\s*(?:\[compressed\]|\(\d+\)|-\s*part\s*\d+|_\d+))*\s*$",
+    re.IGNORECASE,
+)
 
 
 def is_auto_extra_name(name: str) -> bool:
@@ -1600,31 +1605,49 @@ def is_auto_extra_name(name: str) -> bool:
     return not cleaned or bool(_AUTO_EXTRA_NAME_RE.match(cleaned))
 
 
+def detect_existing_extra_numbers(
+    extras_root: str | Path,
+    extra_type: str,
+) -> list[int]:
+    """Return sorted existing auto-numbered Extra indices found in '<extras_root>/<Extra Type>/'."""
+    folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"
+    target_dir = Path(extras_root) / folder
+    found: set[int] = set()
+    try:
+        if target_dir.is_dir():
+            with os.scandir(target_dir) as it:
+                for p in it:
+                    try:
+                        if not p.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    name = p.name
+                    if name.startswith(("._tmp_", "_animemkv_tmp_", "_animemkv_enc_tmp_")):
+                        continue
+                    dot_idx = name.rfind(".")
+                    suffix = name[dot_idx:].lower() if dot_idx > 0 else ""
+                    if suffix not in _EXTRA_VIDEO_EXTS:
+                        continue
+                    stem = name[:dot_idx] if dot_idx > 0 else name
+                    m = _DISK_EXTRA_NAME_RE.match(stem)
+                    if m:
+                        num = int(m.group(1))
+                        if num > 0:
+                            found.add(num)
+    except OSError:
+        pass
+    return sorted(found)
+
+
 def detect_next_extra_number(
     extras_root: str | Path,
     extra_type: str,
     queued_max: int = 0,
 ) -> int:
     """Return the next unused sequential 'Extra N' number for '<extras_root>/<Extra Type>/'."""
-    folder = extra_type if extra_type in PLEX_EXTRA_TYPES else "Other"
-    target_dir = Path(extras_root) / folder
-    max_num = max(0, int(queued_max or 0))
-    try:
-        if target_dir.is_dir():
-            with os.scandir(target_dir) as it:
-                for p in it:
-                    try:
-                        if not p.is_file() or not p.name.lower().endswith(".mkv"):
-                            continue
-                    except OSError:
-                        continue
-                    stem = p.name[:-4]
-                    m = _AUTO_EXTRA_NAME_RE.match(stem)
-                    if m:
-                        max_num = max(max_num, int(m.group(1)))
-    except OSError:
-        pass
-    return max_num + 1
+    existing = detect_existing_extra_numbers(extras_root, extra_type)
+    return max(max(existing, default=0), max(0, int(queued_max or 0))) + 1
 
 
 def format_extra_relative_path(extra_type: str, extra_name: str) -> Path:
