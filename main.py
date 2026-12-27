@@ -415,6 +415,118 @@ def main(argv: list[str] | None = None) -> int:
                 window._queue_mode_a_rip()
                 assert len(captured_batches) == 1, f"Expected 1 queued batch, got {len(captured_batches)}"
 
+                # Regression guard: Inline one-off Manual Audio & Subtitles panel on Tab 1
+                assert not window.manual_audio_sub_cb.isChecked()
+                assert window.manual_rules_body.isHidden()
+                assert window.manual_rules_reset_btn.isHidden()
+                assert window.manual_rules_save_btn.isHidden()
+                orig_custom_count = len(profile_mgr.custom_profiles)
+
+                # Movie + Direct Rip guard: enabling one-off override disables and unchecks Direct Rip
+                window.profile_combo.setCurrentText("Feature Film / Movie")
+                window.library_mode_combo.setCurrentText("Movies")
+                assert window.direct_rip_cb.isEnabled()
+                window.direct_rip_cb.blockSignals(True)
+                window.direct_rip_cb.setChecked(True)
+                window.direct_rip_cb.blockSignals(False)
+                window.manual_audio_sub_cb.setChecked(True)
+                assert not window.manual_rules_body.isHidden()
+                assert not window.manual_rules_reset_btn.isHidden()
+                assert not window.manual_rules_save_btn.isHidden()
+                assert "[One-Off Audio/Subs]" in window.profile_summary_label.text()
+                assert not window.direct_rip_cb.isEnabled()
+                assert not window.direct_rip_cb.isChecked()
+
+                # Switching back to TV + scanning disc with FRE/GER audio & SWE/THA subs populates clickable checkboxes
+                from makemkv_backend import MakeMKVStream
+                from ui_mainwindow import LanguagePickerWidget
+
+                probe_picker = LanguagePickerWidget(allow_none=False, default_code="eng")
+                for ext_code in ("swe", "tha", "ara"):
+                    assert probe_picker.combo.findData(ext_code) >= 0, f"Extended language {ext_code} missing from picker"
+                probe_picker.deleteLater()
+
+                window.profile_combo.setCurrentText("General TV — Dual Audio")
+                assert not window.manual_audio_sub_cb.isChecked(), "Profile switch must reset one-off override"
+                assert window.manual_rules_body.isHidden()
+                window.library_mode_combo.setCurrentText("Anime TV")
+                window._switch_to_drive("disc:0")
+                intl_disc = [
+                    DiscTitle(
+                        title_id=0,
+                        duration_seconds=1440,
+                        duration_str="0:24:00",
+                        size_bytes=1024,
+                        chapter_count=5,
+                        streams={
+                            1: MakeMKVStream(1, stream_type="Audio", lang_code="fra", lang_name="French"),
+                            2: MakeMKVStream(2, stream_type="Audio", lang_code="deu", lang_name="German"),
+                            3: MakeMKVStream(3, stream_type="Subtitles", lang_code="swe", lang_name="Swedish"),
+                            4: MakeMKVStream(4, stream_type="Subtitles", lang_code="tha", lang_name="Thai"),
+                        },
+                    ),
+                ]
+                window._on_disc_scanned("disc:0", "ONE_OFF_DISC_0", intl_disc)
+                window.output_dir_edit.setText(str(fake_lib))
+                window.series_edit.setText("One-Off Show")
+                window.title_checked_ids = {0}
+                window.manual_audio_sub_cb.setChecked(True)
+                assert "fre" in window.manual_audio_picker._checkboxes
+                assert "ger" in window.manual_audio_picker._checkboxes
+                assert "swe" in window.manual_sub_picker._checkboxes
+                assert "tha" in window.manual_sub_picker._checkboxes
+                window.manual_audio_picker.set_state(False, ("fre", "ger"), "ger")
+                window.manual_audio_qual_combo.setCurrentIndex(window.manual_audio_qual_combo.findData("lossy"))
+                window.manual_sub_picker.set_state(False, ("swe", "tha"), "")
+                window.manual_sub_picker.add_and_check_language("ara")
+                assert "ara" in window.manual_sub_picker._checkboxes
+                assert window.manual_sub_picker._checkboxes["ara"].isChecked()
+                eff_prof = window._effective_mode_a_profile()
+                assert eff_prof.audio_mode == "custom_langs"
+                assert eff_prof.audio_keep_languages == ("fre", "ger")
+                assert eff_prof.audio_default_lang == "ger"
+                assert eff_prof.audio_quality == "lossy"
+                assert eff_prof.subtitle_mode == "custom_langs"
+                assert eff_prof.subtitle_keep_languages == ("swe", "tha", "ara")
+                assert eff_prof.subtitle_default_lang == ""
+                assert eff_prof.pause_on_drift is True
+                assert "(No Default)" in window.profile_summary_label.text()
+                assert len(profile_mgr.custom_profiles) == orig_custom_count
+
+                # Multi-drive isolation: disc:0 keeps override, disc:1 stays clean, switching back restores disc:0
+                window._on_disc_scanned("disc:1", "OTHER_DISC_1", tv_disc)
+                window._switch_to_drive("disc:1")
+                assert not window.manual_audio_sub_cb.isChecked()
+                assert window.manual_rules_body.isHidden()
+                window._switch_to_drive("disc:0")
+                assert window.manual_audio_sub_cb.isChecked()
+                assert not window.manual_rules_body.isHidden()
+                assert window._effective_mode_a_profile().audio_keep_languages == ("fre", "ger")
+                assert window._effective_mode_a_profile().subtitle_keep_languages == ("swe", "tha", "ara")
+                assert window._effective_mode_a_profile().subtitle_default_lang == ""
+
+                # Enqueue Mode A with override active -> DiscRipBatch receives overridden multi-language profile
+                captured_one_off = []
+                window.queue_manager.enqueue_disc_batch = lambda b: captured_one_off.append(b)
+                window.series_edit.setText("One-Off Show")
+                window.output_dir_edit.setText(str(fake_lib))
+                window.title_checked_ids = {0}
+                window._queue_mode_a_rip()
+                assert len(captured_one_off) == 1, f"Expected 1 one-off batch, got {len(captured_one_off)}"
+                assert captured_one_off[0].profile.audio_mode == "custom_langs"
+                assert captured_one_off[0].profile.audio_keep_languages == ("fre", "ger")
+                assert captured_one_off[0].profile.audio_default_lang == "ger"
+                assert captured_one_off[0].profile.audio_quality == "lossy"
+                assert captured_one_off[0].profile.subtitle_keep_languages == ("swe", "tha", "ara")
+                assert captured_one_off[0].profile.subtitle_default_lang == ""
+                assert captured_one_off[0].profile.pause_on_drift is True
+                assert "(One-Off)" in captured_one_off[0].profile.name
+
+                # Re-scanning the same disc resets/collapses the override
+                window._on_disc_scanned("disc:0", "RESCANNED_DISC_0", tv_disc)
+                assert not window.manual_audio_sub_cb.isChecked()
+                assert window.manual_rules_body.isHidden()
+
                 # Regression guard: _queue_mode_b_mkv & _start_batch_compression enqueue cleanly without TypeError
                 fake_mkv = smoke_root / "sample_mode_b.mkv"
                 fake_mkv.write_bytes(b"mkv")

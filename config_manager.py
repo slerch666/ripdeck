@@ -185,6 +185,31 @@ def resolve_language_input(raw: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def normalize_language_code(raw: str) -> str:
+    """Normalize any display name, ISO-639-1, or ISO-639-2/T/B code to canonical ISO-639-2/B."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return "und"
+    resolved = resolve_language_input(cleaned)
+    if resolved:
+        return resolved[1]
+    return cleaned
+
+
+def extended_catalog_languages() -> list[tuple[str, str]]:
+    """Return (Display Name, ISO-639-2) for catalog languages not in COMMON_LANGUAGES, Undetermined last."""
+    common_codes = {code for _, code in COMMON_LANGUAGES}
+    extras = [
+        (name, code)
+        for name, code, _aliases in ISO_639_2_CATALOG
+        if code not in common_codes and code != "und"
+    ]
+    extras.sort(key=lambda pair: pair[0].lower())
+    if "und" not in common_codes:
+        extras.append(("Undetermined", "und"))
+    return extras
+
+
 def language_display_name(iso_code: str) -> str:
     """Return user-friendly language name for an ISO-639-2 code (or uppercase code if custom)."""
     cleaned = (iso_code or "").strip().lower()
@@ -283,6 +308,11 @@ class PublisherProfile:
     include_closed_captions: bool = False
     default_library: str = ""
     examples: str = ""
+    audio_keep_languages: tuple[str, ...] = ()
+    audio_default_lang: Optional[str] = None
+    subtitle_keep_languages: tuple[str, ...] = ()
+    subtitle_default_lang: Optional[str] = None
+    include_forced_subs: bool = True
 
     def summary_text(self) -> str:
         """Return a concise plain-English summary of what this profile keeps, drops, and pauses on."""
@@ -295,27 +325,68 @@ class PublisherProfile:
         qual = "lossless" if self.audio_quality == "lossless" else "smaller lossy"
         p_lang = self.audio_primary_lang.upper()
         s_lang = self.audio_secondary_lang.upper() if self.audio_secondary_lang else ""
-        if self.audio_mode == "dual" and s_lang:
+        if self.audio_mode == "custom_langs":
+            aud_langs = [c.upper() for c in self.audio_keep_languages if c]
+            if not aud_langs:
+                audio_desc = f"None ({qual})"
+            elif self.audio_default_lang == "":
+                audio_desc = f"{', '.join(aud_langs)} (No Default, {qual})"
+            else:
+                def_code = (self.audio_default_lang or aud_langs[0]).upper()
+                parts = [f"{c} (Default)" if c == def_code else c for c in aud_langs]
+                audio_desc = f"{', '.join(parts)} ({qual})"
+        elif self.audio_mode == "dual" and s_lang:
             audio_desc = f"{p_lang} (Default) + {s_lang} ({qual})"
         elif self.audio_mode == "all_non_commentary":
-            audio_desc = f"All non-commentary ({p_lang} Default, {qual})"
+            if self.audio_default_lang == "":
+                audio_desc = f"All non-commentary (No Default, {qual})"
+            else:
+                def_code = (self.audio_default_lang or self.audio_primary_lang).upper()
+                audio_desc = f"All non-commentary ({def_code} Default, {qual})"
         else:
             audio_desc = f"{p_lang} only ({qual})"
 
         sub_p = self.subtitle_primary_lang.upper()
         sub_s = self.subtitle_secondary_lang.upper() if self.subtitle_secondary_lang else ""
-        sub_map = {
-            "anime_subbed": f"{sub_p} Full (Default) + Signs (Forced)",
-            "anime_dubbed": f"{sub_p} Signs (Default+Forced)",
-            "sentai_three_stream": f"{sub_p} [Signs, Full, {'Keep CC' if self.include_closed_captions else 'Drop CC'}]",
-            "movie_standard": f"{sub_p} Forced & Full" + (f" + All {sub_s} (non-forced)" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
-            "cc_only": f"{sub_p} CC / SDH Only (best effort)",
-            "keep_all_matching": f"All {sub_p}" + (f"+{sub_s}" if (self.keep_secondary_subs_non_forced and sub_s) else "") + " (non-forced)",
-            "keep_all": f"All Languages (Non-Forced; {sub_p} Default)" if sub_p else "All Languages (Non-Forced)",
-        }
-        sub_desc = sub_map.get(self.subtitle_mode, self.subtitle_mode)
-        if self.include_closed_captions and self.subtitle_mode not in ("sentai_three_stream", "cc_only", "keep_all_matching", "keep_all"):
-            sub_desc += " + CC (best effort)"
+        if self.subtitle_mode == "custom_langs":
+            if self.subtitle_keep_languages == ("*",):
+                def_note = "No Default" if not self.subtitle_default_lang else f"{self.subtitle_default_lang.upper()} Default"
+                sub_desc = f"All Languages ({def_note})"
+                if self.include_forced_subs:
+                    sub_desc += " + Forced"
+                if self.include_closed_captions:
+                    sub_desc += " + CC"
+            elif not self.subtitle_keep_languages:
+                sub_desc = "None (No Subtitles)"
+            else:
+                sub_langs = [c.upper() for c in self.subtitle_keep_languages if c]
+                if not self.subtitle_default_lang:
+                    sub_desc = f"{', '.join(sub_langs)} (No Default)"
+                else:
+                    def_sub = self.subtitle_default_lang.upper()
+                    parts = [f"{c} (Default)" if c == def_sub else c for c in sub_langs]
+                    sub_desc = ", ".join(parts)
+                if self.include_forced_subs:
+                    sub_desc += " + Forced"
+                if self.include_closed_captions:
+                    sub_desc += " + CC"
+        else:
+            if self.subtitle_mode == "keep_all" and self.subtitle_default_lang == "":
+                keep_all_desc = "All Languages (Non-Forced, No Default)"
+            else:
+                keep_all_desc = f"All Languages (Non-Forced; {sub_p} Default)" if sub_p else "All Languages (Non-Forced)"
+            sub_map = {
+                "anime_subbed": f"{sub_p} Full (Default) + Signs (Forced)",
+                "anime_dubbed": f"{sub_p} Signs (Default+Forced)",
+                "sentai_three_stream": f"{sub_p} [Signs, Full, {'Keep CC' if self.include_closed_captions else 'Drop CC'}]",
+                "movie_standard": f"{sub_p} Forced & Full" + (f" + All {sub_s} (non-forced)" if (self.keep_secondary_subs_non_forced and sub_s) else ""),
+                "cc_only": f"{sub_p} CC / SDH Only (best effort)",
+                "keep_all_matching": f"All {sub_p}" + (f"+{sub_s}" if (self.keep_secondary_subs_non_forced and sub_s) else "") + " (non-forced)",
+                "keep_all": keep_all_desc,
+            }
+            sub_desc = sub_map.get(self.subtitle_mode, self.subtitle_mode)
+            if self.include_closed_captions and self.subtitle_mode not in ("sentai_three_stream", "cc_only", "keep_all_matching", "keep_all"):
+                sub_desc += " + CC (best effort)"
 
         if self.always_manual_review:
             rev_desc = "Always pause for review"
@@ -338,6 +409,36 @@ class PublisherProfile:
 
     @classmethod
     def from_dict(cls, raw: dict, built_in: bool = False) -> "PublisherProfile":
+        raw_aud_keep = raw.get("audio_keep_languages") or ()
+        aud_keep = tuple(
+            dict.fromkeys(
+                "*" if str(x).strip() == "*" else normalize_language_code(str(x))
+                for x in raw_aud_keep
+                if str(x).strip()
+            )
+        )
+        raw_sub_keep = raw.get("subtitle_keep_languages") or ()
+        sub_keep = tuple(
+            dict.fromkeys(
+                "*" if str(x).strip() == "*" else normalize_language_code(str(x))
+                for x in raw_sub_keep
+                if str(x).strip()
+            )
+        )
+        raw_aud_def = raw.get("audio_default_lang", None)
+        if raw_aud_def is None:
+            aud_def: Optional[str] = None
+        else:
+            aud_def_s = str(raw_aud_def).strip()
+            aud_def = "" if not aud_def_s else normalize_language_code(aud_def_s)
+
+        raw_sub_def = raw.get("subtitle_default_lang", None)
+        if raw_sub_def is None:
+            sub_def: Optional[str] = None
+        else:
+            sub_def_s = str(raw_sub_def).strip()
+            sub_def = "" if not sub_def_s else normalize_language_code(sub_def_s)
+
         return cls(
             name=str(raw.get("name", "Custom Profile")).strip() or "Custom Profile",
             description=str(raw.get("description", "")).strip(),
@@ -358,6 +459,175 @@ class PublisherProfile:
             include_closed_captions=bool(raw.get("include_closed_captions", False)),
             default_library=str(raw.get("default_library", "")).strip(),
             examples=str(raw.get("examples", "")).strip(),
+            audio_keep_languages=aud_keep,
+            audio_default_lang=aud_def,
+            subtitle_keep_languages=sub_keep,
+            subtitle_default_lang=sub_def,
+            include_forced_subs=bool(raw.get("include_forced_subs", True)),
+        )
+
+
+@dataclass(frozen=True)
+class ManualAudioSubOverride:
+    """One-off per-disc multi-language audio & subtitle overrides for Tab 1 (never persisted to disk)."""
+
+    audio_keep_all: bool = False
+    audio_languages: tuple[str, ...] = ("jpn",)
+    audio_default_lang: str = "__auto__"  # "__auto__" | "" (none) | ISO code
+    audio_quality: str = "lossless"
+    exclude_commentary: bool = True
+    subtitle_keep_all: bool = False
+    subtitle_languages: tuple[str, ...] = ("eng",)
+    subtitle_default_lang: str = ""  # "" (none / off by default) | ISO code
+    include_forced_subs: bool = True
+    include_closed_captions: bool = False
+
+    @classmethod
+    def from_profile(cls, profile: PublisherProfile) -> "ManualAudioSubOverride":
+        # Audio
+        if profile.audio_mode == "all_non_commentary":
+            aud_keep_all = True
+            aud_langs: tuple[str, ...] = ()
+            if profile.audio_default_lang == "":
+                aud_default = ""
+            elif profile.audio_default_lang:
+                aud_default = normalize_language_code(profile.audio_default_lang)
+            elif profile.audio_primary_lang:
+                aud_default = normalize_language_code(profile.audio_primary_lang)
+            else:
+                aud_default = "__auto__"
+        elif profile.audio_mode == "custom_langs":
+            aud_keep_all = False
+            aud_langs = tuple(
+                dict.fromkeys(
+                    normalize_language_code(c) for c in profile.audio_keep_languages if c and c != "*"
+                )
+            )
+            if profile.audio_default_lang is None:
+                aud_default = "__auto__"
+            elif profile.audio_default_lang == "":
+                aud_default = ""
+            else:
+                aud_default = normalize_language_code(profile.audio_default_lang)
+        else:
+            aud_keep_all = False
+            ordered_aud: list[str] = []
+            if profile.audio_primary_lang:
+                ordered_aud.append(normalize_language_code(profile.audio_primary_lang))
+            if profile.audio_mode == "dual" and profile.audio_secondary_lang:
+                sec = normalize_language_code(profile.audio_secondary_lang)
+                if sec not in ordered_aud:
+                    ordered_aud.append(sec)
+            aud_langs = tuple(ordered_aud)
+            aud_default = normalize_language_code(profile.audio_primary_lang) if profile.audio_primary_lang else "__auto__"
+
+        # Subtitles
+        if profile.subtitle_mode == "keep_all":
+            sub_keep_all = True
+            sub_langs: tuple[str, ...] = ()
+            if profile.subtitle_default_lang == "":
+                sub_default = ""
+            elif profile.subtitle_default_lang:
+                sub_default = normalize_language_code(profile.subtitle_default_lang)
+            elif profile.subtitle_primary_lang:
+                sub_default = normalize_language_code(profile.subtitle_primary_lang)
+            else:
+                sub_default = ""
+            inc_forced = False
+        elif profile.subtitle_mode == "custom_langs":
+            if profile.subtitle_keep_languages == ("*",):
+                sub_keep_all = True
+                sub_langs = ()
+            else:
+                sub_keep_all = False
+                sub_langs = tuple(
+                    dict.fromkeys(
+                        normalize_language_code(c) for c in profile.subtitle_keep_languages if c and c != "*"
+                    )
+                )
+            sub_default = "" if not profile.subtitle_default_lang else normalize_language_code(profile.subtitle_default_lang)
+            inc_forced = bool(profile.include_forced_subs)
+        else:
+            sub_keep_all = False
+            ordered_sub: list[str] = []
+            if profile.subtitle_primary_lang:
+                ordered_sub.append(normalize_language_code(profile.subtitle_primary_lang))
+            if profile.keep_secondary_subs_non_forced and profile.subtitle_secondary_lang:
+                sec_sub = normalize_language_code(profile.subtitle_secondary_lang)
+                if sec_sub not in ordered_sub:
+                    ordered_sub.append(sec_sub)
+            sub_langs = tuple(ordered_sub)
+            sub_default = normalize_language_code(profile.subtitle_primary_lang) if profile.subtitle_primary_lang else ""
+            inc_forced = profile.subtitle_mode not in ("keep_all_matching", "keep_all")
+
+        return cls(
+            audio_keep_all=aud_keep_all,
+            audio_languages=aud_langs,
+            audio_default_lang=aud_default,
+            audio_quality=profile.audio_quality,
+            exclude_commentary=bool(profile.exclude_commentary),
+            subtitle_keep_all=sub_keep_all,
+            subtitle_languages=sub_langs,
+            subtitle_default_lang=sub_default,
+            include_forced_subs=inc_forced,
+            include_closed_captions=bool(profile.include_closed_captions),
+        )
+
+    def apply_to_profile(self, base: PublisherProfile) -> PublisherProfile:
+        aud_langs = tuple(
+            dict.fromkeys(normalize_language_code(c) for c in self.audio_languages if str(c).strip())
+        )
+        sub_langs = tuple(
+            dict.fromkeys(normalize_language_code(c) for c in self.subtitle_languages if str(c).strip())
+        )
+        if self.audio_default_lang == "__auto__":
+            aud_default: Optional[str] = None
+        elif self.audio_default_lang == "":
+            aud_default = ""
+        else:
+            aud_default = normalize_language_code(self.audio_default_lang)
+
+        if self.audio_keep_all:
+            audio_mode = "all_non_commentary"
+            audio_keep_languages: tuple[str, ...] = ()
+            audio_primary = aud_default if aud_default else (base.audio_primary_lang or "jpn")
+            audio_secondary = ""
+        else:
+            audio_mode = "custom_langs"
+            audio_keep_languages = aud_langs
+            audio_primary = aud_default if aud_default else (aud_langs[0] if aud_langs else (base.audio_primary_lang or "jpn"))
+            audio_secondary = aud_langs[1] if len(aud_langs) > 1 else ""
+
+        sub_default = "" if not self.subtitle_default_lang else normalize_language_code(self.subtitle_default_lang)
+        sub_primary = sub_default or (sub_langs[0] if sub_langs else "")
+        sub_secondary = sub_langs[1] if len(sub_langs) > 1 else ""
+
+        eff_name = base.name if base.name.endswith(" (One-Off)") else f"{base.name} (One-Off)"
+        return PublisherProfile(
+            name=eff_name,
+            description=base.description,
+            examples=base.examples,
+            built_in=base.built_in,
+            title_strategy=base.title_strategy,
+            audio_mode=audio_mode,
+            audio_primary_lang=audio_primary,
+            audio_secondary_lang=audio_secondary,
+            audio_quality=self.audio_quality or base.audio_quality,
+            exclude_commentary=bool(self.exclude_commentary),
+            subtitle_primary_lang=sub_primary,
+            subtitle_secondary_lang=sub_secondary,
+            subtitle_mode="custom_langs",
+            keep_secondary_subs_non_forced=len(sub_langs) > 1,
+            pause_chapters_for_mega=bool(base.pause_chapters_for_mega),
+            pause_on_drift=True,
+            always_manual_review=bool(base.always_manual_review),
+            include_closed_captions=bool(self.include_closed_captions),
+            default_library=base.default_library,
+            audio_keep_languages=audio_keep_languages,
+            audio_default_lang=aud_default,
+            subtitle_keep_languages=("*",) if self.subtitle_keep_all else sub_langs,
+            subtitle_default_lang=sub_default,
+            include_forced_subs=bool(self.include_forced_subs),
         )
 
 
@@ -845,6 +1115,11 @@ class ProfileManager:
             include_closed_captions=profile.include_closed_captions,
             default_library=profile.default_library.strip(),
             examples=profile.examples.strip(),
+            audio_keep_languages=tuple(profile.audio_keep_languages),
+            audio_default_lang=profile.audio_default_lang,
+            subtitle_keep_languages=tuple(profile.subtitle_keep_languages),
+            subtitle_default_lang=profile.subtitle_default_lang,
+            include_forced_subs=bool(profile.include_forced_subs),
         )
         self.custom_profiles[clean_name] = stored
         self.save()

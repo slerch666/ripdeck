@@ -14,7 +14,7 @@ import threading
 from typing import Callable, Optional
 import xml.etree.ElementTree as ET
 
-from config_manager import PLEX_EXTRA_TYPES, PublisherProfile, find_mkvextract_path
+from config_manager import PLEX_EXTRA_TYPES, PublisherProfile, find_mkvextract_path, normalize_language_code
 from makemkv_backend import terminate_process_tree
 
 
@@ -219,24 +219,7 @@ def _extract_stat_value(props: dict, base_key: str) -> Optional[int]:
 
 
 def _norm_lang(lang: str) -> str:
-    code = (lang or "und").strip().lower()
-    aliases = {
-        "jp": "jpn",
-        "ja": "jpn",
-        "en": "eng",
-        "es": "spa",
-        "fr": "fre",
-        "fra": "fre",
-        "de": "ger",
-        "deu": "ger",
-        "it": "ita",
-        "pt": "por",
-        "ko": "kor",
-        "zh": "chi",
-        "zho": "chi",
-        "ru": "rus",
-    }
-    return aliases.get(code, code or "und")
+    return normalize_language_code(lang)
 
 
 def _opt_int(val: object) -> Optional[int]:
@@ -589,8 +572,12 @@ def triage_tracks(
         drift_reasons.append("Commentary/cast/staff audio track hint detected — verify audio selection.")
 
     if profile.audio_mode == "all_non_commentary":
-        p_cands = [t for t in audio_pool if t.language == p_lang]
-        default_audio = _pick_by_quality(p_cands, profile.audio_quality) or (audio_pool[0] if audio_pool else None)
+        if profile.audio_default_lang == "":
+            default_audio = None
+        else:
+            target_def = normalize_language_code(profile.audio_default_lang) if profile.audio_default_lang else p_lang
+            p_cands = [t for t in audio_pool if t.language == target_def]
+            default_audio = _pick_by_quality(p_cands, profile.audio_quality) or (audio_pool[0] if audio_pool else None)
         if not audio_pool:
             drift_reasons.append("No audio track found.")
         for idx, at in enumerate(audio_tracks):
@@ -604,6 +591,62 @@ def triage_tracks(
                 at.keep = False
                 at.default_track = False
                 at.role_label = "Commentary (Dropped)"
+                at.order_priority = 50 + idx
+
+    elif profile.audio_mode == "custom_langs":
+        allowed = tuple(
+            dict.fromkeys(normalize_language_code(c) for c in profile.audio_keep_languages if c and c != "*")
+        )
+        chosen_by_id: dict[int, tuple[int, TrackInfo]] = {}
+        chosen_ordered: list[TrackInfo] = []
+        if not allowed:
+            drift_reasons.append("No audio languages selected — verify audio selection.")
+        for order_idx, lang in enumerate(allowed):
+            cands = [t for t in audio_pool if _norm_lang(t.language) == lang]
+            if not cands:
+                if not is_extra:
+                    drift_reasons.append(f"Requested {lang.upper()} audio track not found on disc.")
+                continue
+            preferred = [
+                t for t in cands
+                if (_is_lossless_audio(t) if profile.audio_quality == "lossless" else not _is_lossless_audio(t))
+            ]
+            if len(preferred) > 1:
+                drift_reasons.append(
+                    f"Found {len(preferred)} {lang.upper()} {profile.audio_quality} audio tracks — verify which is main vs commentary."
+                )
+            picked = _pick_by_quality(cands, profile.audio_quality)
+            if picked is not None and picked.track_id not in chosen_by_id:
+                chosen_by_id[picked.track_id] = (order_idx, picked)
+                chosen_ordered.append(picked)
+
+        if profile.audio_default_lang == "":
+            default_audio = None
+        elif profile.audio_default_lang:
+            target_def = normalize_language_code(profile.audio_default_lang)
+            default_audio = next((t for t in chosen_ordered if _norm_lang(t.language) == target_def), None)
+            if default_audio is None and chosen_ordered:
+                default_audio = chosen_ordered[0]
+        else:
+            default_audio = chosen_ordered[0] if chosen_ordered else None
+
+        for idx, at in enumerate(audio_tracks):
+            if at.track_id in chosen_by_id:
+                order_idx, _ = chosen_by_id[at.track_id]
+                is_def = default_audio is not None and at.track_id == default_audio.track_id
+                qual_tag = " Lossless" if _is_lossless_audio(at) else ""
+                at.keep = True
+                at.default_track = is_def
+                at.role_label = (
+                    f"Main Audio ({at.language.upper()}{qual_tag})"
+                    if is_def
+                    else f"Audio ({at.language.upper()}{qual_tag})"
+                )
+                at.order_priority = 0 if is_def else (1 + order_idx)
+            else:
+                at.keep = False
+                at.default_track = False
+                at.role_label = "Commentary (Dropped)" if _has_commentary_hint(at) else f"Audio ({at.language.upper()})"
                 at.order_priority = 50 + idx
 
     elif profile.audio_mode == "dual":
@@ -691,7 +734,89 @@ def triage_tracks(
     sub_p = (profile.subtitle_primary_lang or "eng").lower()
     sub_s = (profile.subtitle_secondary_lang or "").lower()
 
-    if profile.subtitle_mode == "movie_standard":
+    if profile.subtitle_mode == "custom_langs":
+        keep_all_langs = profile.subtitle_keep_languages == ("*",)
+        allowed_subs = () if keep_all_langs else tuple(
+            dict.fromkeys(normalize_language_code(c) for c in profile.subtitle_keep_languages if c and c != "*")
+        )
+        sub_default = "" if not profile.subtitle_default_lang else normalize_language_code(profile.subtitle_default_lang)
+        keep_forced = bool(profile.include_forced_subs)
+        keep_cc = bool(profile.include_closed_captions)
+        lang_rank_map = {code: i for i, code in enumerate(allowed_subs)}
+
+        kept_subs: list[tuple[int, TrackInfo]] = []
+        kept_by_lang: dict[str, int] = {}
+        for src_idx, st in enumerate(sub_tracks):
+            st_lang = _norm_lang(st.language)
+            st.keep = False
+            st.default_track = False
+            st.forced_track = False
+            if not keep_all_langs and st_lang not in lang_rank_map:
+                st.role_label = f"Sub ({st.language.upper()})"
+                st.order_priority = 90 + src_idx
+                continue
+            if _is_source_forced_subtitle(st):
+                if keep_forced:
+                    st.keep = True
+                    st.forced_track = True
+                    st.role_label = f"{st.language.upper()} Forced"
+                    st.order_priority = 20 + src_idx
+                    kept_subs.append((src_idx, st))
+                    kept_by_lang[st_lang] = kept_by_lang.get(st_lang, 0) + 1
+                else:
+                    st.role_label = f"Forced Sub (Excluded — {st.language.upper()})"
+                    st.order_priority = 95 + src_idx
+                continue
+            if _is_cc_or_sdh_track(st):
+                if keep_cc:
+                    st.keep = True
+                    st.role_label = f"{st.language.upper()} CC / SDH"
+                    st.order_priority = 25 + src_idx
+                    kept_subs.append((src_idx, st))
+                    kept_by_lang[st_lang] = kept_by_lang.get(st_lang, 0) + 1
+                else:
+                    st.role_label = f"{st.language.upper()} CC (Dropped)"
+                    st.order_priority = 94 + src_idx
+                continue
+            st.keep = True
+            st.role_label = f"{st.language.upper()} Subtitles"
+            st.order_priority = 15 + src_idx
+            kept_subs.append((src_idx, st))
+            kept_by_lang[st_lang] = kept_by_lang.get(st_lang, 0) + 1
+
+        default_sub_track: Optional[TrackInfo] = None
+        if sub_default:
+            default_sub_track = next(
+                (st for _, st in kept_subs if _norm_lang(st.language) == sub_default and not st.forced_track and not _is_cc_or_sdh_track(st)),
+                None,
+            )
+            if default_sub_track is None:
+                default_sub_track = next((st for _, st in kept_subs if _norm_lang(st.language) == sub_default), None)
+            if default_sub_track is not None:
+                default_sub_track.default_track = True
+                default_sub_track.role_label = f"{default_sub_track.role_label} (Default)"
+
+        ordered_kept = sorted(
+            kept_subs,
+            key=lambda pair: (
+                0 if (default_sub_track is not None and pair[1].track_id == default_sub_track.track_id) else 1,
+                0 if keep_all_langs else lang_rank_map.get(_norm_lang(pair[1].language), 99),
+                pair[0],
+            ),
+        )
+        for rank_idx, (_, st) in enumerate(ordered_kept):
+            st.order_priority = 10 + rank_idx
+
+        if not is_extra:
+            if keep_all_langs:
+                if sub_tracks and not kept_subs:
+                    drift_reasons.append("No matching subtitle tracks kept.")
+            elif allowed_subs:
+                for lang in allowed_subs:
+                    if kept_by_lang.get(lang, 0) == 0:
+                        drift_reasons.append(f"Requested {lang.upper()} subtitle track not found on disc.")
+
+    elif profile.subtitle_mode == "movie_standard":
         prim_subs = [t for t in sub_tracks if t.language == sub_p]
         sec_subs = [t for t in sub_tracks if profile.keep_secondary_subs_non_forced and sub_s and t.language == sub_s and t.language != sub_p]
 
@@ -810,6 +935,9 @@ def triage_tracks(
                 return 1
             return 2
 
+        sub_def = "" if profile.subtitle_default_lang == "" else (
+            normalize_language_code(profile.subtitle_default_lang) if profile.subtitle_default_lang else sub_p
+        )
         ordered_non_forced = sorted(
             enumerate(non_forced),
             key=lambda pair: (_lang_rank(pair[1]), pair[0]),
@@ -818,7 +946,7 @@ def triage_tracks(
         for out_idx, (_, st) in enumerate(ordered_non_forced):
             st.keep = True
             st.forced_track = False
-            is_def = (not default_assigned) and bool(sub_p) and st.language == sub_p
+            is_def = (not default_assigned) and bool(sub_def) and st.language == sub_def
             if is_def:
                 default_assigned = True
             st.default_track = is_def

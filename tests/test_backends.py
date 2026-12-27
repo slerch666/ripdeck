@@ -19,6 +19,7 @@ from config_manager import (
     AppConfig,
     ConfigManager,
     LibraryDestination,
+    ManualAudioSubOverride,
     ProfileManager,
     PublisherProfile,
     available_tv_providers,
@@ -87,6 +88,7 @@ from mkvmerge_backend import (
     build_mkvmerge_join_cmd,
     build_track_override_template,
     cleanup_temp_parts,
+    _norm_lang,
     collect_and_rename_extra_output,
     collect_and_rename_movie_output,
     collect_and_rename_outputs,
@@ -2805,6 +2807,248 @@ class TestMultiPartJoin(unittest.TestCase):
             self.assertTrue(str(seen_chapters_paths[0]).startswith(str(work_dir)))
             self.assertEqual(list(work_dir.iterdir()), [])
             self.assertTrue(p1.is_file() and p2.is_file())
+
+
+class ManualAudioSubOverrideTests(unittest.TestCase):
+    def test_from_profile_and_apply_preserves_base_and_forces_drift_pause(self) -> None:
+        base = PublisherProfile(
+            name="Unattended Anime",
+            description="Base desc",
+            examples="Test",
+            built_in=False,
+            title_strategy="mega_preferred",
+            audio_mode="primary_only",
+            audio_primary_lang="jpn",
+            audio_secondary_lang="",
+            audio_quality="lossless",
+            exclude_commentary=True,
+            subtitle_primary_lang="eng",
+            subtitle_secondary_lang="",
+            subtitle_mode="anime_subbed",
+            keep_secondary_subs_non_forced=False,
+            pause_chapters_for_mega=True,
+            pause_on_drift=False,
+            always_manual_review=False,
+            include_closed_captions=False,
+            default_library="Anime TV",
+        )
+        roundtrip = ManualAudioSubOverride.from_profile(base)
+        self.assertFalse(roundtrip.audio_keep_all)
+        self.assertEqual(roundtrip.audio_languages, ("jpn",))
+        self.assertEqual(roundtrip.audio_default_lang, "jpn")
+        self.assertEqual(roundtrip.subtitle_languages, ("eng",))
+        self.assertEqual(roundtrip.subtitle_default_lang, "eng")
+        self.assertTrue(roundtrip.include_forced_subs)
+
+        override = ManualAudioSubOverride(
+            audio_keep_all=False,
+            audio_languages=("fra", "ENG", "jpn"),
+            audio_default_lang="fra",
+            audio_quality="lossy",
+            exclude_commentary=False,
+            subtitle_keep_all=False,
+            subtitle_languages=("sv", "tha", "ara"),
+            subtitle_default_lang="",  # off by default
+            include_forced_subs=True,
+            include_closed_captions=True,
+        )
+        eff = override.apply_to_profile(base)
+
+        # Base remains immutable
+        self.assertEqual(base.audio_primary_lang, "jpn")
+        self.assertFalse(base.pause_on_drift)
+        self.assertFalse(base.include_closed_captions)
+
+        # Non-audio/sub fields preserved; name tagged; drift pause forced on
+        self.assertEqual(eff.name, "Unattended Anime (One-Off)")
+        self.assertEqual(eff.title_strategy, "mega_preferred")
+        self.assertEqual(eff.default_library, "Anime TV")
+        self.assertTrue(eff.pause_chapters_for_mega)
+        self.assertTrue(eff.pause_on_drift)
+        self.assertFalse(eff.always_manual_review)
+
+        # Normalized multi-language audio/sub fields
+        self.assertEqual(eff.audio_mode, "custom_langs")
+        self.assertEqual(eff.audio_keep_languages, ("fre", "eng", "jpn"))
+        self.assertEqual(eff.audio_default_lang, "fre")
+        self.assertEqual(eff.audio_quality, "lossy")
+        self.assertFalse(eff.exclude_commentary)
+        self.assertEqual(eff.subtitle_mode, "custom_langs")
+        self.assertEqual(eff.subtitle_keep_languages, ("swe", "tha", "ara"))
+        self.assertEqual(eff.subtitle_default_lang, "")
+        self.assertTrue(eff.include_forced_subs)
+        self.assertTrue(eff.include_closed_captions)
+        self.assertIn("(No Default)", eff.summary_text())
+        self.assertIn("FRE (Default)", eff.summary_text())
+
+        # Idempotent suffix when applied again
+        eff2 = override.apply_to_profile(eff)
+        self.assertEqual(eff2.name, "Unattended Anime (One-Off)")
+
+    def test_multi_language_audio_default_and_no_default(self) -> None:
+        base = get_profile("General TV — Dual Audio")
+        tracks = [
+            TrackInfo(0, "video", "AVC", language="und", keep=True),
+            TrackInfo(1, "audio", "FLAC", language="eng", keep=True),
+            TrackInfo(2, "audio", "FLAC", language="jpn", keep=True),
+            TrackInfo(3, "audio", "AC3", language="fre", keep=True),
+            TrackInfo(4, "audio", "AC3", language="ger", keep=True),
+        ]
+        ov_fre_def = ManualAudioSubOverride(
+            audio_keep_all=False,
+            audio_languages=("eng", "jpn", "fre"),
+            audio_default_lang="fre",
+            audio_quality="lossless",
+            subtitle_keep_all=False,
+            subtitle_languages=(),
+            subtitle_default_lang="",
+        )
+        res = triage_tracks(tracks, profile=ov_fre_def.apply_to_profile(base), keep_signs_and_songs=True)
+        by_id = {t.track_id: t for t in res.tracks}
+        self.assertTrue(by_id[1].keep and not by_id[1].default_track)
+        self.assertTrue(by_id[2].keep and not by_id[2].default_track)
+        self.assertTrue(by_id[3].keep and by_id[3].default_track)
+        self.assertFalse(by_id[4].keep)
+        # Zero subtitle languages requested -> no subtitle drift
+        self.assertFalse(res.drift_detected, msg=str(res.drift_reasons))
+
+        ov_no_def = ManualAudioSubOverride(
+            audio_keep_all=False,
+            audio_languages=("eng", "jpn"),
+            audio_default_lang="",
+            audio_quality="lossless",
+            subtitle_keep_all=False,
+            subtitle_languages=(),
+            subtitle_default_lang="",
+        )
+        res_nd = triage_tracks(tracks, profile=ov_no_def.apply_to_profile(base), keep_signs_and_songs=True)
+        by_id_nd = {t.track_id: t for t in res_nd.tracks}
+        self.assertTrue(by_id_nd[1].keep and not by_id_nd[1].default_track)
+        self.assertTrue(by_id_nd[2].keep and not by_id_nd[2].default_track)
+        self.assertFalse(by_id_nd[3].keep)
+        self.assertFalse(by_id_nd[4].keep)
+
+    def test_random_subtitle_languages_no_default_forced_and_cc(self) -> None:
+        base = get_profile("Play-All / Multi-Episode")
+        tracks = [
+            TrackInfo(0, "video", "AVC", language="und", keep=True),
+            TrackInfo(1, "audio", "FLAC", language="jpn", keep=True),
+            TrackInfo(2, "subtitles", "PGS", language="eng", num_frames=400, keep=True),
+            TrackInfo(3, "subtitles", "PGS", language="swe", num_frames=390, keep=True),
+            TrackInfo(4, "subtitles", "PGS", language="tha", num_frames=50, source_forced=True, forced_track=True, keep=True),
+            TrackInfo(5, "subtitles", "PGS", language="ara", track_name="Arabic SDH", num_frames=420, keep=True),
+        ]
+        ov_off = ManualAudioSubOverride(
+            audio_keep_all=False,
+            audio_languages=("jpn",),
+            audio_default_lang="jpn",
+            subtitle_keep_all=False,
+            subtitle_languages=("swe", "tha", "ara"),
+            subtitle_default_lang="",  # none / off by default
+            include_forced_subs=False,
+            include_closed_captions=False,
+        )
+        res_off = triage_tracks(tracks, profile=ov_off.apply_to_profile(base), keep_signs_and_songs=True)
+        by_id = {t.track_id: t for t in res_off.tracks}
+        self.assertFalse(by_id[2].keep)
+        self.assertTrue(by_id[3].keep and not by_id[3].default_track)
+        self.assertFalse(by_id[4].keep)  # forced excluded
+        self.assertFalse(by_id[5].keep)  # CC excluded
+
+        ov_on = ManualAudioSubOverride(
+            audio_keep_all=False,
+            audio_languages=("jpn",),
+            audio_default_lang="jpn",
+            subtitle_keep_all=False,
+            subtitle_languages=("swe", "tha", "ara"),
+            subtitle_default_lang="",
+            include_forced_subs=True,
+            include_closed_captions=True,
+        )
+        res_on = triage_tracks(tracks, profile=ov_on.apply_to_profile(base), keep_signs_and_songs=True)
+        by_id_on = {t.track_id: t for t in res_on.tracks}
+        self.assertFalse(by_id_on[2].keep)
+        self.assertTrue(by_id_on[3].keep and not by_id_on[3].default_track)
+        self.assertTrue(by_id_on[4].keep and by_id_on[4].forced_track and not by_id_on[4].default_track)
+        self.assertTrue(by_id_on[5].keep and not by_id_on[5].default_track)
+
+    def test_keep_all_subtitles_no_default_and_norm_lang(self) -> None:
+        self.assertEqual(_norm_lang("nld"), "dut")
+        self.assertEqual(_norm_lang("ces"), "cze")
+        self.assertEqual(_norm_lang("sv"), "swe")
+        self.assertEqual(_norm_lang("fra"), "fre")
+
+        base = get_profile("General TV — Dual Audio")
+        tracks = [
+            TrackInfo(0, "video", "AVC", language="und", keep=True),
+            TrackInfo(1, "audio", "FLAC", language="eng", keep=True),
+            TrackInfo(2, "subtitles", "PGS", language="swe", num_frames=300, keep=True),
+            TrackInfo(3, "subtitles", "PGS", language="tha", num_frames=280, keep=True),
+            TrackInfo(4, "subtitles", "PGS", language="dut", num_frames=30, source_forced=True, forced_track=True, keep=True),
+        ]
+        ov_all = ManualAudioSubOverride(
+            audio_keep_all=True,
+            audio_default_lang="",
+            subtitle_keep_all=True,
+            subtitle_default_lang="",
+            include_forced_subs=True,
+            include_closed_captions=True,
+        )
+        res = triage_tracks(tracks, profile=ov_all.apply_to_profile(base), keep_signs_and_songs=True)
+        for t in res.tracks:
+            if t.track_type in ("audio", "subtitles"):
+                self.assertTrue(t.keep)
+                self.assertFalse(t.default_track)
+
+    def test_custom_langs_profile_persistence_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pm = ProfileManager(Path(tmp) / "profiles.json")
+            base = get_profile("General TV — Dual Audio")
+            ov = ManualAudioSubOverride(
+                audio_keep_all=False,
+                audio_languages=("eng", "fre", "ger"),
+                audio_default_lang="fre",
+                subtitle_keep_all=False,
+                subtitle_languages=("swe", "ara"),
+                subtitle_default_lang="",
+                include_forced_subs=False,
+                include_closed_captions=True,
+            )
+            eff = ov.apply_to_profile(base)
+            custom = PublisherProfile(
+                name="My Euro Disc",
+                description=eff.description,
+                built_in=False,
+                title_strategy=eff.title_strategy,
+                audio_mode=eff.audio_mode,
+                audio_primary_lang=eff.audio_primary_lang,
+                audio_secondary_lang=eff.audio_secondary_lang,
+                audio_quality=eff.audio_quality,
+                exclude_commentary=eff.exclude_commentary,
+                subtitle_primary_lang=eff.subtitle_primary_lang,
+                subtitle_secondary_lang=eff.subtitle_secondary_lang,
+                subtitle_mode=eff.subtitle_mode,
+                keep_secondary_subs_non_forced=eff.keep_secondary_subs_non_forced,
+                pause_chapters_for_mega=eff.pause_chapters_for_mega,
+                pause_on_drift=True,
+                always_manual_review=False,
+                include_closed_captions=eff.include_closed_captions,
+                audio_keep_languages=eff.audio_keep_languages,
+                audio_default_lang=eff.audio_default_lang,
+                subtitle_keep_languages=eff.subtitle_keep_languages,
+                subtitle_default_lang=eff.subtitle_default_lang,
+                include_forced_subs=eff.include_forced_subs,
+            )
+            pm.save_custom(custom)
+            reloaded = ProfileManager(Path(tmp) / "profiles.json").get("My Euro Disc")
+            self.assertEqual(reloaded.audio_mode, "custom_langs")
+            self.assertEqual(reloaded.audio_keep_languages, ("eng", "fre", "ger"))
+            self.assertEqual(reloaded.audio_default_lang, "fre")
+            self.assertEqual(reloaded.subtitle_mode, "custom_langs")
+            self.assertEqual(reloaded.subtitle_keep_languages, ("swe", "ara"))
+            self.assertEqual(reloaded.subtitle_default_lang, "")
+            self.assertFalse(reloaded.include_forced_subs)
+            self.assertTrue(reloaded.include_closed_captions)
 
 
 if __name__ == "__main__":

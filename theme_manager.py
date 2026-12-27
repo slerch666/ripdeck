@@ -700,6 +700,16 @@ QFrame#ripOptionsBar {{
     border: {t["border_width"]} solid {t["border"]};
     border-radius: 5px;
 }}
+QFrame#manualRulesBar {{
+    background-color: {t["surface"]};
+    border: {t["border_width"]} solid {t["border"]};
+    border-radius: 5px;
+}}
+QFrame#manualRulesBarActive {{
+    background-color: {t["surface_alt"]};
+    border: {t["border_width"]} solid {accent};
+    border-radius: 5px;
+}}
 QFrame#emptyHintFrame {{
     background-color: {t["surface_alt"]};
     border: 1px dashed {t["border_strong"]};

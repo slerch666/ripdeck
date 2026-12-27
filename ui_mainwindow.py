@@ -69,6 +69,7 @@ from config_manager import (
     LibraryDestination,
     MEDIA_SERVER_FORMATS,
     METADATA_PROVIDERS,
+    ManualAudioSubOverride,
     PLEX_EXTRA_TYPES,
     PreRipPreflightResult,
     ProfileManager,
@@ -85,12 +86,14 @@ from config_manager import (
     detect_mkvmerge_path,
     detect_system_language,
     export_settings_backup,
+    extended_catalog_languages,
     find_orphaned_staged_rips,
     get_profile,
     init_file_logger,
     language_display_name,
     list_settings_backups,
     neutral_default_tv_shows_root,
+    normalize_language_code,
     resolve_language_input,
     resolve_tool_executable_path,
     restore_settings_backup,
@@ -308,6 +311,8 @@ class DriveScanState:
     profile_name: str = "General TV — Dual Audio"
     pause_chapters: bool = True
     badge_text: str = ""
+    manual_audio_sub_enabled: bool = False
+    manual_audio_sub_override: Optional[ManualAudioSubOverride] = None
 
 
 class DriveProgressCard(QFrame):
@@ -1376,6 +1381,12 @@ class LanguagePickerWidget(QWidget):
             self.combo.addItem("(None)", "")
         for name, code in COMMON_LANGUAGES:
             self.combo.addItem(f"{name} ({code})", code)
+        ext_langs = extended_catalog_languages()
+        if ext_langs:
+            self.combo.insertSeparator(self.combo.count())
+            for name, code in ext_langs:
+                self.combo.addItem(f"{name} ({code})", code)
+        self.combo.insertSeparator(self.combo.count())
         self.combo.addItem("Other language...", "__other__")
         layout.addWidget(self.combo)
 
@@ -1468,6 +1479,296 @@ class LanguagePickerWidget(QWidget):
     def selected_display_name(self) -> str:
         code = self.selected_code()
         return language_display_name(code)
+
+
+class LanguageMultiPickerWidget(QWidget):
+    """100% clickable multi-language picker with disc-language checkboxes, + Add Language dropdown, and independent Default."""
+
+    selection_changed = Signal()
+
+    def __init__(self, kind: str = "subtitles", parent=None) -> None:
+        super().__init__(parent)
+        self.kind = kind  # "audio" | "subtitles"
+        self._disc_langs: list[str] = []
+        self._extra_langs: list[str] = []
+        self._selected: set[str] = set()
+        self._default_lang: str = "" if kind == "subtitles" else "__auto__"
+        self._checkboxes: dict[str, QCheckBox] = {}
+        self._display_order: list[str] = []
+        self._updating: bool = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+        keep_label = "Keep All Non-Commentary" if kind == "audio" else "Keep All Languages"
+        self.keep_all_cb = QCheckBox(keep_label)
+        self.keep_all_cb.setToolTip(
+            "Keep every non-commentary audio track regardless of language."
+            if kind == "audio"
+            else "Keep subtitles in every language (subject to Forced and CC checkboxes below)."
+        )
+        self.keep_all_cb.toggled.connect(self._on_keep_all_toggled)
+        top_row.addWidget(self.keep_all_cb)
+        top_row.addStretch(1)
+
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setToolTip("Uncheck all selected languages.")
+        self.clear_btn.clicked.connect(self._on_clear_clicked)
+        top_row.addWidget(self.clear_btn)
+        outer.addLayout(top_row)
+
+        self.grid_scroll = QScrollArea()
+        self.grid_scroll.setWidgetResizable(True)
+        self.grid_scroll.setMinimumHeight(44)
+        self.grid_scroll.setMaximumHeight(86)
+        self.grid_scroll.setFrameShape(QFrame.Shape.StyledPanel)
+        self.grid_host = QWidget()
+        self.grid_host.setObjectName("scrollContent")
+        self.grid_layout = QGridLayout(self.grid_host)
+        self.grid_layout.setContentsMargins(4, 4, 4, 4)
+        self.grid_layout.setHorizontalSpacing(8)
+        self.grid_layout.setVerticalSpacing(3)
+        self.grid_scroll.setWidget(self.grid_host)
+        outer.addWidget(self.grid_scroll)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(8)
+
+        self.add_lang_combo = QComboBox()
+        self.add_lang_combo.setMinimumWidth(145)
+        self.add_lang_combo.addItem("+ Add Language...", "")
+        for name, code in COMMON_LANGUAGES:
+            self.add_lang_combo.addItem(f"{name} ({code})", code)
+        ext_langs = extended_catalog_languages()
+        if ext_langs:
+            self.add_lang_combo.insertSeparator(self.add_lang_combo.count())
+            for name, code in ext_langs:
+                self.add_lang_combo.addItem(f"{name} ({code})", code)
+        self.add_lang_combo.activated.connect(self._on_add_lang_activated)
+        self.add_lang_combo.setToolTip("Pick any language from the full ISO-639-2 catalog to add and check it immediately.")
+        bottom_row.addWidget(self.add_lang_combo)
+
+        bottom_row.addWidget(QLabel("Default:"))
+        self.default_combo = QComboBox()
+        self.default_combo.setMinimumWidth(155)
+        self.default_combo.currentIndexChanged.connect(self._on_default_changed)
+        bottom_row.addWidget(self.default_combo, 1)
+        outer.addLayout(bottom_row)
+
+        self._rebuild_grid()
+        self._refresh_default_combo()
+
+    def _ordered_grid_langs(self) -> list[str]:
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def _add(code: str) -> None:
+            norm = normalize_language_code(code)
+            if norm and norm not in seen:
+                seen.add(norm)
+                ordered.append(norm)
+
+        for c in self._disc_langs:
+            _add(c)
+        for c in self._extra_langs:
+            _add(c)
+        for c in sorted(self._selected):
+            _add(c)
+        if not self._disc_langs:
+            for c in ("eng", "jpn", "spa", "fre"):
+                _add(c)
+        return ordered
+
+    def _rebuild_grid(self) -> None:
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._checkboxes.clear()
+        self._display_order = self._ordered_grid_langs()
+        disc_set = set(self._disc_langs)
+        cols = 3
+        for idx, code in enumerate(self._display_order):
+            label = f"{language_display_name(code)} ({code})"
+            if code in disc_set:
+                label += " ★"
+            cb = QCheckBox(label)
+            if code in disc_set:
+                cb.setToolTip("Found on scanned disc")
+            cb.setChecked(code in self._selected)
+            cb.toggled.connect(lambda checked, c=code: self._on_lang_toggled(c, checked))
+            self._checkboxes[code] = cb
+            self.grid_layout.addWidget(cb, idx // cols, idx % cols)
+        self.grid_layout.setRowStretch((len(self._display_order) + cols - 1) // cols, 1)
+
+    def _catalog_default_candidates(self) -> list[str]:
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def _add(code: str) -> None:
+            norm = normalize_language_code(code)
+            if norm and norm not in seen:
+                seen.add(norm)
+                ordered.append(norm)
+
+        for c in self._disc_langs:
+            _add(c)
+        for _, c in COMMON_LANGUAGES:
+            _add(c)
+        for _, c in extended_catalog_languages():
+            _add(c)
+        return ordered
+
+    def _refresh_default_combo(self) -> None:
+        prev = self._updating
+        self._updating = True
+        self.default_combo.blockSignals(True)
+        try:
+            self.default_combo.clear()
+            if self.kind == "subtitles":
+                self.default_combo.addItem("(None — Off by default)", "")
+                fallback = ""
+            else:
+                self.default_combo.addItem("Auto (First Kept)", "__auto__")
+                fallback = "__auto__"
+
+            if self.keep_all_cb.isChecked():
+                candidates = self._catalog_default_candidates()
+            else:
+                candidates = [c for c in self._display_order if c in self._selected]
+
+            for code in candidates:
+                self.default_combo.addItem(f"{language_display_name(code)} ({code})", code)
+
+            if self.kind == "audio":
+                self.default_combo.addItem("(None — No Default Flag)", "")
+
+            idx = self.default_combo.findData(self._default_lang)
+            if idx >= 0:
+                self.default_combo.setCurrentIndex(idx)
+            else:
+                fb_idx = self.default_combo.findData(fallback)
+                self.default_combo.setCurrentIndex(max(0, fb_idx))
+                self._default_lang = fallback
+        finally:
+            self.default_combo.blockSignals(False)
+            self._updating = prev
+
+    def _sync_enabled_state(self) -> None:
+        keep_all = self.keep_all_cb.isChecked()
+        self.grid_scroll.setEnabled(not keep_all)
+        self.add_lang_combo.setEnabled(not keep_all)
+        self.clear_btn.setEnabled(not keep_all)
+        self.default_combo.setEnabled(True)
+
+    def _on_keep_all_toggled(self, _checked: bool) -> None:
+        if self._updating:
+            return
+        self._sync_enabled_state()
+        self._refresh_default_combo()
+        self.selection_changed.emit()
+
+    def _on_lang_toggled(self, code: str, checked: bool) -> None:
+        if self._updating:
+            return
+        if checked:
+            self._selected.add(code)
+        else:
+            self._selected.discard(code)
+        self._refresh_default_combo()
+        self.selection_changed.emit()
+
+    def _on_clear_clicked(self) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self._selected.clear()
+            self.keep_all_cb.blockSignals(True)
+            self.keep_all_cb.setChecked(False)
+            self.keep_all_cb.blockSignals(False)
+            for cb in self._checkboxes.values():
+                cb.blockSignals(True)
+                cb.setChecked(False)
+                cb.blockSignals(False)
+        finally:
+            self._updating = False
+        self._sync_enabled_state()
+        self._refresh_default_combo()
+        self.selection_changed.emit()
+
+    def _on_add_lang_activated(self, index: int) -> None:
+        code = str(self.add_lang_combo.itemData(index) or "")
+        self.add_lang_combo.setCurrentIndex(0)
+        if not code:
+            return
+        self.add_and_check_language(code)
+
+    def _on_default_changed(self) -> None:
+        if self._updating:
+            return
+        self._default_lang = str(self.default_combo.currentData() if self.default_combo.currentData() is not None else "")
+        self.selection_changed.emit()
+
+    def add_and_check_language(self, code: str) -> None:
+        norm = normalize_language_code(code)
+        if not norm:
+            return
+        if norm not in self._disc_langs and norm not in self._extra_langs:
+            self._extra_langs.append(norm)
+        self._selected.add(norm)
+        self._updating = True
+        try:
+            self.keep_all_cb.blockSignals(True)
+            self.keep_all_cb.setChecked(False)
+            self.keep_all_cb.blockSignals(False)
+            self._rebuild_grid()
+        finally:
+            self._updating = False
+        self._sync_enabled_state()
+        self._refresh_default_combo()
+        self.selection_changed.emit()
+
+    def set_disc_languages(self, langs: list[str]) -> None:
+        normalized = list(dict.fromkeys(normalize_language_code(c) for c in langs if (c or "").strip()))
+        if normalized == self._disc_langs:
+            return
+        self._disc_langs = normalized
+        self._updating = True
+        try:
+            self._rebuild_grid()
+        finally:
+            self._updating = False
+        self._refresh_default_combo()
+
+    def set_state(self, keep_all: bool, selected_langs: tuple[str, ...], default_lang: str) -> None:
+        self._updating = True
+        try:
+            self.keep_all_cb.blockSignals(True)
+            self.keep_all_cb.setChecked(bool(keep_all))
+            self.keep_all_cb.blockSignals(False)
+            norm_sel = list(dict.fromkeys(normalize_language_code(c) for c in selected_langs if (c or "").strip()))
+            self._selected = set(norm_sel)
+            for c in norm_sel:
+                if c not in self._disc_langs and c not in self._extra_langs:
+                    self._extra_langs.append(c)
+            self._default_lang = default_lang
+            self._rebuild_grid()
+        finally:
+            self._updating = False
+        self._sync_enabled_state()
+        self._refresh_default_combo()
+
+    def get_state(self) -> tuple[bool, tuple[str, ...], str]:
+        ordered_sel = tuple(c for c in self._display_order if c in self._selected)
+        return (self.keep_all_cb.isChecked(), ordered_sel, self._default_lang)
 
 
 class FirstRunDialog(QDialog):
@@ -2338,12 +2639,15 @@ class ProfileBuilderDialog(QDialog):
             if prof.default_library and self.default_lib_combo.findData(prof.default_library) < 0:
                 self.default_lib_combo.addItem(prof.default_library, prof.default_library)
             self._set_combo_by_data(self.default_lib_combo, prof.default_library)
-            self._set_combo_by_data(self.audio_mode_combo, prof.audio_mode)
+            self._set_combo_by_data(self.audio_mode_combo, prof.audio_mode if prof.audio_mode != "custom_langs" else "dual")
             self.audio_prim_picker.set_code(prof.audio_primary_lang)
             self.audio_sec_picker.set_code(prof.audio_secondary_lang)
             self._set_combo_by_data(self.audio_qual_combo, prof.audio_quality)
             self.exclude_comm_cb.setChecked(prof.exclude_commentary)
-            self._set_combo_by_data(self.sub_mode_combo, prof.subtitle_mode)
+            self._set_combo_by_data(
+                self.sub_mode_combo,
+                prof.subtitle_mode if prof.subtitle_mode != "custom_langs" else "keep_all_matching",
+            )
             self.sub_prim_picker.set_code(prof.subtitle_primary_lang)
             self.sub_sec_picker.set_code(prof.subtitle_secondary_lang)
             self.keep_sec_subs_cb.setChecked(prof.keep_secondary_subs_non_forced)
@@ -4016,6 +4320,7 @@ class MainWindow(QMainWindow):
         self._updating_tables = False
         self._switching_drive = False
         self._syncing_profile_lib = False
+        self._updating_manual_rules = False
         self._drive_worker: Optional[DriveScanWorker] = None
         self._disc_workers: dict[str, DiscInfoWorker] = {}
         self._scan_progress_map: dict[str, tuple[int, str]] = {}
@@ -4056,6 +4361,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._load_config_into_ui()
+        self._set_manual_audio_sub_state(False)
         self._apply_current_theme()
         self._apply_mode_a_visibility()
         self._apply_mode_b_visibility()
@@ -4423,6 +4729,104 @@ class MainWindow(QMainWindow):
         self.pause_chapters_cb.setToolTip("Pause Multi-Episode (>60m) titles in Tab 2 so you can verify or adjust episode chapter splits.")
         title_actions.addWidget(self.pause_chapters_cb)
         tab_a_layout.addLayout(title_actions)
+
+        # Inline One-Off Manual Audio & Subtitle Rules Panel (per-disc, never persisted)
+        self.manual_rules_frame = QFrame()
+        self.manual_rules_frame.setObjectName("manualRulesBar")
+        mr_outer = QVBoxLayout(self.manual_rules_frame)
+        mr_outer.setContentsMargins(10, 5, 10, 5)
+        mr_outer.setSpacing(6)
+
+        mr_header = QHBoxLayout()
+        mr_header.setSpacing(10)
+        self.manual_audio_sub_cb = QCheckBox("Manual Audio && Subtitles (One-Off)")
+        self.manual_audio_sub_cb.setToolTip(
+            "Override audio & subtitle selection rules for this disc only without creating a profile.\n"
+            "Resets when switching profiles, scanning a new disc, or restarting RipDeck."
+        )
+        self.manual_audio_sub_cb.toggled.connect(self._on_manual_audio_sub_toggled)
+        mr_header.addWidget(self.manual_audio_sub_cb)
+
+        self.manual_rules_hint_label = QLabel(
+            "Using active profile rules — check to override audio & subtitles for this disc only"
+        )
+        self.manual_rules_hint_label.setObjectName("mutedSmall")
+        self.manual_rules_hint_label.setWordWrap(True)
+        mr_header.addWidget(self.manual_rules_hint_label, 1)
+
+        self.manual_rules_reset_btn = QPushButton("Reset to Profile")
+        self.manual_rules_reset_btn.setToolTip("Reload audio and subtitle controls from the currently selected profile.")
+        self.manual_rules_reset_btn.setVisible(False)
+        self.manual_rules_reset_btn.clicked.connect(self._reset_manual_audio_sub_to_profile)
+        mr_header.addWidget(self.manual_rules_reset_btn)
+
+        self.manual_rules_save_btn = QPushButton("Save as Profile...")
+        self.manual_rules_save_btn.setToolTip("Save these one-off audio and subtitle settings as a new reusable custom profile.")
+        self.manual_rules_save_btn.setVisible(False)
+        self.manual_rules_save_btn.clicked.connect(self._save_manual_audio_sub_as_profile)
+        mr_header.addWidget(self.manual_rules_save_btn)
+        mr_outer.addLayout(mr_header)
+
+        self.manual_rules_body = QWidget()
+        self.manual_rules_body.setVisible(False)
+        mrb_outer = QVBoxLayout(self.manual_rules_body)
+        mrb_outer.setContentsMargins(0, 2, 0, 2)
+        mrb_outer.setSpacing(6)
+        mrb_outer.addWidget(_hsep())
+
+        mr_cols = QHBoxLayout()
+        mr_cols.setSpacing(14)
+
+        # Left column: Audio Tracks
+        mr_aud_col = QVBoxLayout()
+        mr_aud_col.setSpacing(4)
+        mr_aud_col.addWidget(_cluster_tag("Audio Tracks (★ = on disc)"))
+        self.manual_audio_picker = LanguageMultiPickerWidget("audio")
+        self.manual_audio_picker.selection_changed.connect(self._on_manual_audio_sub_field_changed)
+        mr_aud_col.addWidget(self.manual_audio_picker)
+
+        mr_aud_opts = QHBoxLayout()
+        mr_aud_opts.setSpacing(8)
+        mr_aud_opts.addWidget(QLabel("Quality:"))
+        self.manual_audio_qual_combo = QComboBox()
+        for key, label in AUDIO_QUALITY_OPTIONS:
+            self.manual_audio_qual_combo.addItem(label, key)
+        self.manual_audio_qual_combo.currentIndexChanged.connect(self._on_manual_audio_sub_field_changed)
+        mr_aud_opts.addWidget(self.manual_audio_qual_combo, 1)
+        self.manual_exclude_comm_cb = QCheckBox("Drop Commentary")
+        self.manual_exclude_comm_cb.setToolTip("Exclude commentary, cast, staff, or director audio tracks.")
+        self.manual_exclude_comm_cb.toggled.connect(self._on_manual_audio_sub_field_changed)
+        mr_aud_opts.addWidget(self.manual_exclude_comm_cb)
+        mr_aud_col.addLayout(mr_aud_opts)
+        mr_cols.addLayout(mr_aud_col, 1)
+
+        mr_cols.addWidget(_vsep())
+
+        # Right column: Subtitle Tracks
+        mr_sub_col = QVBoxLayout()
+        mr_sub_col.setSpacing(4)
+        mr_sub_col.addWidget(_cluster_tag("Subtitle Tracks (★ = on disc)"))
+        self.manual_sub_picker = LanguageMultiPickerWidget("subtitles")
+        self.manual_sub_picker.selection_changed.connect(self._on_manual_audio_sub_field_changed)
+        mr_sub_col.addWidget(self.manual_sub_picker)
+
+        mr_sub_opts = QHBoxLayout()
+        mr_sub_opts.setSpacing(10)
+        self.manual_include_forced_cb = QCheckBox("Keep Forced / Signs")
+        self.manual_include_forced_cb.setToolTip("Keep forced-only / Signs & Songs tracks in selected subtitle languages.")
+        self.manual_include_forced_cb.toggled.connect(self._on_manual_audio_sub_field_changed)
+        mr_sub_opts.addWidget(self.manual_include_forced_cb)
+        self.manual_include_cc_cb = QCheckBox("Keep CC / SDH")
+        self.manual_include_cc_cb.setToolTip("Keep Closed Caption / SDH subtitle tracks when labeled on disc (best effort).")
+        self.manual_include_cc_cb.toggled.connect(self._on_manual_audio_sub_field_changed)
+        mr_sub_opts.addWidget(self.manual_include_cc_cb)
+        mr_sub_opts.addStretch(1)
+        mr_sub_col.addLayout(mr_sub_opts)
+        mr_cols.addLayout(mr_sub_col, 1)
+
+        mrb_outer.addLayout(mr_cols)
+        mr_outer.addWidget(self.manual_rules_body)
+        tab_a_layout.addWidget(self.manual_rules_frame)
 
         # Mode A Breathable Output & Metadata Group
         out_a = QGroupBox("Output Destination && Naming")
@@ -5753,9 +6157,194 @@ class MainWindow(QMainWindow):
         self._update_profile_tooltips()
         self._update_profile_summary()
 
+    def _set_combo_by_data(self, combo: QComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _extract_disc_languages(self, titles: list[DiscTitle]) -> tuple[list[str], list[str]]:
+        aud_langs: list[str] = []
+        sub_langs: list[str] = []
+        aud_seen: set[str] = set()
+        sub_seen: set[str] = set()
+        for t in titles:
+            for _, s in sorted(t.streams.items()):
+                stype = (s.stream_type or "").strip().lower()
+                raw_lang = (s.lang_code or s.lang_name or "").strip()
+                if not raw_lang:
+                    continue
+                code = normalize_language_code(raw_lang)
+                if stype == "audio":
+                    if code not in aud_seen:
+                        aud_seen.add(code)
+                        aud_langs.append(code)
+                elif stype.startswith("sub"):
+                    if code not in sub_seen:
+                        sub_seen.add(code)
+                        sub_langs.append(code)
+        return aud_langs, sub_langs
+
+    def _sync_manual_disc_languages(self) -> None:
+        if not hasattr(self, "manual_audio_picker"):
+            return
+        aud_langs, sub_langs = self._extract_disc_languages(self.disc_titles)
+        self.manual_audio_picker.set_disc_languages(aud_langs)
+        self.manual_sub_picker.set_disc_languages(sub_langs)
+
+    def _populate_manual_rules_from_override(self, ov: ManualAudioSubOverride) -> None:
+        self._updating_manual_rules = True
+        widgets = (
+            self.manual_audio_qual_combo,
+            self.manual_exclude_comm_cb,
+            self.manual_include_forced_cb,
+            self.manual_include_cc_cb,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        try:
+            self.manual_audio_picker.set_state(ov.audio_keep_all, ov.audio_languages, ov.audio_default_lang)
+            self._set_combo_by_data(self.manual_audio_qual_combo, ov.audio_quality)
+            self.manual_exclude_comm_cb.setChecked(bool(ov.exclude_commentary))
+            self.manual_sub_picker.set_state(ov.subtitle_keep_all, ov.subtitle_languages, ov.subtitle_default_lang)
+            self.manual_include_forced_cb.setChecked(bool(ov.include_forced_subs))
+            self.manual_include_cc_cb.setChecked(bool(ov.include_closed_captions))
+        finally:
+            for w in widgets:
+                w.blockSignals(False)
+            self._updating_manual_rules = False
+
+    def _read_manual_audio_sub_override(self) -> ManualAudioSubOverride:
+        aud_all, aud_langs, aud_def = self.manual_audio_picker.get_state()
+        sub_all, sub_langs, sub_def = self.manual_sub_picker.get_state()
+        return ManualAudioSubOverride(
+            audio_keep_all=aud_all,
+            audio_languages=aud_langs,
+            audio_default_lang=aud_def,
+            audio_quality=str(self.manual_audio_qual_combo.currentData() or "lossless"),
+            exclude_commentary=self.manual_exclude_comm_cb.isChecked(),
+            subtitle_keep_all=sub_all,
+            subtitle_languages=sub_langs,
+            subtitle_default_lang=sub_def,
+            include_forced_subs=self.manual_include_forced_cb.isChecked(),
+            include_closed_captions=self.manual_include_cc_cb.isChecked(),
+        )
+
+    def _validate_manual_audio_sub_pickers(self) -> bool:
+        ov = self._read_manual_audio_sub_override()
+        if not ov.audio_keep_all and not ov.audio_languages:
+            QMessageBox.warning(
+                self,
+                "Audio Language Required",
+                "Check at least one audio language or enable 'Keep All Non-Commentary' before continuing.",
+            )
+            return False
+        return True
+
+    def _set_manual_audio_sub_state(
+        self,
+        enabled: bool,
+        override: Optional[ManualAudioSubOverride] = None,
+    ) -> None:
+        self.manual_audio_sub_cb.blockSignals(True)
+        self.manual_audio_sub_cb.setChecked(bool(enabled))
+        self.manual_audio_sub_cb.blockSignals(False)
+        self.manual_rules_body.setVisible(bool(enabled))
+        self.manual_rules_reset_btn.setVisible(bool(enabled))
+        self.manual_rules_save_btn.setVisible(bool(enabled))
+        _set_style_role(self.manual_rules_frame, "manualRulesBarActive" if enabled else "manualRulesBar")
+        if enabled:
+            self.manual_rules_hint_label.setText(
+                "Active for this disc only • Resets on profile change, new scan, or restart • Drift pauses in Review Queue"
+            )
+            _set_style_role(self.manual_rules_hint_label, "accentText")
+        else:
+            self.manual_rules_hint_label.setText(
+                "Using active profile rules — check to pick any audio & subtitle languages for this disc only"
+            )
+            _set_style_role(self.manual_rules_hint_label, "mutedSmall")
+        self._sync_manual_disc_languages()
+        base = self.profile_manager.get(self.profile_combo.currentText())
+        self._populate_manual_rules_from_override(override if override is not None else ManualAudioSubOverride.from_profile(base))
+        self._update_profile_summary()
+        self._sync_direct_rip_availability()
+
+    def _effective_mode_a_profile(self) -> PublisherProfile:
+        base = self.profile_manager.get(self.profile_combo.currentText())
+        if hasattr(self, "manual_audio_sub_cb") and self.manual_audio_sub_cb.isChecked():
+            return self._read_manual_audio_sub_override().apply_to_profile(base)
+        return base
+
+    def _on_manual_audio_sub_toggled(self, checked: bool) -> None:
+        self._set_manual_audio_sub_state(checked, override=None)
+
+    def _on_manual_audio_sub_field_changed(self) -> None:
+        if self._updating_manual_rules:
+            return
+        self._update_profile_summary()
+
+    def _reset_manual_audio_sub_to_profile(self) -> None:
+        base = self.profile_manager.get(self.profile_combo.currentText())
+        self._sync_manual_disc_languages()
+        self._populate_manual_rules_from_override(ManualAudioSubOverride.from_profile(base))
+        self._update_profile_summary()
+
+    def _save_manual_audio_sub_as_profile(self) -> None:
+        if not self._validate_manual_audio_sub_pickers():
+            return
+        base = self.profile_manager.get(self.profile_combo.currentText())
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Save One-Off Rules as Custom Profile",
+            "Enter a name for the new custom profile:",
+            text=f"{base.name} (Custom)",
+        )
+        if not ok or not new_name.strip():
+            return
+        eff = self._read_manual_audio_sub_override().apply_to_profile(base)
+        updated = PublisherProfile(
+            name=new_name.strip(),
+            description=base.description,
+            examples=base.examples,
+            built_in=False,
+            title_strategy=base.title_strategy,
+            audio_mode=eff.audio_mode,
+            audio_primary_lang=eff.audio_primary_lang,
+            audio_secondary_lang=eff.audio_secondary_lang,
+            audio_quality=eff.audio_quality,
+            exclude_commentary=eff.exclude_commentary,
+            subtitle_primary_lang=eff.subtitle_primary_lang,
+            subtitle_secondary_lang=eff.subtitle_secondary_lang,
+            subtitle_mode=eff.subtitle_mode,
+            include_closed_captions=eff.include_closed_captions,
+            default_library=base.default_library,
+            keep_secondary_subs_non_forced=eff.keep_secondary_subs_non_forced,
+            pause_chapters_for_mega=self.pause_chapters_cb.isChecked(),
+            pause_on_drift=True,
+            always_manual_review=self.manual_review_cb.isChecked(),
+            audio_keep_languages=eff.audio_keep_languages,
+            audio_default_lang=eff.audio_default_lang,
+            subtitle_keep_languages=eff.subtitle_keep_languages,
+            subtitle_default_lang=eff.subtitle_default_lang,
+            include_forced_subs=eff.include_forced_subs,
+        )
+        try:
+            saved = self.profile_manager.save_custom(updated)
+            self._refresh_profile_combos(saved.name)
+            self._set_manual_audio_sub_state(False)
+            self._save_ui_prefs()
+            self.process_status_label.setText(f"Saved one-off rules as profile '{saved.name}'.")
+        except ValueError as exc:
+            QMessageBox.warning(self, "Cannot Save Profile", str(exc))
+
     def _update_profile_summary(self) -> None:
-        prof = self.profile_manager.get(self.profile_combo.currentText())
-        self.profile_summary_label.setText(prof.summary_text())
+        prof = self._effective_mode_a_profile()
+        summary = prof.summary_text()
+        if hasattr(self, "manual_audio_sub_cb") and self.manual_audio_sub_cb.isChecked():
+            for prefix in ("[Built-in]", "[Custom]"):
+                if summary.startswith(prefix):
+                    summary = "[One-Off Audio/Subs]" + summary[len(prefix):]
+                    break
+        self.profile_summary_label.setText(summary)
 
     def _open_profile_builder(self) -> None:
         dlg = ProfileBuilderDialog(
@@ -5780,6 +6369,9 @@ class MainWindow(QMainWindow):
         self._on_profile_changed(self.profile_combo.currentText())
 
     def _quick_save_to_profile(self) -> None:
+        manual_on = hasattr(self, "manual_audio_sub_cb") and self.manual_audio_sub_cb.isChecked()
+        if manual_on and not self._validate_manual_audio_sub_pickers():
+            return
         cur = self.profile_manager.get(self.profile_combo.currentText())
         if cur.built_in:
             new_name, ok = QInputDialog.getText(
@@ -5794,30 +6386,38 @@ class MainWindow(QMainWindow):
         else:
             target_name = cur.name
 
+        source_prof = self._read_manual_audio_sub_override().apply_to_profile(cur) if manual_on else cur
         updated = PublisherProfile(
             name=target_name,
             description=cur.description,
             examples=cur.examples,
             built_in=False,
             title_strategy=cur.title_strategy,
-            audio_mode=cur.audio_mode,
-            audio_primary_lang=cur.audio_primary_lang,
-            audio_secondary_lang=cur.audio_secondary_lang,
-            audio_quality=cur.audio_quality,
-            exclude_commentary=cur.exclude_commentary,
-            subtitle_primary_lang=cur.subtitle_primary_lang,
-            subtitle_secondary_lang=cur.subtitle_secondary_lang,
-            subtitle_mode=cur.subtitle_mode,
-            include_closed_captions=cur.include_closed_captions,
+            audio_mode=source_prof.audio_mode,
+            audio_primary_lang=source_prof.audio_primary_lang,
+            audio_secondary_lang=source_prof.audio_secondary_lang,
+            audio_quality=source_prof.audio_quality,
+            exclude_commentary=source_prof.exclude_commentary,
+            subtitle_primary_lang=source_prof.subtitle_primary_lang,
+            subtitle_secondary_lang=source_prof.subtitle_secondary_lang,
+            subtitle_mode=source_prof.subtitle_mode,
+            include_closed_captions=source_prof.include_closed_captions,
             default_library=cur.default_library,
-            keep_secondary_subs_non_forced=cur.keep_secondary_subs_non_forced,
+            keep_secondary_subs_non_forced=source_prof.keep_secondary_subs_non_forced,
             pause_chapters_for_mega=self.pause_chapters_cb.isChecked(),
-            pause_on_drift=cur.pause_on_drift,
+            pause_on_drift=True if manual_on else cur.pause_on_drift,
             always_manual_review=self.manual_review_cb.isChecked(),
+            audio_keep_languages=source_prof.audio_keep_languages,
+            audio_default_lang=source_prof.audio_default_lang,
+            subtitle_keep_languages=source_prof.subtitle_keep_languages,
+            subtitle_default_lang=source_prof.subtitle_default_lang,
+            include_forced_subs=source_prof.include_forced_subs,
         )
         try:
             saved = self.profile_manager.save_custom(updated)
             self._refresh_profile_combos(saved.name)
+            if manual_on:
+                self._set_manual_audio_sub_state(False)
             self._save_ui_prefs()
             self.process_status_label.setText(f"Saved settings to profile '{saved.name}'.")
         except ValueError as exc:
@@ -5840,19 +6440,26 @@ class MainWindow(QMainWindow):
     def _sync_direct_rip_availability(self) -> None:
         if not hasattr(self, "direct_rip_cb"):
             return
+        manual_override_on = hasattr(self, "manual_audio_sub_cb") and self.manual_audio_sub_cb.isChecked()
         is_movie = self._is_movie_library(self.library_mode_combo.currentText())
         profile = self.profile_manager.get(self.profile_combo.currentText())
-        allowed = is_movie or bool(profile.always_manual_review)
+        allowed = (not manual_override_on) and (is_movie or bool(profile.always_manual_review))
         self.direct_rip_cb.setEnabled(allowed)
         if not allowed:
             if self.direct_rip_cb.isChecked():
                 self.direct_rip_cb.blockSignals(True)
                 self.direct_rip_cb.setChecked(False)
                 self.direct_rip_cb.blockSignals(False)
-            self.direct_rip_cb.setToolTip(
-                "Unavailable for TV libraries: TV shows need mkvmerge for track triage, Forced/Default subtitle flags, "
-                "and chapter splitting. Switch to a Movie library or Manual (Full Review) to enable Direct Rip."
-            )
+            if manual_override_on:
+                self.direct_rip_cb.setToolTip(
+                    "Unavailable while Manual Audio & Subtitles (One-Off) is enabled: custom audio/subtitle rules "
+                    "require mkvmerge remuxing."
+                )
+            else:
+                self.direct_rip_cb.setToolTip(
+                    "Unavailable for TV libraries: TV shows need mkvmerge for track triage, Forced/Default subtitle flags, "
+                    "and chapter splitting. Switch to a Movie library or Manual (Full Review) to enable Direct Rip."
+                )
         else:
             self.direct_rip_cb.setToolTip(
                 "Write MakeMKV directly to a hidden temp folder on the destination share and rename atomically on finish "
@@ -6671,6 +7278,10 @@ class MainWindow(QMainWindow):
             profile_name=self.profile_combo.currentText(),
             pause_chapters=self.pause_chapters_cb.isChecked(),
             badge_text=self.disc_badge_label.text() if self.disc_badge_label.isVisible() else "",
+            manual_audio_sub_enabled=bool(self.manual_audio_sub_cb.isChecked()),
+            manual_audio_sub_override=(
+                self._read_manual_audio_sub_override() if self.manual_audio_sub_cb.isChecked() else None
+            ),
         )
 
     def _clear_mode_a_view(self) -> None:
@@ -6692,6 +7303,8 @@ class MainWindow(QMainWindow):
         self.start_extra_spin.blockSignals(True)
         self.start_extra_spin.setValue(1)
         self.start_extra_spin.blockSignals(False)
+        if hasattr(self, "manual_audio_sub_cb"):
+            self._set_manual_audio_sub_state(False)
         self._sync_override_chip()
         self._update_empty_hint()
         self._update_extra_columns_visibility()
@@ -6746,6 +7359,11 @@ class MainWindow(QMainWindow):
 
         self._apply_mode_a_visibility()
         self._sync_override_chip()
+        if hasattr(self, "manual_audio_sub_cb"):
+            self._set_manual_audio_sub_state(
+                bool(state.manual_audio_sub_enabled),
+                state.manual_audio_sub_override,
+            )
         self._update_profile_summary()
         if state.badge_text:
             badge = state.badge_text if is_fresh else f"{state.badge_text}  [Cached]"
@@ -6873,6 +7491,8 @@ class MainWindow(QMainWindow):
         self.manual_review_cb.blockSignals(True)
         self.manual_review_cb.setChecked(bool(profile.always_manual_review))
         self.manual_review_cb.blockSignals(False)
+        if hasattr(self, "manual_audio_sub_cb"):
+            self._set_manual_audio_sub_state(False)
         self._save_ui_prefs()
         self._refresh_tool_warnings()
         self._update_profile_summary()
@@ -8297,7 +8917,10 @@ class MainWindow(QMainWindow):
             return
 
         self._save_ui_prefs()
-        profile = self.profile_manager.get(self.profile_combo.currentText())
+        if hasattr(self, "manual_audio_sub_cb") and self.manual_audio_sub_cb.isChecked():
+            if not self._validate_manual_audio_sub_pickers():
+                return
+        profile = self._effective_mode_a_profile()
         lib = self._get_library(self.library_mode_combo.currentText())
         lib_mode = lib.name
         is_movie_lib = lib.kind == "Movie"
@@ -8350,21 +8973,30 @@ class MainWindow(QMainWindow):
             if self._get_title_role(t) != "Extra"
             and any((s.stream_type or "").lower() == "audio" for s in t.streams.values())
         ]
-        prim_lang = (profile.audio_primary_lang or "").strip().lower()
-        if non_extra_with_audio and prim_lang and profile.audio_mode != "all_non_commentary":
+        prim_lang = normalize_language_code(profile.audio_primary_lang) if (profile.audio_primary_lang or "").strip() else ""
+        if non_extra_with_audio and profile.audio_mode != "all_non_commentary":
             disc_langs = sorted({
-                (s.lang_code or "").strip().lower()
+                normalize_language_code(s.lang_code)
                 for t in non_extra_with_audio
                 for s in t.streams.values()
                 if (s.stream_type or "").lower() == "audio" and (s.lang_code or "").strip()
             })
-            if disc_langs and prim_lang not in disc_langs:
+            if profile.audio_mode == "custom_langs":
+                wanted_langs = [
+                    normalize_language_code(c) for c in profile.audio_keep_languages if c and c != "*"
+                ]
+                missing_audio = bool(disc_langs and wanted_langs and not any(c in disc_langs for c in wanted_langs))
+                expected_label = ", ".join(c.upper() for c in wanted_langs)
+            else:
+                missing_audio = bool(disc_langs and prim_lang and prim_lang not in disc_langs)
+                expected_label = prim_lang.upper()
+            if missing_audio:
                 langs_txt = ", ".join(c.upper() for c in disc_langs)
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Icon.Warning)
                 box.setWindowTitle("Profile Audio Language Not Found on Disc")
                 box.setText(
-                    f"Active profile <b>{profile.name}</b> expects <b>{prim_lang.upper()}</b> primary audio, "
+                    f"Active profile <b>{profile.name}</b> expects <b>{expected_label}</b> audio, "
                     f"but the selected title(s) on this disc only report: <b>{langs_txt}</b>."
                 )
                 box.setInformativeText(
