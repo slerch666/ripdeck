@@ -36,6 +36,13 @@ The RipDeck container drops from `root` to `PUID:PGID` (using `gosu`) and applie
 
 - **Linux desktop/server (default):** `PUID=1000`, `PGID=1000`, `UMASK=002` (check your host user with `id`).
 - **unRAID (`nobody:users`):** `PUID=99`, `PGID=100`, `UMASK=000` (dirs `777`, files `666`) or `UMASK=002` (dirs `775`, files `664`).
+- **Use plain literal values in `.env`:** Write `PUID=99`, `PGID=100`, `UMASK=000` — do not paste Docker Compose `${PUID:-...}` interpolation syntax into `.env`.
+- **Verify write access as the non-root runtime user:** Pass `-u <PUID>:<PGID>` when testing mounts (e.g. `docker exec -u 99:100 ripdeck sh -c 'touch /media/movies/.write_test && rm /media/movies/.write_test'`); plain `docker exec` runs as `root` and can mask non-root permission errors.
+
+### Step 1c: Host NFS, SELinux & Boot Ordering Notes
+- **fstab options:** Add `,nofail` to `/etc/fstab` NFS entries so the host boots cleanly if the NAS is offline, and avoid `x-systemd.automount` on Docker-mounted shares (Docker can bind-mount the empty local stub before automount triggers).
+- **Wait for NFS before starting Docker:** Add a `docker.service` systemd drop-in (`/etc/systemd/system/docker.service.d/wait-nfs.conf`) with `[Unit]`, `After=remote-fs.target`, and `Wants=remote-fs.target`, then run `sudo systemctl daemon-reload`.
+- **SELinux-enforcing hosts:** If `getenforce` returns `Enforcing`, run `sudo setsebool -P container_use_nfs 1` so containers can read and write NFS bind mounts across reboots.
 
 ### Step 2: Identify Both `/dev/srX` and `/dev/sgX` for MakeMKV
 MakeMKV requires **both** the optical block device (`/dev/sr*`) and its paired SCSI generic device (`/dev/sg*`). Run on the Linux host:
