@@ -9,6 +9,7 @@ import threading
 import traceback
 
 from PySide6.QtCore import QTimer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog
 
 from config_manager import AppConfig, ConfigManager, ProfileManager
@@ -18,12 +19,81 @@ from theme_manager import ACCENT_PRESETS, THEME_MODES, apply_theme
 from ui_mainwindow import BackupRestoreDialog, CustomSearchDialog, FirstRunDialog, MainWindow, SettingsDialog
 
 
+SINGLE_INSTANCE_SERVER_NAME = "RipDeck_SingleInstance_v1"
+
+
+class SingleInstanceLock:
+    """Prevents multiple RipDeck instances from colliding on optical drives via a local IPC socket."""
+
+    def __init__(self, server_name: str = SINGLE_INSTANCE_SERVER_NAME) -> None:
+        self.server_name = server_name
+        self._server: QLocalServer | None = None
+
+    def try_acquire(self) -> bool:
+        probe = QLocalSocket()
+        probe.connectToServer(self.server_name)
+        if probe.waitForConnected(250):
+            probe.write(b"RAISE\n")
+            probe.flush()
+            probe.waitForReadyRead(300)
+            probe.disconnectFromServer()
+            return False
+
+        QLocalServer.removeServer(self.server_name)
+        server = QLocalServer()
+        if not server.listen(self.server_name):
+            # Another process may have bound right between probe and listen; treat conservatively as running
+            return False
+        self._server = server
+        return True
+
+    def attach_window(self, window: MainWindow) -> None:
+        if self._server is None:
+            return
+
+        def _on_new_connection() -> None:
+            if self._server is None:
+                return
+            while self._server.hasPendingConnections():
+                client = self._server.nextPendingConnection()
+                if client is None:
+                    continue
+                client.waitForReadyRead(200)
+                client.write(b"OK\n")
+                client.flush()
+                client.disconnectFromServer()
+                if window.isMinimized():
+                    window.showNormal()
+                window.show()
+                window.raise_()
+                window.activateWindow()
+                try:
+                    window.append_log("[ui] Prevented second RipDeck instance — focused existing window.")
+                except Exception:
+                    pass
+
+        self._server.newConnection.connect(_on_new_connection)
+
+    def release(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            QLocalServer.removeServer(self.server_name)
+            self._server = None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     smoke_test = "--smoke-test" in args
 
     app = QApplication(sys.argv)
     app.setApplicationName("RipDeck")
+
+    instance_lock: SingleInstanceLock | None = None
+    if not smoke_test:
+        instance_lock = SingleInstanceLock()
+        if not instance_lock.try_acquire():
+            return 0
+        app.aboutToQuit.connect(instance_lock.release)
 
     smoke_tmp = tempfile.TemporaryDirectory() if smoke_test else None
     if smoke_tmp is not None:
@@ -55,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         profile_manager=profile_mgr,
         auto_detect_drives=not smoke_test,
     )
+    if instance_lock is not None:
+        instance_lock.attach_window(window)
 
     if not smoke_test:
         orig_sys_hook = sys.excepthook
@@ -155,10 +227,23 @@ def main(argv: list[str] | None = None) -> int:
         assert not window.compress_enc_row.isHidden()
         assert not window.compress_preserve_grain_cb.isHidden()
 
-        # Exercise SettingsDialog HandBrakeCLI field without mutating disk files
+        # Exercise SettingsDialog HandBrakeCLI & Safe Single-Drive Mode fields without mutating disk files
         sdlg = SettingsDialog(cfg, profile_mgr, parent=window)
         assert sdlg.handbrake_edit is not None
+        assert sdlg.safe_single_drive_cb is not None
+        assert not sdlg.safe_single_drive_cb.isChecked()
         sdlg.close()
+
+        # Verify Xreveal banner, non-blocking drive abort alert, and Safe Single-Drive Mode toggle
+        assert window.xreveal_banner_frame.isHidden()
+        window._on_decryption_conflict_detected("disc:0")
+        assert not window.xreveal_banner_frame.isHidden()
+        window.xreveal_dismiss_btn.click()
+        assert window.xreveal_banner_frame.isHidden()
+        window._on_drive_aborted("disc:0", "Simulated USB disconnect")
+        assert "Simulated USB disconnect" in window.process_status_label.text()
+        window.queue_manager.set_safe_single_drive_mode(True)
+        window.queue_manager.set_safe_single_drive_mode(False)
 
         # Exercise 3-step Guided Setup Wizard & Backup/Restore dialog without mutating disk files
         wiz = FirstRunDialog(cfg, profile_mgr, is_rerun=True, parent=window)

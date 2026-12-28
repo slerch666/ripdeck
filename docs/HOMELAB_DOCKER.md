@@ -43,6 +43,7 @@ The RipDeck container drops from `root` to `PUID:PGID` (using `gosu`) and applie
 - **fstab options:** Add `,nofail` to `/etc/fstab` NFS entries so the host boots cleanly if the NAS is offline, and avoid `x-systemd.automount` on Docker-mounted shares (Docker can bind-mount the empty local stub before automount triggers).
 - **Wait for NFS before starting Docker:** Add a `docker.service` systemd drop-in (`/etc/systemd/system/docker.service.d/wait-nfs.conf`) with `[Unit]`, `After=remote-fs.target`, and `Wants=remote-fs.target`, then run `sudo systemctl daemon-reload`.
 - **SELinux-enforcing hosts:** If `getenforce` returns `Enforcing`, run `sudo setsebool -P container_use_nfs 1` so containers can read and write NFS bind mounts across reboots.
+- **Stale file handle (`ESTALE`) recovery & prevention:** If an NFS/SMB share drops or remounts on the host while RipDeck is running, the container may hit `Stale file handle` (`ESTALE`). Remount on the host (`sudo umount -l <host-mount> && sudo mount -a`) and recreate the container (`docker compose up -d --force-recreate ripdeck`). On Linux hosts with shared mount propagation, append `:rslave` to host NFS/SMB bind mounts (e.g. `${HOST_ANIME_DIR}:/media/anime:rslave`) so host remounts propagate into the running container without going stale.
 
 ### Step 2: Identify Both `/dev/srX` and `/dev/sgX` for MakeMKV
 MakeMKV requires **both** the optical block device (`/dev/sr*`) and its paired SCSI generic device (`/dev/sg*`). Run on the Linux host:

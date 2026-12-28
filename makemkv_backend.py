@@ -535,6 +535,54 @@ def has_on_the_fly_decryption_warning(output: str) -> bool:
     return "MSG:3334," in output or "on-the-fly decryption" in output.lower()
 
 
+def extract_makemkv_failure_summary(output: str) -> str:
+    """Extract a concise human-readable failure reason from MakeMKV MSG: lines when no MKV was saved."""
+    if not output:
+        return ""
+    first_2003 = ""
+    first_scsi_2003 = ""
+    first_5003 = ""
+    first_summary = ""
+    first_1002 = ""
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("MSG:"):
+            continue
+        try:
+            fields = _parse_csv_fields(line[4:])
+        except Exception:
+            continue
+        if len(fields) < 4:
+            continue
+        msg_id = fields[0].strip()
+        msg_text = " ".join(fields[3].strip().split())
+        if not msg_text:
+            continue
+        if msg_id == "2003":
+            if not first_2003:
+                first_2003 = msg_text
+            if not first_scsi_2003 and "scsi error" in msg_text.lower():
+                first_scsi_2003 = msg_text
+        elif msg_id == "5003" and not first_5003:
+            first_5003 = msg_text
+        elif msg_id in ("5004", "5037") and not first_summary:
+            first_summary = msg_text
+        elif msg_id == "1002" and not first_1002:
+            first_1002 = msg_text
+
+    best_2003 = first_scsi_2003 or first_2003
+    if best_2003:
+        return f"MakeMKV failed to save title — {best_2003}"
+    if first_5003:
+        return first_5003
+    if first_summary:
+        return first_summary
+    if first_1002:
+        return first_1002
+    return ""
+
+
 def normalize_device_path(device_path: str) -> str:
     """Normalize an optical device path for reliable identity comparisons across Windows and macOS."""
     cleaned = (device_path or "").strip()
@@ -602,6 +650,47 @@ def classify_makemkv_hardware_error(line: str) -> Optional[str]:
     return None
 
 
+MAKEMKV_STARTUP_LOCK = threading.Lock()
+
+
+def find_drive_spec_for_device(
+    drives: list[OpticalDrive],
+    expected_device_path: str,
+) -> Optional[str]:
+    """Return the MakeMKV disc:<N> spec matching expected_device_path, or None."""
+    expected_norm = normalize_device_path(expected_device_path)
+    if not expected_norm:
+        return None
+    for drv in drives:
+        if normalize_device_path(drv.device_path) == expected_norm:
+            return drv.spec
+    return None
+
+
+def resolve_drive_spec_by_device_path(
+    makemkv_exe: str,
+    expected_device_path: str,
+    fallback_disc_spec: str = "",
+    log_callback: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    process_callback: Optional[Callable[[Optional[subprocess.Popen[str]]], None]] = None,
+    startup_lock: Optional[threading.Lock] = None,
+) -> tuple[str, list[OpticalDrive]]:
+    """Run a quick --noscan probe to map an OS device path (e.g. 'B:') to its current disc:<N> index."""
+    cmd = build_scan_drives_cmd(makemkv_exe, noscan=True)
+    _rc, out = run_makemkv_command(
+        cmd,
+        log_callback=log_callback,
+        cancel_event=cancel_event,
+        process_callback=process_callback,
+        stall_timeout_seconds=25.0,
+        startup_lock=startup_lock,
+    )
+    drives = parse_drives(out)
+    matched = find_drive_spec_for_device(drives, expected_device_path)
+    return (matched or fallback_disc_spec), drives
+
+
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
     terminate_process_tree(proc)
 
@@ -618,18 +707,46 @@ def run_makemkv_command(
     max_scsi_timeouts: int = 3,
     max_disconnect_errors: int = 2,
     abort_reason_out: Optional[list[str]] = None,
+    startup_lock: Optional[threading.Lock] = None,
+    startup_lock_timeout_seconds: float = 35.0,
+    decryption_warning_callback: Optional[Callable[[], None]] = None,
 ) -> tuple[int, str]:
     """Execute a makemkvcon64 command synchronously, streaming logs, PRGV progress, and safety guards."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=_windows_creation_flags(),
-    )
+    lock_held = False
+    lock_release_guard = threading.Lock()
+
+    def _release_startup_lock() -> None:
+        nonlocal lock_held
+        if startup_lock is None:
+            return
+        with lock_release_guard:
+            if lock_held:
+                lock_held = False
+                startup_lock.release()
+
+    if startup_lock is not None:
+        while True:
+            if cancel_event and cancel_event.is_set():
+                return -1, ""
+            if startup_lock.acquire(timeout=0.2):
+                lock_held = True
+                break
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=_windows_creation_flags(),
+        )
+    except Exception:
+        _release_startup_lock()
+        raise
+
     if process_callback:
         process_callback(proc)
 
@@ -640,9 +757,11 @@ def run_makemkv_command(
     scsi_timeout_count = 0
     disconnect_count = 0
     last_prgv: Optional[tuple[int, int]] = None
+    decryption_warned = False
 
     state_lock = threading.Lock()
-    last_activity = time.monotonic()
+    start_time = time.monotonic()
+    last_activity = start_time
     done_event = threading.Event()
 
     def _trigger_guard(reason: str) -> None:
@@ -653,17 +772,31 @@ def run_makemkv_command(
         _terminate_process(proc)
 
     watchdog_thread: Optional[threading.Thread] = None
-    if stall_timeout_seconds and stall_timeout_seconds > 0:
-        poll_interval = min(2.0, max(0.05, float(stall_timeout_seconds) / 4.0))
+    need_stall_wd = bool(stall_timeout_seconds and stall_timeout_seconds > 0)
+    need_lock_wd = bool(startup_lock is not None and startup_lock_timeout_seconds and startup_lock_timeout_seconds > 0)
+    if need_stall_wd or need_lock_wd:
+        intervals: list[float] = []
+        if need_stall_wd:
+            intervals.append(min(2.0, max(0.05, float(stall_timeout_seconds) / 4.0)))
+        if need_lock_wd:
+            intervals.append(min(2.0, max(0.05, float(startup_lock_timeout_seconds) / 4.0)))
+        poll_interval = min(intervals)
 
         def _watchdog() -> None:
             while not done_event.wait(timeout=poll_interval):
+                now = time.monotonic()
+                if need_lock_wd and (now - start_time) >= startup_lock_timeout_seconds:
+                    _release_startup_lock()
                 if cancel_event and cancel_event.is_set():
                     return
+                if not need_stall_wd:
+                    if not lock_held:
+                        return
+                    continue
                 with state_lock:
                     if guard_reason is not None:
                         return
-                    elapsed = time.monotonic() - last_activity
+                    elapsed = now - last_activity
                     cur_status = status_text or "disc access"
                 if elapsed >= stall_timeout_seconds:
                     _trigger_guard(
@@ -689,6 +822,26 @@ def run_makemkv_command(
 
                 line = raw_line.rstrip("\r\n")
                 lines.append(line)
+
+                if lock_held and (
+                    line.startswith("PRGC:5017,")
+                    or line.startswith("PRGT:5024,")
+                    or "Saving to MKV file" in line
+                    or line.startswith("TCOUNT:")
+                    or line.startswith("MSG:5011,")
+                ):
+                    _release_startup_lock()
+
+                if (
+                    not decryption_warned
+                    and decryption_warning_callback is not None
+                    and has_on_the_fly_decryption_warning(line)
+                ):
+                    decryption_warned = True
+                    try:
+                        decryption_warning_callback()
+                    except Exception:
+                        pass
 
                 status = parse_status_line(line)
                 if status:
@@ -758,6 +911,7 @@ def run_makemkv_command(
             return -1, "\n".join(lines)
         return return_code, "\n".join(lines)
     finally:
+        _release_startup_lock()
         done_event.set()
         if watchdog_thread is not None:
             watchdog_thread.join(timeout=1.0)

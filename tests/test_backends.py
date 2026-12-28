@@ -48,6 +48,8 @@ from makemkv_backend import (
     build_scan_drives_cmd,
     classify_makemkv_hardware_error,
     detect_drive_identity_mismatch,
+    extract_makemkv_failure_summary,
+    find_drive_spec_for_device,
     normalize_device_path,
     parse_disc_info,
     parse_drives,
@@ -2372,6 +2374,55 @@ class TestMkvmergeBackend(unittest.TestCase):
             self.assertEqual(timed_res.extra_next_numbers["Featurettes"], 4)
             self.assertLess(elapsed_hung, 0.9)
 
+    def test_check_library_path_oserror_and_stale_handle(self) -> None:
+        import errno
+        from unittest.mock import patch
+        from config_manager import check_library_path
+
+        estale = getattr(errno, "ESTALE", 116)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Missing directory
+            missing = check_library_path(base / "does_not_exist")
+            self.assertFalse(missing.exists)
+            self.assertFalse(missing.writable)
+            self.assertFalse(missing.stale_mount)
+            self.assertEqual(missing.error, "Directory does not exist.")
+
+            # 2. Regular file instead of directory
+            file_path = base / "not_a_dir.txt"
+            file_path.write_text("hi", encoding="utf-8")
+            as_file = check_library_path(file_path)
+            self.assertFalse(as_file.exists)
+            self.assertFalse(as_file.stale_mount)
+            self.assertIn("not a directory", as_file.error.lower())
+
+            # 3. os.stat raises ESTALE (stale NFS handle)
+            with patch("config_manager.os.stat", side_effect=OSError(estale, "Stale file handle")):
+                st_stale = check_library_path(base)
+            self.assertFalse(st_stale.exists)
+            self.assertFalse(st_stale.writable)
+            self.assertTrue(st_stale.stale_mount)
+            self.assertIn("Stale file handle", st_stale.error)
+            self.assertNotIn("does not exist", st_stale.error.lower())
+
+            # 4. os.stat raises PermissionError (EACCES)
+            with patch("config_manager.os.stat", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+                st_perm = check_library_path(base)
+            self.assertFalse(st_perm.exists)
+            self.assertFalse(st_perm.stale_mount)
+            self.assertIn("Cannot access directory", st_perm.error)
+            self.assertIn("Permission denied", st_perm.error)
+
+            # 5. os.scandir raises ESTALE on an existing directory
+            with patch("config_manager.os.scandir", side_effect=OSError(estale, "Stale file handle")):
+                st_scan_stale = check_library_path(base)
+            self.assertTrue(st_scan_stale.exists)
+            self.assertFalse(st_scan_stale.writable)
+            self.assertTrue(st_scan_stale.stale_mount)
+            self.assertIn("Stale file handle", st_scan_stale.error)
+
 
 class TestMultiPartJoin(unittest.TestCase):
     def test_parse_mkvmerge_json_enriched_properties(self) -> None:
@@ -3049,6 +3100,124 @@ class ManualAudioSubOverrideTests(unittest.TestCase):
             self.assertEqual(reloaded.subtitle_default_lang, "")
             self.assertFalse(reloaded.include_forced_subs)
             self.assertTrue(reloaded.include_closed_captions)
+
+    def test_find_drive_spec_for_device(self) -> None:
+        drives_normal = [
+            OpticalDrive(index=0, visible=2, flags=0, drive_name="WH14NS40", disc_name="DISC_A", device_path="A:"),
+            OpticalDrive(index=1, visible=2, flags=0, drive_name="BW-16D1HT", disc_name="DISC_B", device_path="B:\\"),
+        ]
+        self.assertEqual(find_drive_spec_for_device(drives_normal, "a:\\"), "disc:0")
+        self.assertEqual(find_drive_spec_for_device(drives_normal, "B:"), "disc:1")
+        self.assertIsNone(find_drive_spec_for_device(drives_normal, "Z:"))
+
+        drives_swapped = [
+            OpticalDrive(index=0, visible=2, flags=0, drive_name="BW-16D1HT", disc_name="DISC_B", device_path="B:"),
+            OpticalDrive(index=1, visible=2, flags=0, drive_name="WH14NS40", disc_name="DISC_A", device_path="A:"),
+        ]
+        self.assertEqual(find_drive_spec_for_device(drives_swapped, "B:"), "disc:0")
+        self.assertEqual(find_drive_spec_for_device(drives_swapped, "a:"), "disc:1")
+
+    def test_makemkv_startup_lock_serializes_open_and_releases_on_save(self) -> None:
+        import threading
+        import time
+
+        shared_lock = threading.Lock()
+        events: list[tuple[str, float]] = []
+        ev_lock = threading.Lock()
+
+        def _rec(tag: str) -> None:
+            with ev_lock:
+                events.append((tag, time.monotonic()))
+
+        script_1 = (
+            "import time\n"
+            "print('OPEN_1', flush=True)\n"
+            "time.sleep(0.35)\n"
+            "print('PRGC:5017,0,\"Saving to MKV file\"', flush=True)\n"
+            "time.sleep(0.45)\n"
+            "print('DONE_1', flush=True)\n"
+        )
+        script_2 = (
+            "import time\n"
+            "print('OPEN_2', flush=True)\n"
+            "print('PRGC:5017,0,\"Saving to MKV file\"', flush=True)\n"
+            "time.sleep(0.1)\n"
+            "print('DONE_2', flush=True)\n"
+        )
+
+        def _run_one(script: str) -> None:
+            run_makemkv_command(
+                [sys.executable, "-u", "-c", script],
+                log_callback=lambda line: _rec(line) if line in ("OPEN_1", "DONE_1", "OPEN_2", "DONE_2") else None,
+                startup_lock=shared_lock,
+                startup_lock_timeout_seconds=10.0,
+            )
+
+        t1 = threading.Thread(target=_run_one, args=(script_1,))
+        t2 = threading.Thread(target=_run_one, args=(script_2,))
+        t1.start()
+        time.sleep(0.08)
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        times = dict(events)
+        self.assertIn("OPEN_1", times)
+        self.assertIn("OPEN_2", times)
+        self.assertIn("DONE_1", times)
+        # Thread 2 must wait while thread 1 is opening (~0.35s), then start BEFORE thread 1 finishes streaming (~0.80s)
+        self.assertGreaterEqual(times["OPEN_2"] - times["OPEN_1"], 0.25)
+        self.assertLess(times["OPEN_2"], times["DONE_1"])
+
+    def test_makemkv_decryption_warning_callback_fires_once(self) -> None:
+        calls: list[int] = []
+        script = (
+            "print('MSG:3334,1288,0,\"It appears that you have on-the-fly decryption software enabled\"', flush=True)\n"
+            "print('MSG:3334,1288,0,\"Duplicate warning line\"', flush=True)\n"
+            "print('MSG:5011,0,0,\"Operation successfully completed\"', flush=True)\n"
+        )
+        rc, _out = run_makemkv_command(
+            [sys.executable, "-u", "-c", script],
+            decryption_warning_callback=lambda: calls.append(1),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+
+    def test_safe_single_drive_mode_config_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cm = ConfigManager(cfg_path)
+            default_cfg = cm.load()
+            self.assertFalse(default_cfg.safe_single_drive_mode)
+
+            default_cfg.safe_single_drive_mode = True
+            cm.save(default_cfg)
+            reloaded = cm.load()
+            self.assertTrue(reloaded.safe_single_drive_mode)
+
+    def test_extract_makemkv_failure_summary(self) -> None:
+        scsi_log = "\n".join(
+            [
+                'MSG:2003,16777216,3,"Error \'OS error - The specified request is not a valid operation for the target device\' occurred while reading \'\\\\Device\\\\CdRom1\' at offset \'58549727232\'","Error \'%1\'","OS error"',
+                'MSG:2003,16777216,3,"Error \'Scsi error - ILLEGAL REQUEST:INVALID FIELD IN CDB\' occurred while reading \'/BDMV/STREAM/00009.m2ts\' at offset \'58549727232\'","Error \'%1\'","Scsi error"',
+                'MSG:1002,32,1,"LIBMKV_TRACE: Exception: Error in p->FetchFrames(2,true)","LIBMKV_TRACE: %1","Exception"',
+                'MSG:5003,0,2,"Failed to save title 1 to file C:\\\\Video\\\\test.mkv","Failed to save title %1 to file %2","1","C:\\\\Video\\\\test.mkv"',
+                'MSG:5004,128,2,"0 titles saved, 1 failed","%1 titles saved, %2 failed","0","1"',
+            ]
+        )
+        summary = extract_makemkv_failure_summary(scsi_log)
+        self.assertIn("MakeMKV failed to save title", summary)
+        self.assertIn("ILLEGAL REQUEST:INVALID FIELD IN CDB", summary)
+
+        only_save_fail = (
+            'MSG:5003,0,2,"Failed to save title 1 to file C:\\\\Video\\\\test.mkv",'
+            '"Failed to save title %1 to file %2","1","C:\\\\Video\\\\test.mkv"\n'
+            'MSG:5004,128,2,"0 titles saved, 1 failed","%1 titles saved, %2 failed","0","1"'
+        )
+        self.assertIn("Failed to save title 1", extract_makemkv_failure_summary(only_save_fail))
+
+        clean_ok = 'MSG:5005,128,1,"1 titles saved","%1 titles saved","1"\nMSG:5011,0,0,"Operation successfully completed","Operation successfully completed"'
+        self.assertEqual(extract_makemkv_failure_summary(clean_ok), "")
 
 
 if __name__ == "__main__":

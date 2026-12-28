@@ -3065,6 +3065,20 @@ class SettingsDialog(QDialog):
         share_row.addWidget(share_btn)
         stor_v.addLayout(share_row)
         tt_layout.addWidget(stor_group)
+
+        drv_group = QGroupBox("Optical Drive Stability")
+        drv_v = QVBoxLayout(drv_group)
+        drv_v.setSpacing(6)
+        self.safe_single_drive_cb = QCheckBox(
+            "Safe Single-Drive Mode — serialize optical drive rips (one drive active at a time)"
+        )
+        self.safe_single_drive_cb.setChecked(bool(config.safe_single_drive_mode))
+        self.safe_single_drive_cb.setToolTip(
+            "Prevents two USB optical drives from reading simultaneously (recommended if both drives share a USB hub "
+            "or experience lockups). You can still queue discs on both drives; the second drive waits automatically."
+        )
+        drv_v.addWidget(self.safe_single_drive_cb)
+        tt_layout.addWidget(drv_group)
         tt_layout.addStretch(1)
         self.settings_tabs.addTab(tools_tab, "Tools && Storage")
 
@@ -3439,6 +3453,7 @@ class SettingsDialog(QDialog):
         cfg.omdb_api_key = self.omdb_key_edit.text().strip()
         cfg.remind_metadata_lookup = self.remind_metadata_cb.isChecked()
         cfg.enable_notification_sounds = self.sound_alerts_cb.isChecked()
+        cfg.safe_single_drive_mode = self.safe_single_drive_cb.isChecked()
         return cfg
 
 
@@ -4323,7 +4338,9 @@ class MainWindow(QMainWindow):
         self._updating_manual_rules = False
         self._drive_worker: Optional[DriveScanWorker] = None
         self._disc_workers: dict[str, DiscInfoWorker] = {}
+        self._pending_scan_queue: list[str] = []
         self._scan_progress_map: dict[str, tuple[int, str]] = {}
+        self._xreveal_popup_shown: bool = False
         self._inspect_worker: Optional[MkvInspectWorker] = None
         self._multi_inspect_worker: Optional[MultiMkvInspectWorker] = None
         self._meta_worker: Optional[MetadataLookupWorker] = None
@@ -4338,10 +4355,14 @@ class MainWindow(QMainWindow):
         self._prompt_on_close_allowed: bool = bool(auto_detect_drives)
 
         self.queue_manager = QueueManager(self)
+        self.queue_manager.set_safe_single_drive_mode(self.config.safe_single_drive_mode)
         self.queue_manager.log_line.connect(self.append_log)
         self.queue_manager.busy_drives_changed.connect(self._on_busy_drives_changed)
         self.queue_manager.drive_cleared.connect(self._on_drive_cleared)
         self.queue_manager.drive_completed.connect(self._on_drive_completed)
+        self.queue_manager.drive_aborted.connect(self._on_drive_aborted)
+        self.queue_manager.decryption_warning_detected.connect(self._on_decryption_conflict_detected)
+        self.queue_manager.drives_remapped.connect(self._on_drives_remapped)
         self.queue_manager.rip_queue_changed.connect(self._on_rip_queue_changed)
         self.queue_manager.drive_progress.connect(self._on_drive_rip_progress)
         self.queue_manager.process_status.connect(self._on_process_status)
@@ -4419,6 +4440,7 @@ class MainWindow(QMainWindow):
             self._preflight_timer.deleteLater()
             self._preflight_timer = None
             self._preflight_active = False
+        self._pending_scan_queue.clear()
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
         for worker in list(self._disc_workers.values()):
@@ -4616,7 +4638,7 @@ class MainWindow(QMainWindow):
         drive_row.addWidget(self.scan_disc_btn)
 
         self.scan_all_btn = QPushButton("Scan All")
-        self.scan_all_btn.setToolTip("Scan all idle drives with loaded discs in parallel (staggered by 1.5s)")
+        self.scan_all_btn.setToolTip("Scan all idle drives with loaded discs sequentially (one at a time for drive/USB stability)")
         self.scan_all_btn.clicked.connect(self._start_scan_all_drives)
         drive_row.addWidget(self.scan_all_btn)
         tab_a_layout.addLayout(drive_row)
@@ -4651,6 +4673,25 @@ class MainWindow(QMainWindow):
         self.disc_badge_label.setMinimumWidth(0)
         self.disc_badge_label.setVisible(False)
         tab_a_layout.addWidget(self.disc_badge_label)
+
+        self.xreveal_banner_frame = QFrame()
+        self.xreveal_banner_frame.setObjectName("warningBanner")
+        self.xreveal_banner_frame.setVisible(False)
+        self.xreveal_banner_frame.setStyleSheet(
+            "QFrame#warningBanner { background-color: rgba(217, 119, 6, 0.16); "
+            "border: 1px solid #d97706; border-radius: 6px; }"
+        )
+        xb_layout = QHBoxLayout(self.xreveal_banner_frame)
+        xb_layout.setContentsMargins(10, 6, 10, 6)
+        xb_layout.setSpacing(8)
+        self.xreveal_banner_label = QLabel("")
+        self.xreveal_banner_label.setWordWrap(True)
+        self.xreveal_banner_label.setMinimumWidth(0)
+        xb_layout.addWidget(self.xreveal_banner_label, 1)
+        self.xreveal_dismiss_btn = QPushButton("Dismiss")
+        self.xreveal_dismiss_btn.clicked.connect(lambda: self.xreveal_banner_frame.setVisible(False))
+        xb_layout.addWidget(self.xreveal_dismiss_btn)
+        tab_a_layout.addWidget(self.xreveal_banner_frame)
 
         self.empty_hint_frame = QFrame()
         self.empty_hint_frame.setObjectName("emptyHintFrame")
@@ -6636,6 +6677,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.config = dlg.apply_to_config(self.config)
             self.config_manager.save(self.config)
+            self.queue_manager.set_safe_single_drive_mode(self.config.safe_single_drive_mode)
             self._refresh_library_combos()
             self._apply_mode_a_visibility()
             self._apply_mode_b_visibility()
@@ -6846,9 +6888,57 @@ class MainWindow(QMainWindow):
         self._refresh_jobs_button()
         self._refresh_jobs_tab()
 
+    def _on_decryption_conflict_detected(self, disc_spec: str) -> None:
+        msg = (
+            f"On-the-fly decryption software (e.g. Xreveal / AnyDVD) was detected alongside MakeMKV LibreDrive "
+            f"on {disc_spec} (MSG:3334). Exit or disable Xreveal/AnyDVD while using RipDeck to avoid stalls, "
+            f"crawling speeds, and optical drive lockups."
+        )
+        self.append_log(f"[WARN:{disc_spec}] {msg}")
+        if hasattr(self, "xreveal_banner_label") and hasattr(self, "xreveal_banner_frame"):
+            self.xreveal_banner_label.setText(f"⚠️ {msg}")
+            self.xreveal_banner_frame.setVisible(True)
+        if self._prompt_on_close_allowed and not self._xreveal_popup_shown:
+            self._xreveal_popup_shown = True
+            QMessageBox.warning(
+                self,
+                "Xreveal / On-the-Fly Decryption Conflict",
+                msg,
+            )
+
+    def _on_drive_aborted(self, disc_spec: str, error_msg: str) -> None:
+        self._play_notification_sound("review")
+        self.process_status_label.setText(f"[{disc_spec}] Rip aborted: {error_msg}")
+        if self._active_drive_spec == disc_spec or not self.queue_manager.busy_drives():
+            self.disc_badge_label.setText(f"⚠️ [{disc_spec}] Rip aborted: {error_msg}")
+            self.disc_badge_label.setVisible(True)
+        if self._prompt_on_close_allowed:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle(f"Optical Drive Rip Aborted ({disc_spec})")
+            box.setText(f"Rip on <b>{disc_spec}</b> was aborted:")
+            box.setInformativeText(error_msg)
+            low = error_msg.lower()
+            detect_btn = None
+            if "switched" in low or "refresh drives" in low or "disconnected" in low:
+                detect_btn = box.addButton("Detect Drives Now", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Close)
+            if detect_btn is not None:
+                box.setDefaultButton(detect_btn)
+            box.exec()
+            if detect_btn is not None and box.clickedButton() == detect_btn:
+                self._start_drive_scan()
+
+    def _on_drives_remapped(self, live_drives: list[OpticalDrive]) -> None:
+        if not live_drives:
+            return
+        self.discovered_drives = list(live_drives)
+        self._refresh_drive_combo_labels()
+
     def _on_drive_cleared(self, disc_spec: str) -> None:
         ejected = self.queue_manager.was_drive_ejected(disc_spec)
         cancelled = self.queue_manager.was_drive_cancelled(disc_spec)
+        abort_err = self.queue_manager.drive_abort_error(disc_spec)
         if ejected:
             self.drive_states.pop(disc_spec, None)
             self._drive_series_map.pop(disc_spec, None)
@@ -6866,12 +6956,17 @@ class MainWindow(QMainWindow):
             if self._active_drive_spec == disc_spec:
                 self._clear_mode_a_view()
         else:
-            # Cancelled while disc is still in the drive: keep cached scan titles so user doesn't have to rescan
+            # Cancelled or aborted while disc is still in the drive: keep cached scan titles so user doesn't have to rescan
             self._drive_series_map.pop(disc_spec, None)
             cached = self.drive_states.get(disc_spec)
             if cached is not None and self._active_drive_spec == disc_spec:
                 self._restore_drive_state(cached, is_fresh=False)
-                self.append_log(f"[scan] [{disc_spec}] Rip cancelled — retained cached disc titles (no rescan needed).")
+                if abort_err:
+                    self.disc_badge_label.setText(f"⚠️ [{disc_spec}] Rip aborted: {abort_err}")
+                    self.disc_badge_label.setVisible(True)
+                    self.append_log(f"[scan] [{disc_spec}] Rip aborted on drive error — retained cached disc titles (no rescan needed).")
+                else:
+                    self.append_log(f"[scan] [{disc_spec}] Rip cancelled — retained cached disc titles (no rescan needed).")
         self._refresh_drive_combo_labels()
 
     def _drive_base_label(self, disc_spec: str) -> str:
@@ -7238,6 +7333,7 @@ class MainWindow(QMainWindow):
             self._preflight_timer.deleteLater()
             self._preflight_timer = None
             self._preflight_active = False
+        self._pending_scan_queue.clear()
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
         for worker in list(self._disc_workers.values()):
@@ -8078,11 +8174,13 @@ class MainWindow(QMainWindow):
         self._refresh_rip_footer()
 
     def _cancel_active_scan(self) -> None:
+        self._pending_scan_queue.clear()
         if self._preflight_timer is not None:
             self._preflight_timer.stop()
             self._preflight_timer.deleteLater()
             self._preflight_timer = None
             self._preflight_active = False
+        self._pending_scan_queue.clear()
         if self._drive_worker and self._drive_worker.isRunning():
             self._drive_worker.cancel()
             self.scan_status_label.setText("Cancelling drive detection...")
@@ -8101,6 +8199,7 @@ class MainWindow(QMainWindow):
         self.append_log(f"[scan] Cancelling active scan on {target}...")
 
     def _on_scan_cancelled(self, label: str, disc_spec: str = "") -> None:
+        self._pending_scan_queue.clear()
         if disc_spec:
             self._scan_progress_map.pop(disc_spec, None)
         self.append_log(f"[scan] {label} cancelled.")
@@ -8117,6 +8216,11 @@ class MainWindow(QMainWindow):
         self._scan_progress_map.pop(disc_spec, None)
         self._restore_scan_buttons()
         self._refresh_scan_bar()
+        while self._pending_scan_queue:
+            next_spec = self._pending_scan_queue.pop(0)
+            if next_spec not in self.queue_manager.busy_drives() and next_spec not in self._active_scanning_drives():
+                QTimer.singleShot(250, lambda ds=next_spec: self._launch_disc_scan(ds, prompt_duplicate=False))
+                break
 
     def _on_disc_scan_progress(self, disc_spec: str, pct: int, status: str) -> None:
         self._scan_progress_map[disc_spec] = (pct, status)
@@ -8231,12 +8335,9 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self.append_log(f"[scan] Launching parallel scan across {len(candidates)} drive(s): {', '.join(candidates)}")
-        for i, spec in enumerate(candidates):
-            if i == 0:
-                self._launch_disc_scan(spec, prompt_duplicate=False)
-            else:
-                QTimer.singleShot(1500 * i, lambda ds=spec: self._launch_disc_scan(ds, prompt_duplicate=False))
+        self.append_log(f"[scan] Launching sequential scan across {len(candidates)} drive(s): {', '.join(candidates)}")
+        self._pending_scan_queue = list(candidates[1:])
+        self._launch_disc_scan(candidates[0], prompt_duplicate=False)
 
     def _launch_disc_scan(self, disc_spec: str, prompt_duplicate: bool = True) -> None:
         if not self._ensure_makemkv_exists():
@@ -8270,10 +8371,16 @@ class MainWindow(QMainWindow):
                 return
 
         self._scan_progress_map[disc_spec] = (0, "Opening disc...")
+        device_path = ""
+        for drv in self.discovered_drives:
+            if drv.spec == disc_spec:
+                device_path = drv.device_path
+                break
         worker = DiscInfoWorker(
             self.config.makemkv_path,
             disc_spec,
             directio=False,
+            device_path=device_path,
             parent=self,
         )
         self._disc_workers[disc_spec] = worker
@@ -8282,6 +8389,7 @@ class MainWindow(QMainWindow):
             lambda pct, st, ds=disc_spec: self._on_disc_scan_progress(ds, pct, st)
         )
         worker.disc_scanned.connect(lambda name, titles, ds=disc_spec: self._on_disc_scanned(ds, name, titles))
+        worker.decryption_warning_detected.connect(self._on_decryption_conflict_detected)
         worker.cancelled.connect(lambda ds=disc_spec: self._on_scan_cancelled(f"Disc scan ({ds})", ds))
         worker.error_occurred.connect(lambda msg, ds=disc_spec: self._on_scan_error(msg, ds))
         worker.finished.connect(lambda ds=disc_spec: self._on_disc_scan_finished(ds))
@@ -9189,12 +9297,19 @@ class MainWindow(QMainWindow):
         elif preflight.dest_status is not None:
             st = preflight.dest_status
             if not st.exists:
-                dest_issues.append(f"• Library Output ({st.path or dest_root}): directory does not exist.")
+                reason = st.error or "directory does not exist."
+                dest_issues.append(f"• Library Output ({st.path or dest_root}): {reason}")
+                self.append_log(f"[preflight] Destination check failed for {st.path or dest_root}: {reason}")
             elif not st.writable:
-                dest_issues.append(f"• Library Output ({st.path}): not writable ({st.error or 'permission denied'}).")
+                reason = st.error or "permission denied"
+                dest_issues.append(f"• Library Output ({st.path}): not writable ({reason}).")
+                self.append_log(f"[preflight] Destination not writable for {st.path}: {reason}")
             elif st.suspicious_empty_mount:
                 dest_issues.append(
                     f"• Library Output ({st.path}): 0 subfolders visible and not a mountpoint — if this is a NAS/NFS share, it may be unmounted."
+                )
+                self.append_log(
+                    f"[preflight] Destination looks like an unmounted share (0 subfolders, not a mountpoint): {st.path}"
                 )
 
         if dest_issues:
@@ -9206,6 +9321,11 @@ class MainWindow(QMainWindow):
                 box.setInformativeText(
                     "If your NAS is just busy with another copy, you can safely click 'Rip Anyway' — "
                     "MakeMKV will rip to local staging first."
+                )
+            elif preflight.dest_status is not None and preflight.dest_status.stale_mount:
+                box.setInformativeText(
+                    "The host/NAS mount handle went stale. Remount the share on your host, then recreate the container "
+                    "(docker compose up -d --force-recreate ripdeck)."
                 )
             else:
                 box.setInformativeText("Fix the folder/mount in Settings (or on your host), or continue anyway?")

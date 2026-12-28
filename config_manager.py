@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+import errno
 import hashlib
 import json
 import locale
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -787,6 +789,7 @@ class LibraryPathStatus:
     free_bytes: int = 0
     suspicious_empty_mount: bool = False
     error: str = ""
+    stale_mount: bool = False
 
 
 _T = TypeVar("_T")
@@ -822,6 +825,14 @@ def run_with_timeout(
     return True, box.get("value", default)
 
 
+def _is_stale_file_handle(exc: BaseException) -> bool:
+    err_no = getattr(exc, "errno", None)
+    estale = getattr(errno, "ESTALE", None)
+    if estale is not None and err_no == estale:
+        return True
+    return "stale file handle" in str(exc).lower()
+
+
 def check_library_path(root_dir: str | Path, *, quick: bool = False) -> LibraryPathStatus:
     """Check whether a library/staging path exists, is writable, and looks mounted."""
     raw = str(root_dir or "").strip()
@@ -829,11 +840,28 @@ def check_library_path(root_dir: str | Path, *, quick: bool = False) -> LibraryP
         return LibraryPathStatus(path="", exists=False, writable=False, error="Path is empty.")
     p = Path(raw)
     try:
-        exists_dir = p.exists() and p.is_dir()
-    except OSError as exc:
-        return LibraryPathStatus(path=str(p), exists=False, writable=False, error=f"Cannot access directory: {exc}")
-    if not exists_dir:
+        st_info = os.stat(p)
+    except FileNotFoundError:
         return LibraryPathStatus(path=str(p), exists=False, writable=False, error="Directory does not exist.")
+    except NotADirectoryError:
+        return LibraryPathStatus(path=str(p), exists=False, writable=False, error="Path is not a directory.")
+    except OSError as exc:
+        if _is_stale_file_handle(exc):
+            return LibraryPathStatus(
+                path=str(p),
+                exists=False,
+                writable=False,
+                stale_mount=True,
+                error="Stale file handle — NAS/NFS mount dropped or remounted.",
+            )
+        return LibraryPathStatus(
+            path=str(p),
+            exists=False,
+            writable=False,
+            error=f"Cannot access directory ({exc.strerror or exc}).",
+        )
+    if not stat.S_ISDIR(st_info.st_mode):
+        return LibraryPathStatus(path=str(p), exists=False, writable=False, error="Path exists but is not a directory.")
 
     subfolders = 0
     try:
@@ -849,17 +877,35 @@ def check_library_path(root_dir: str | Path, *, quick: bool = False) -> LibraryP
                 except OSError:
                     continue
     except OSError as exc:
-        return LibraryPathStatus(path=str(p), exists=True, writable=False, error=f"Cannot list directory: {exc}")
+        if _is_stale_file_handle(exc):
+            return LibraryPathStatus(
+                path=str(p),
+                exists=True,
+                writable=False,
+                stale_mount=True,
+                error="Stale file handle — NAS/NFS mount dropped or remounted.",
+            )
+        return LibraryPathStatus(
+            path=str(p),
+            exists=True,
+            writable=False,
+            error=f"Cannot list directory ({exc.strerror or exc}).",
+        )
 
     writable = False
     write_err = ""
+    stale_mount = False
     probe = p / f".ripdeck_write_test_{os.getpid()}_{threading.get_ident()}"
     try:
         probe.write_text("ok", encoding="utf-8")
         probe.unlink(missing_ok=True)
         writable = True
     except OSError as exc:
-        write_err = str(exc)
+        if _is_stale_file_handle(exc):
+            stale_mount = True
+            write_err = "Stale file handle — NAS/NFS mount dropped or remounted."
+        else:
+            write_err = str(exc)
 
     free_bytes = 0
     try:
@@ -881,6 +927,7 @@ def check_library_path(root_dir: str | Path, *, quick: bool = False) -> LibraryP
         free_bytes=free_bytes,
         suspicious_empty_mount=suspicious_empty,
         error=write_err,
+        stale_mount=stale_mount,
     )
 
 
@@ -1230,6 +1277,7 @@ class AppConfig:
     remind_compress_settings: bool = True
     enable_notification_sounds: bool = True
     direct_rip_skip_remux: bool = False
+    safe_single_drive_mode: bool = False
     last_backup_dir: str = ""
     last_backup_fingerprint: str = ""
     prompt_backup_on_close: bool = True
@@ -1618,6 +1666,7 @@ class ConfigManager:
             remind_compress_settings=bool(raw.get("remind_compress_settings", defaults.remind_compress_settings)),
             enable_notification_sounds=bool(raw.get("enable_notification_sounds", defaults.enable_notification_sounds)),
             direct_rip_skip_remux=bool(raw.get("direct_rip_skip_remux", defaults.direct_rip_skip_remux)),
+            safe_single_drive_mode=bool(raw.get("safe_single_drive_mode", defaults.safe_single_drive_mode)),
             last_backup_dir=str(raw.get("last_backup_dir", defaults.last_backup_dir)),
             last_backup_fingerprint=str(raw.get("last_backup_fingerprint", defaults.last_backup_fingerprint)),
             prompt_backup_on_close=bool(raw.get("prompt_backup_on_close", defaults.prompt_backup_on_close)),
